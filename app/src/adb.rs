@@ -638,22 +638,24 @@ fn password_accepted(output: &str) -> bool {
     output.contains("PASSWORD IS RIGHT")
 }
 
-/// The helper prints `session=<id>` and `committed=<id>`; the commit id is
-/// the installation result.
+/// The helper prints `session=<id>` when it has created the installer session
+/// and `committed=<id>` once the package manager reports the requested
+/// version. Only the commit line is the verdict; the session id just names it.
 fn parse_committed_session(output: &str) -> Result<u64> {
     let mut session: Option<u64> = None;
     let mut committed: Option<u64> = None;
     for line in output.lines().map(str::trim) {
         if let Some(rest) = line.strip_prefix("session=") {
-            session = rest.parse().ok();
+            session = session.or_else(|| rest.parse().ok());
         }
         if let Some(rest) = line.strip_prefix("committed=") {
-            committed = rest.parse().ok();
+            committed = committed.or_else(|| rest.parse().ok());
         }
     }
     match (session, committed) {
-        (Some(_), Some(committed)) => Ok(committed),
-        _ => bail!("The installer session did not commit: {output}"),
+        (_, Some(committed)) => Ok(committed),
+        (Some(_), None) => bail!("The installer session never committed: {output}"),
+        (None, _) => bail!("InstallHelper printed no verdict: {output}"),
     }
 }
 
@@ -750,6 +752,63 @@ fn text(output: &Output) -> String {
 }
 
 #[cfg(test)]
+pub(crate) mod fake {
+    use super::Adb;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::{fs, io};
+
+    /// A stand-in for `adb` that answers every call with one canned response
+    /// and records the command lines it was given, so a test can see what the
+    /// head unit would really have been asked to run.
+    pub struct Head {
+        dir: PathBuf,
+        calls: PathBuf,
+    }
+
+    impl Head {
+        pub fn answering(response: &str) -> io::Result<Self> {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "mazda-adb-fake-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&dir)?;
+            let calls = dir.join("calls.txt");
+            let answer = dir.join("answer.txt");
+            fs::write(&answer, response.replace('\n', "\r\n"))?;
+            fs::write(
+                dir.join("adb.bat"),
+                format!(
+                    "@echo off\r\n>>\"{}\" echo %*\r\ntype \"{}\"\r\n",
+                    calls.display(),
+                    answer.display()
+                ),
+            )?;
+            Ok(Self { dir, calls })
+        }
+
+        pub fn adb(&self) -> Adb {
+            Adb {
+                path: self.dir.join("adb.bat"),
+            }
+        }
+
+        /// Every command line the head unit was handed, one per call.
+        pub fn calls(&self) -> String {
+            fs::read_to_string(&self.calls).unwrap_or_default()
+        }
+    }
+
+    impl Drop for Head {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -761,6 +820,68 @@ mod tests {
         );
         assert!(parse_committed_session("session=1").is_err());
         assert!(parse_committed_session("").is_err());
+    }
+
+    #[test]
+    fn the_install_command_reaches_the_helper_on_the_head_unit() -> Result<()> {
+        let head = fake::Head::answering("session=17\ncommitted=17\n")?;
+        let mut log = |_| {};
+        let committed = head
+            .adb()
+            .install_apk("SERIAL", "", "com.example.sample", 7, &mut log)?;
+        assert_eq!(committed, 17);
+        // `cmd.exe` re-quotes arguments holding an `=`, so compare unquoted.
+        let calls = head.calls().replace('"', "");
+        assert!(calls.contains(
+            "shell CLASSPATH=/data/local/tmp/InstallHelper.dex app_process /system/bin InstallHelper /data/local/tmp/com.example.sample.apk com.example.sample 7"
+        ), "{calls}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_package_the_head_unit_rejects_is_reported_with_the_helpers_reason() -> Result<()> {
+        let head = fake::Head::answering(
+            "session=17\nfailed=com.example.sample 7 is not installed (package absent)\n",
+        )?;
+        let mut log = |_| {};
+        let error = head
+            .adb()
+            .install_apk("SERIAL", "", "com.example.sample", 7, &mut log)
+            .err()
+            .context("a rejected package must not install cleanly")?;
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("com.example.sample 7 is not installed (package absent)"),
+            "{message}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_helper_that_never_answers_is_not_reported_as_installed() -> Result<()> {
+        let silent = fake::Head::answering("")?;
+        let mut log = |_| {};
+        let message = format!(
+            "{:#}",
+            silent
+                .adb()
+                .install_apk("SERIAL", "", "com.example.sample", 7, &mut log)
+                .err()
+                .context("a silent helper must not install cleanly")?
+        );
+        assert!(message.contains("no verdict"), "{message}");
+
+        let session = fake::Head::answering("session=17\n")?;
+        let message = format!(
+            "{:#}",
+            session
+                .adb()
+                .install_apk("SERIAL", "", "com.example.sample", 7, &mut log)
+                .err()
+                .context("an uncommitted session must not install cleanly")?
+        );
+        assert!(message.contains("never committed"), "{message}");
+        Ok(())
     }
 
     #[test]

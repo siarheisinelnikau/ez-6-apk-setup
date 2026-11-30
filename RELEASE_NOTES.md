@@ -4,6 +4,7 @@
 - The live workflow runs every installation stage itself — the installer check, the helper deployment, the transfer, and the installation. The head unit restart, the reconnection, and the firmware approval check are reported as unavailable instead of stopping the run.
 - A helper already present on the head unit is compared with the bundled build by SHA-256 and re-uploaded when it differs; the transferred APK is removed from `/data/local/tmp` once the session commits.
 - InstallHelper waits for the package manager to report the installed version, so a package the firmware rejects is reported as a failure instead of a success, with the reason taken from the head unit log; `scripts/build-helper.ps1` rebuilds the bundled dex from `docs/InstallHelper.java`.
+- Every installation stage reports what it actually did: a stage the version comparison left with no APK to transfer or install says so instead of passing, and a stage that failed no longer logs that it finished.
 - Stages the live workflow steps over because it does not need them count towards the progress, so a finished run reads as fully completed.
 - The ADB shell password is stored in preferences and supplied automatically; the installer helper source ships in `docs/` and the compiled dex is bundled in `app/Assets/helper/`.
 
