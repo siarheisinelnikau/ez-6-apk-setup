@@ -1,0 +1,644 @@
+use crate::model::{data_dir, write_atomic, Device};
+use anyhow::{bail, ensure, Context, Result};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{ErrorKind, Read, Seek, Write, SeekFrom};
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const OUTPUT_LIMIT: u64 = 1024 * 1024;
+const BUNDLED_ADB_VERSION: &str = env!("BUNDLED_ADB_VERSION");
+
+/// Shell commands time out faster than the connection checks: a lost head
+/// unit should be reported instead of blocking the stage.
+const SHELL_TIMEOUT: Duration = Duration::from_secs(15);
+/// Installing a large APK over a diagnostic cable takes time.
+const INSTALL_TIMEOUT: Duration = Duration::from_secs(180);
+
+pub const HELPER_DEX: &str = "/data/local/tmp/InstallHelper.dex";
+const REMOTE_APK_DIR: &str = "/data/local/tmp";
+const PUSH_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn helper_dex() -> &'static [u8] {
+    include_bytes!("../Assets/helper/InstallHelper.dex")
+}
+const BUNDLED_FILES: &[(&str, &[u8])] = &[
+    (
+        "AdbWinApi.dll",
+        include_bytes!("../Assets/adb/AdbWinApi.dll"),
+    ),
+    (
+        "AdbWinUsbApi.dll",
+        include_bytes!("../Assets/adb/AdbWinUsbApi.dll"),
+    ),
+    ("NOTICE.txt", include_bytes!("../Assets/adb/NOTICE.txt")),
+    ("adb.exe", include_bytes!("../Assets/adb/adb.exe")),
+];
+
+#[derive(Clone)]
+pub struct Adb {
+    pub path: PathBuf,
+}
+
+pub fn locate(log: &mut impl FnMut(String)) -> Option<Adb> {
+    log(format!("> Prepare bundled ADB {BUNDLED_ADB_VERSION}"));
+    match bundled_adb(&data_dir().join("adb").join(BUNDLED_ADB_VERSION), log) {
+        Ok(adb) => Some(adb),
+        Err(error) => {
+            log(format!("< Bundled ADB: {error:#}"));
+            None
+        }
+    }
+}
+
+fn bundled_adb(folder: &Path, log: &mut impl FnMut(String)) -> Result<Adb> {
+    ensure!(
+        folder.is_absolute(),
+        "Local application data path is unavailable"
+    );
+    fs::create_dir_all(folder).context("Create the bundled ADB directory")?;
+    for directory in folder.ancestors().take(3) {
+        let metadata = fs::symlink_metadata(directory)?;
+        ensure!(
+            metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+            "ADB directory is redirected: {}",
+            directory.display()
+        );
+    }
+    for &(name, bytes) in BUNDLED_FILES {
+        let path = folder.join(name);
+        if !matches_bundle(&path, bytes)? {
+            if let Err(error) = write_atomic(&path, bytes) {
+                if !matches_bundle(&path, bytes)? {
+                    return Err(error).with_context(|| format!("Extract {name}"));
+                }
+            }
+            log(format!("< Prepared {name}"));
+        }
+    }
+    let adb = Adb {
+        path: folder.join("adb.exe"),
+    };
+    let output = adb.run_logged(&["version"], log)?;
+    ensure!(
+        output.status.success(),
+        "Bundled adb version returned an error"
+    );
+    Ok(adb)
+}
+
+fn matches_bundle(path: &Path, bytes: &[u8]) -> Result<bool> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(
+        metadata.is_file() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+        "Unexpected ADB file type: {}",
+        path.display()
+    );
+    if metadata.len() != bytes.len() as u64 {
+        return Ok(false);
+    }
+    let mut actual = Vec::with_capacity(bytes.len());
+    fs::File::open(path)?
+        .take(bytes.len() as u64 + 1)
+        .read_to_end(&mut actual)?;
+    Ok(actual == bytes)
+}
+
+impl Adb {
+    fn run_logged(&self, args: &[&str], log: &mut impl FnMut(String)) -> Result<Output> {
+        self.run_with_timeout(args, Duration::from_secs(4), log)
+    }
+
+    pub(crate) fn checked_command(
+        &self,
+        args: &[&str],
+        timeout: Duration,
+        log: &mut impl FnMut(String),
+    ) -> Result<String> {
+        let output = self.run_with_timeout(args, timeout, log)?;
+        ensure!(
+            output.status.success(),
+            "ADB command failed: {}",
+            text(&output)
+        );
+        String::from_utf8(output.stdout).context("ADB returned invalid UTF-8")
+    }
+
+    fn run_with_timeout(
+        &self,
+        args: &[&str],
+        timeout: Duration,
+        log: &mut impl FnMut(String),
+    ) -> Result<Output> {
+        log(format!("> adb {}", args.join(" ")));
+        let result = self.run(args, timeout);
+        match &result {
+            Ok(output) => {
+                let message = text(output);
+                let code = output.status.code().unwrap_or(-1);
+                log(format!("< [exit {code}] {message}"));
+            }
+            Err(error) => log(format!("< {error:#}")),
+        }
+        result
+    }
+
+    fn run(&self, args: &[&str], timeout: Duration) -> Result<Output> {
+        let mut stdout = capture_file()?;
+        let mut stderr = capture_file()?;
+        let mut child = Command::new(&self.path)
+            .args(args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(stdout.try_clone()?)
+            .stderr(stderr.try_clone()?)
+            .spawn()?;
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+                result => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    result?;
+                    bail!("ADB command timed out after {} seconds", timeout.as_secs());
+                }
+            }
+        };
+        let read = |file: &mut fs::File| -> Result<Vec<u8>> {
+            file.seek(SeekFrom::Start(0))?;
+            let mut bytes = Vec::new();
+            file.take(OUTPUT_LIMIT + 1).read_to_end(&mut bytes)?;
+            ensure!(
+                bytes.len() as u64 <= OUTPUT_LIMIT,
+                "ADB output exceeded the read limit"
+            );
+            Ok(bytes)
+        };
+        Ok(Output {
+            status,
+            stdout: read(&mut stdout)?,
+            stderr: read(&mut stderr)?,
+        })
+    }
+
+    /// Shell command with the password piped into stdin, a timeout, and full
+    /// logging. The password is masked in the log.
+    fn shell(
+        &self,
+        serial: &str,
+        args: &[&str],
+        password: &str,
+        timeout: Duration,
+        log: &mut impl FnMut(String),
+    ) -> Result<Output> {
+        log(format!(
+            "> adb -s {serial} shell {}",
+            args.iter()
+                .map(|arg| if *arg == password { "*****" } else { arg })
+                .collect::<Vec<_>>()
+                .join(" ")
+        ));
+        let mut stdout = capture_file()?;
+        let mut stderr = capture_file()?;
+        let mut child = Command::new(&self.path)
+            .args(["-s", serial, "shell"])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(stdout.try_clone()?)
+            .stderr(stderr.try_clone()?)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .context("Start adb shell")?;
+        if let Some(mut stdin) = child.stdin.take() {
+            if !password.is_empty() {
+                let _ = writeln!(stdin, "{password}");
+            }
+        }
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+                result => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    result?;
+                    bail!("adb shell timed out after {} seconds", timeout.as_secs());
+                }
+            }
+        };
+        let read = |file: &mut fs::File| -> Result<Vec<u8>> {
+            file.seek(SeekFrom::Start(0))?;
+            let mut bytes = Vec::new();
+            file.take(OUTPUT_LIMIT + 1).read_to_end(&mut bytes)?;
+            ensure!(
+                bytes.len() as u64 <= OUTPUT_LIMIT,
+                "ADB output exceeded the read limit"
+            );
+            Ok(bytes)
+        };
+        let output = Output {
+            status,
+            stdout: read(&mut stdout)?,
+            stderr: read(&mut stderr)?,
+        };
+        log(format!(
+            "< [exit {}] {}",
+            output.status.code().unwrap_or(-1),
+            text(&output)
+        ));
+        Ok(output)
+    }
+
+    pub fn device(&self, log: &mut impl FnMut(String)) -> Result<Device> {
+        let output = self.run_logged(&["devices", "-l"], log)?;
+        ensure!(output.status.success(), "adb devices: {}", text(&output));
+        select_device(&String::from_utf8_lossy(&output.stdout))
+    }
+
+    pub fn installed_versions(
+        &self,
+        serial: &str,
+        password: &str,
+        log: &mut impl FnMut(String),
+    ) -> Result<BTreeMap<String, u64>> {
+        let output = self.shell(
+            serial,
+            &[
+                "pm",
+                "list",
+                "packages",
+                "--show-versioncode",
+                "--user",
+                "current",
+            ],
+            password,
+            SHELL_TIMEOUT,
+            log,
+        )?;
+        ensure!(
+            output.status.success(),
+            "Read installed versions: {}",
+            text(&output)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        parse_installed_versions(&stdout)
+    }
+
+    pub fn open_settings(&self, serial: &str, password: &str, log: &mut impl FnMut(String)) -> Result<()> {
+        let output = self.shell(
+            serial,
+            &["am", "start", "-W", "-a", "android.settings.SETTINGS"],
+            password,
+            SHELL_TIMEOUT,
+            log,
+        )?;
+        let message = text(&output);
+        ensure!(
+            output.status.success() && message.lines().any(|line| line.trim() == "Status: ok"),
+            "Android could not open Settings: {message}"
+        );
+        Ok(())
+    }
+
+    /// Checks that the debug shell is authorized, entering the stored password
+    /// after a head unit reboot. The final `id` output proves the access.
+    pub fn authorize_shell(
+        &self,
+        serial: &str,
+        password: &str,
+        log: &mut impl FnMut(String),
+    ) -> Result<()> {
+        let output = self.shell(serial, &["id"], password, SHELL_TIMEOUT, log)?;
+        let message = text(&output);
+        if shell_authorized(&message) {
+            return Ok(());
+        }
+        ensure!(
+            message.contains("Please enter password"),
+            "Shell is not authorized: {message}"
+        );
+        log("< The shell asks for the password — sending the stored one".to_owned());
+        let output = self.shell(serial, &["password", password], password, SHELL_TIMEOUT, log)?;
+        let message = text(&output);
+        ensure!(
+            password_accepted(&message),
+            "The head unit rejected the shell password: {message}"
+        );
+        let output = self.shell(serial, &["id"], password, SHELL_TIMEOUT, log)?;
+        let message = text(&output);
+        ensure!(shell_authorized(&message), "Shell is still not authorized: {message}");
+        Ok(())
+    }
+
+    /// `true` when the file exists in `/data/local/tmp` (or the path given).
+    pub fn file_present(
+        &self,
+        serial: &str,
+        password: &str,
+        path: &str,
+        log: &mut impl FnMut(String),
+    ) -> Result<bool> {
+        let output = self.shell(serial, &["ls", "-l", path], password, SHELL_TIMEOUT, log)?;
+        Ok(output.status.success())
+    }
+
+    /// Uploads one local file with `adb push` (the transfer does not need the
+    /// shell password) and logs the sizes on both ends.
+    pub fn push_file(
+        &self,
+        serial: &str,
+        local: &Path,
+        remote: &str,
+        log: &mut impl FnMut(String),
+    ) -> Result<()> {
+        let local_name = local.to_string_lossy().into_owned();
+        let output = self.run_with_timeout(
+            &["-s", serial, "push", &local_name, remote],
+            PUSH_TIMEOUT,
+            log,
+        )?;
+        ensure!(output.status.success(), "adb push: {}", text(&output));
+        Ok(())
+    }
+
+    /// Uploads the installer dex from the bundled assets when it is missing.
+    pub fn deploy_helper(
+        &self,
+        serial: &str,
+        password: &str,
+        log: &mut impl FnMut(String),
+    ) -> Result<()> {
+        if self.file_present(serial, password, HELPER_DEX, log)? {
+            log(format!(
+                "< {HELPER_DEX} is already on the head unit — skipping the upload"
+            ));
+            return Ok(());
+        }
+        log(format!(
+            "> Deploying InstallHelper.dex ({} bytes) to {HELPER_DEX}",
+            helper_dex().len()
+        ));
+        let local = std::env::temp_dir().join("InstallHelper.dex");
+        fs::write(&local, helper_dex()).context("Write InstallHelper.dex to the temp folder")?;
+        let result = (|| -> Result<()> {
+            self.push_file(serial, &local, HELPER_DEX, log)?;
+            let output =
+                self.shell(serial, &["chmod", "644", HELPER_DEX], password, SHELL_TIMEOUT, log)?;
+            ensure!(output.status.success(), "chmod: {}", text(&output));
+            ensure!(
+                self.file_present(serial, password, HELPER_DEX, log)?,
+                "InstallHelper.dex did not land in /data/local/tmp"
+            );
+            Ok(())
+        })();
+        let _ = fs::remove_file(&local);
+        result
+    }
+
+    /// Installs one APK with the helper: the session commits without the
+    /// `INSTALL_FROM_ADB` flag, and the commit id is returned.
+    pub fn install_apk(
+        &self,
+        serial: &str,
+        password: &str,
+        package: &str,
+        log: &mut impl FnMut(String),
+    ) -> Result<u64> {
+        let remote = format!("{REMOTE_APK_DIR}/{package}.apk");
+        let output = self.shell(
+            serial,
+            &[
+                &format!("CLASSPATH={HELPER_DEX}"),
+                "app_process",
+                "/system/bin",
+                "InstallHelper",
+                &remote,
+            ],
+            password,
+            INSTALL_TIMEOUT,
+            log,
+        )?;
+        let message = text(&output);
+        ensure!(output.status.success(), "InstallHelper: {message}");
+        parse_committed_session(&message).with_context(|| format!("Install {package}"))
+    }
+
+    /// Uploads one APK to `/data/local/tmp/<package>.apk` — the only folder
+    /// the system installer can read.
+    pub fn push_apk(
+        &self,
+        serial: &str,
+        local: &Path,
+        package: &str,
+        log: &mut impl FnMut(String),
+    ) -> Result<()> {
+        let remote = format!("{REMOTE_APK_DIR}/{package}.apk");
+        log(format!(
+            "> Transferring {package} — {} bytes",
+            std::fs::metadata(local).map(|metadata| metadata.len()).unwrap_or(0)
+        ));
+        self.push_file(serial, local, &remote, log)
+    }
+}
+
+fn parse_installed_versions(output: &str) -> Result<BTreeMap<String, u64>> {
+    let mut versions = BTreeMap::new();
+    for line in output.lines().map(str::trim) {
+        if let Some(line) = line.strip_prefix("package:") {
+            let (name, code) = line
+                .split_once(" versionCode:")
+                .context("Installed package record has no version code")?;
+            ensure!(
+                !name.is_empty(),
+                "Installed package record has no package name"
+            );
+            let code = code
+                .trim()
+                .parse()
+                .context("Invalid installed version code")?;
+            let previous = versions.insert(name.to_owned(), code);
+            ensure!(
+                previous.is_none_or(|version| version == code),
+                "Conflicting installed version codes"
+            );
+        }
+    }
+    ensure!(
+        !versions.is_empty(),
+        "ADB returned no installed package records"
+    );
+    Ok(versions)
+}
+
+/// The shell is authorized when `id` reports the shell user.
+fn shell_authorized(output: &str) -> bool {
+    output.contains("uid=2000(shell)")
+}
+
+/// The firmware answers `PASSWORD IS RIGHT` and exits with code 1 — the exit
+/// code is normal, the line is the success marker.
+fn password_accepted(output: &str) -> bool {
+    output.contains("PASSWORD IS RIGHT")
+}
+
+/// The helper prints `session=<id>` and `committed=<id>`; the commit id is
+/// the installation result.
+fn parse_committed_session(output: &str) -> Result<u64> {
+    let mut session: Option<u64> = None;
+    let mut committed: Option<u64> = None;
+    for line in output.lines().map(str::trim) {
+        if let Some(rest) = line.strip_prefix("session=") {
+            session = rest.parse().ok();
+        }
+        if let Some(rest) = line.strip_prefix("committed=") {
+            committed = rest.parse().ok();
+        }
+    }
+    match (session, committed) {
+        (Some(_), Some(committed)) => Ok(committed),
+        _ => bail!("The installer session did not commit: {output}"),
+    }
+}
+fn capture_file() -> Result<fs::File> {
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let file = std::env::temp_dir().join(format!(
+        "mazda-adb-output-{}-{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    Ok(fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+        .open(file)?)
+}
+
+fn select_device(output: &str) -> Result<Device> {
+    let (_, lines) = output
+        .split_once("List of devices attached")
+        .context("Missing ADB device list")?;
+    let mut status = Device::Disconnected;
+    for line in lines.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(serial), Some(state)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        if status != Device::Disconnected {
+            return Ok(Device::Multiple);
+        }
+        status = match state {
+            "device" => Device::Ready(serial.to_owned()),
+            "unauthorized" => Device::Unauthorized,
+            _ => Device::Offline,
+        };
+    }
+    Ok(status)
+}
+
+fn text(output: &Output) -> String {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    [stdout.trim(), stderr.trim()]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn committed_session_is_parsed() {
+        assert_eq!(
+            parse_committed_session("session=893426359\ncommitted=893426359").unwrap(),
+            893426359
+        );
+        assert!(parse_committed_session("session=1").is_err());
+        assert!(parse_committed_session("").is_err());
+    }
+
+    #[test]
+    fn shell_authorization_is_detected() {
+        assert!(shell_authorized("uid=2000(shell) uid=2000 gid=2000"));
+        assert!(!shell_authorized("Please enter password, use \"adb shell password\""));
+        assert!(password_accepted("PASSWORD IS RIGHT"));
+        assert!(!password_accepted("WRONG PASSWORD"));
+    }
+
+    #[test]
+    fn bundled_adb_starts_and_repairs_incomplete_files() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let folder =
+            std::env::temp_dir().join(format!("ez6-adb-test-{}-{stamp}", std::process::id()));
+        fs::create_dir(&folder).unwrap();
+        let result = (|| -> Result<()> {
+            let mut messages = Vec::new();
+            let adb = bundled_adb(&folder, &mut |entry| messages.push(entry))?;
+            assert_eq!(adb.path, folder.join("adb.exe"));
+            assert!(messages
+                .iter()
+                .any(|entry| entry.contains(BUNDLED_ADB_VERSION)));
+            fs::write(folder.join("AdbWinApi.dll"), b"incomplete")?;
+            bundled_adb(&folder, &mut |_| {})?;
+            for &(name, bytes) in BUNDLED_FILES {
+                assert!(matches_bundle(&folder.join(name), bytes)?);
+            }
+            Ok(())
+        })();
+        for &(name, _) in BUNDLED_FILES {
+            let _ = fs::remove_file(folder.join(name));
+        }
+        let _ = fs::remove_dir(&folder);
+        result.unwrap();
+    }
+
+    #[test]
+    fn device_scan_handles_startup_output_and_ambiguous_targets() {
+        let header = "* daemon started successfully\nList of devices attached\n";
+        let scan = |lines| select_device(&format!("{header}{lines}")).unwrap();
+        assert_eq!(
+            scan("phone unauthorized\nez6 device product:j90a"),
+            Device::Multiple
+        );
+        assert_eq!(scan("phone device\nez6 device"), Device::Multiple);
+        assert_eq!(scan("ez6 offline"), Device::Offline);
+        assert_eq!(scan(""), Device::Disconnected);
+        assert!(select_device("error: could not start server").is_err());
+    }
+
+    #[test]
+    fn installed_versions_require_valid_records() {
+        let versions = parse_installed_versions(
+            "package:com.example.one versionCode:12\r\npackage:com.example.two versionCode:4294967297\r\n"
+        ).unwrap();
+        assert_eq!(versions.get("com.example.one"), Some(&12));
+        assert_eq!(versions.get("com.example.two"), Some(&4294967297));
+        assert!(parse_installed_versions("Error: a permission is required.").is_err());
+        assert!(parse_installed_versions("package:com.example.one").is_err());
+    }
+}

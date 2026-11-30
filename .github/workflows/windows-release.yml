@@ -1,0 +1,74 @@
+name: Windows release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    env:
+      CARGO_TARGET_DIR: app/target
+    outputs:
+      filename: ${{ steps.package.outputs.filename }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Prepare pinned ADB bundle
+        run: ./scripts/prepare-adb.ps1
+      - name: Test
+        run: cargo test --manifest-path app/Cargo.toml --locked
+      - name: Build
+        run: cargo build --manifest-path app/Cargo.toml --release --locked
+      - name: Package executable and checksum
+        id: package
+        shell: pwsh
+        run: |
+          $version = (cargo metadata --manifest-path app/Cargo.toml --locked --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
+            throw 'Release tag must match Cargo package version'
+          }
+          $file = "EZ6APKSetup-v$version.exe"
+          New-Item -ItemType Directory dist
+          Copy-Item app/target/release/EZ6APKSetup.exe "dist/$file"
+          $hash = (Get-FileHash -Algorithm SHA256 "dist/$file").Hash.ToLowerInvariant()
+          "$hash  $file" | Set-Content "dist/$file.sha256" -Encoding ascii
+          "filename=$file" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: dist/*
+          if-no-files-found: error
+
+  draft-release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-x64
+          path: dist
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_FILE: ${{ needs.build.outputs.filename }}
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum --check "$RELEASE_FILE.sha256"
+          gh release create "$GITHUB_REF_NAME" "$RELEASE_FILE" "$RELEASE_FILE.sha256" \
+            --verify-tag --draft --title "EZ-6 APK Setup $GITHUB_REF_NAME" --notes-file ../RELEASE_NOTES.md

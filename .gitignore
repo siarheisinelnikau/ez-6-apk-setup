@@ -1,0 +1,38 @@
+# Local credentials, device notes, dumps, and test data
+.env
+.env.*
+/_internal/
+/target/
+/apk/
+*.apk
+*.jar
+*.dex
+*.class
+*.log
+*.pem
+*.pfx
+*.p12
+*.key
+*.jks
+*.keystore
+/adbkey
+/adbkey.pub
+
+# Bundled installer helper (the dex is built from docs/InstallHelper.java)
+!/app/Assets/helper/InstallHelper.dex
+!/app/Assets/helper/ez6_payload.txt
+!/app/Assets/helper/ez6_unlock.sh
+
+# Build artifacts and local tooling
+target/
+dist/
+/app/bin/
+/app/Assets/adb/
+*.exe
+*.dll
+*.sha256
+*.pending.*
+*.backup.*
+.vs/
+Thumbs.db
+Desktop.ini
