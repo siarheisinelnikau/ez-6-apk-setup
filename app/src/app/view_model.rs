@@ -58,6 +58,7 @@ impl App {
             pins: &self.pins,
             password: &self.settings.password,
             prefix: &self.settings.prefix,
+            copied_pin: self.copied_pin,
             settings_saved: self.settings_saved,
             device: &self.device,
             removal: &self.removal,

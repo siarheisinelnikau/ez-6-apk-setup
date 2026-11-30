@@ -147,6 +147,11 @@ fn zz_print_codes() {
     use time::Month::{December, November};
     for (m, d) in [(November, 30u8), (December, 1), (December, 2)] {
         let day = Date::from_calendar_date(2026, m, d).unwrap();
-        println!("2026-{:02}-{:02} -> {}", u8::from(m), d, code_for("", 1962, day, 8));
+        println!(
+            "2026-{:02}-{:02} -> {}",
+            u8::from(m),
+            d,
+            code_for("", 1962, day, 8)
+        );
     }
 }

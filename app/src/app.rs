@@ -88,6 +88,8 @@ const ADB_POLL_TIMER: usize = 5;
 const SPLASH_TIMER: usize = 6;
 const LOG_COPY_TIMER: usize = 7;
 const SPLASH_WATCHDOG_TIMER: usize = 8;
+/// One-shot: how long a copied engineering menu code stays highlighted.
+const PIN_COPY_TIMER: usize = 9;
 const SPLASH_DURATION: Duration = Duration::from_millis(1_720);
 const STARTUP_REVEAL_DURATION: Duration = Duration::from_millis(440);
 const PAGE_DURATION: Duration = Duration::from_millis(240);
@@ -126,6 +128,8 @@ struct App {
     logs: Vec<String>,
     logs_top: usize,
     log_copy_feedback: Option<LogCopyFeedback>,
+    /// Which of the three offered engineering menu codes is on the clipboard.
+    copied_pin: Option<usize>,
     pending_log_copy: Option<PendingLogCopy>,
     confirm_clear_logs: bool,
     apps_top: usize,
@@ -264,6 +268,7 @@ impl App {
             logs: Vec::new(),
             logs_top: 0,
             log_copy_feedback: None,
+            copied_pin: None,
             pending_log_copy: None,
             confirm_clear_logs: false,
             apps_top: 0,

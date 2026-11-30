@@ -577,3 +577,24 @@ fn the_offered_codes_follow_the_vin_the_prefix_and_the_length() {
     app.refresh_pins(day);
     assert_eq!(app.pins.items[1].1, "5f2dbec02e42");
 }
+
+#[test]
+fn clicking_an_offered_code_copies_that_one_code() {
+    let mut app = with_saved_vin();
+    let copied = std::cell::RefCell::new(Vec::new());
+    for index in 0..3 {
+        app.copy_pin(index, |_, text| {
+            copied.borrow_mut().push(text.to_owned());
+            ClipboardWrite::Copied
+        });
+    }
+    assert_eq!(copied.borrow()[1], app.pins.items[1].1);
+    assert_eq!(app.copied_pin, Some(2));
+}
+
+#[test]
+fn a_code_that_never_reached_the_clipboard_stays_unlit() {
+    let mut app = with_saved_vin();
+    app.copy_pin(1, |_, _| ClipboardWrite::Busy);
+    assert_eq!(app.copied_pin, None);
+}

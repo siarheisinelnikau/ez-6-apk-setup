@@ -34,6 +34,12 @@ impl App {
                     SPLASH_WATCHDOG_TIMER if self.splash_first_presented_at.is_none() => {
                         self.finish_splash();
                     }
+                    PIN_COPY_TIMER => {
+                        unsafe { KillTimer(self.window, PIN_COPY_TIMER) };
+                        if self.copied_pin.take().is_some() {
+                            self.mark_dirty();
+                        }
+                    }
                     LOG_COPY_TIMER => {
                         unsafe { KillTimer(self.window, LOG_COPY_TIMER) };
                         if self.pending_log_copy.is_some() {
