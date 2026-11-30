@@ -1,4 +1,4 @@
-// HTTP поверх WinHTTP — механизм обновлений. Перенесено из Desktop Radio.
+// HTTP over WinHTTP — the update mechanism. Ported from Desktop Radio.
 use anyhow::{bail, Context, Result};
 use std::{
     ffi::c_void,

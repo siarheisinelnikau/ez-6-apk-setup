@@ -6,7 +6,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::{Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::Command,
     ptr::null,
@@ -107,18 +107,8 @@ pub fn check() -> Result<Check> {
     if version <= Version::parse(env!("CARGO_PKG_VERSION"))? {
         return Ok(Check::Current);
     }
-    let arch = if cfg!(target_arch = "aarch64") {
-        "arm64"
-    } else {
-        "x64"
-    };
-    let generic = format!("EZ6APKSetup-v{version}.exe");
-    let specific = format!("EZ6APKSetup-v{version}-{arch}.exe");
-    let Some(executable) = response
-        .assets
-        .iter()
-        .find(|asset| asset.name == specific)
-        .or_else(|| response.assets.iter().find(|asset| asset.name == generic))
+    let Some(executable) =
+        compatible_executable(&response.assets, &version, std::env::consts::ARCH)
     else {
         return Ok(Check::NoRelease);
     };
@@ -139,6 +129,28 @@ pub fn check() -> Result<Check> {
         executable: executable.clone(),
         checksum: checksum.clone(),
     }))
+}
+
+fn compatible_executable<'a>(
+    assets: &'a [Asset],
+    version: &Version,
+    arch: &str,
+) -> Option<&'a Asset> {
+    let suffix = match arch {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        _ => return None,
+    };
+    let name = format!("EZ6APKSetup-v{version}-{suffix}.exe");
+    assets.iter().find(|asset| asset.name == name).or_else(|| {
+        // The workflow builds a single x64 asset when the filename has no suffix.
+        if arch == "x86_64" {
+            let name = format!("EZ6APKSetup-v{version}.exe");
+            assets.iter().find(|asset| asset.name == name)
+        } else {
+            None
+        }
+    })
 }
 
 fn release_token() -> Result<Option<String>> {
@@ -293,20 +305,20 @@ pub fn download(release: &Release, progress: impl Fn(u8)) -> Result<()> {
 }
 
 fn verify(path: &Path, expected: &str) -> Result<()> {
-    let data = fs::read(path)?;
+    let mut file = fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    let mut header = [0; 64];
+    file.read_exact(&mut header)
+        .context("Read the Windows executable header")?;
     ensure!(
-        (data.len() as u64) <= MAX_EXE && data.starts_with(b"MZ"),
+        size <= MAX_EXE && header.starts_with(b"MZ"),
         "Invalid Windows executable"
     );
-    ensure!(
-        format!("{:x}", Sha256::digest(&data)) == expected,
-        "Staged update checksum did not match"
-    );
-    let offset = u32::from_le_bytes(
-        data.get(60..64)
-            .context("Incomplete PE header")?
-            .try_into()?,
-    ) as usize;
+    let offset = u64::from(u32::from_le_bytes(header[60..64].try_into()?));
+    ensure!(offset + 6 <= size, "Incomplete PE header");
+    file.seek(SeekFrom::Start(offset))?;
+    let mut pe = [0; 6];
+    file.read_exact(&mut pe).context("Read the PE header")?;
     let machine = if cfg!(target_arch = "aarch64") {
         0xaa64u16
     } else {
@@ -314,9 +326,15 @@ fn verify(path: &Path, expected: &str) -> Result<()> {
     }
     .to_le_bytes();
     ensure!(
-        data.get(offset..offset.saturating_add(6))
-            == Some(&[b'P', b'E', 0, 0, machine[0], machine[1]]),
+        pe == [b'P', b'E', 0, 0, machine[0], machine[1]],
         "Wrong executable architecture"
+    );
+    file.rewind()?;
+    let mut digest = Sha256::new();
+    let read = io::copy(&mut file.take(MAX_EXE + 1), &mut digest)?;
+    ensure!(
+        read == size && format!("{:x}", digest.finalize()) == expected,
+        "Staged update checksum did not match"
     );
     Ok(())
 }
@@ -387,9 +405,17 @@ pub fn cleanup(key: &str) {
         return;
     }
     let filename = helper_path(key);
+    let session_files = std::env::current_exe()
+        .ok()
+        .map(|exe| [sibling(&exe, key, "pending"), sibling(&exe, key, "backup")]);
     std::thread::spawn(move || {
         for _ in 0..20 {
             if !filename.exists() || fs::remove_file(&filename).is_ok() {
+                if let Some(files) = session_files {
+                    for path in files.into_iter().flatten() {
+                        let _ = fs::remove_file(path);
+                    }
+                }
                 return;
             }
             std::thread::sleep(Duration::from_millis(250));
@@ -452,6 +478,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_single_x64_release_does_not_offer_an_update_to_an_arm64_build() {
+        let version = Version::new(1, 0, 0);
+        let mut assets = vec![Asset {
+            id: 1,
+            name: "EZ6APKSetup-v1.0.0.exe".to_owned(),
+            size: 1,
+        }];
+        assert_eq!(
+            compatible_executable(&assets, &version, "x86_64")
+                .unwrap()
+                .id,
+            1
+        );
+        assert!(compatible_executable(&assets, &version, "aarch64").is_none());
+        assets.push(Asset {
+            id: 2,
+            name: "EZ6APKSetup-v1.0.0-arm64.exe".to_owned(),
+            size: 1,
+        });
+        assert_eq!(
+            compatible_executable(&assets, &version, "aarch64")
+                .unwrap()
+                .id,
+            2
+        );
+    }
+
+    #[test]
     fn asset_download_redirects_are_limited_to_https_github_hosts() -> Result<()> {
         for address in [
             "https://release-assets.githubusercontent.com/asset?signature=fixture",
@@ -469,6 +523,37 @@ mod tests {
             assert!(validate_asset_redirect(&Url::parse(address)?).is_err());
         }
         Ok(())
+    }
+
+    #[test]
+    fn verification_hashes_the_entire_executable() -> Result<()> {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "ez6-update-verify-{}-{stamp}.exe",
+            std::process::id()
+        ));
+        let mut data = vec![0; 128 * 1024];
+        data[..2].copy_from_slice(b"MZ");
+        data[60..64].copy_from_slice(&64_u32.to_le_bytes());
+        data[64..68].copy_from_slice(b"PE\0\0");
+        let machine = if cfg!(target_arch = "aarch64") {
+            0xaa64u16
+        } else {
+            0x8664u16
+        };
+        data[68..70].copy_from_slice(&machine.to_le_bytes());
+        let expected = format!("{:x}", Sha256::digest(&data));
+        fs::write(&path, &data)?;
+        let result = (|| -> Result<()> {
+            verify(&path, &expected)?;
+            *data.last_mut().unwrap() = 1;
+            fs::write(&path, &data)?;
+            let error = verify(&path, &expected).unwrap_err();
+            assert!(error.to_string().contains("checksum did not match"));
+            Ok(())
+        })();
+        let cleanup = fs::remove_file(&path);
+        result.and(cleanup.map_err(Into::into))
     }
 
     #[test]

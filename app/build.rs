@@ -34,16 +34,13 @@ fn main() {
         .expect("read ADB package version");
     println!("cargo:rustc-env=BUNDLED_ADB_VERSION={version}");
 
-    let helper_assets = std::path::Path::new("Assets/helper");
-    for name in ["InstallHelper.dex"] {
-        let path = helper_assets.join(name);
-        println!("cargo:rerun-if-changed={}", path.display());
-        assert!(
-            path.is_file(),
-            "Missing {}. See docs/InstallHelper.java for the source.",
-            path.display()
-        );
-    }
+    let helper = std::path::Path::new("Assets/helper/InstallHelper.dex");
+    println!("cargo:rerun-if-changed={}", helper.display());
+    assert!(
+        helper.is_file(),
+        "Missing {}. See docs/InstallHelper.java for the source.",
+        helper.display()
+    );
 
     let mut resources = winresource::WindowsResource::new();
     resources.set_manifest_file("Assets/MazdaEZ6Installer.manifest");

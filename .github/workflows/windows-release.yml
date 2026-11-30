@@ -24,6 +24,10 @@ jobs:
           persist-credentials: false
       - name: Prepare pinned ADB bundle
         run: ./scripts/prepare-adb.ps1
+      - name: Format and lints
+        run: |
+          cargo fmt --manifest-path app/Cargo.toml --check
+          cargo clippy --manifest-path app/Cargo.toml --all-targets --locked -- -D warnings
       - name: Test
         run: cargo test --manifest-path app/Cargo.toml --locked
       - name: Build

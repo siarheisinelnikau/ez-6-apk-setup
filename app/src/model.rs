@@ -64,8 +64,6 @@ pub enum CodeLength {
 }
 
 impl CodeLength {
-    pub const MAX: usize = 32;
-
     pub fn exact(self) -> Option<usize> {
         match self {
             Self::Six => Some(6),
@@ -73,6 +71,16 @@ impl CodeLength {
             Self::Twelve => Some(12),
             Self::Any => None,
         }
+    }
+
+    pub fn limit(self) -> usize {
+        self.exact().unwrap_or(32)
+    }
+
+    pub fn accepts(self, code: &str) -> bool {
+        !code.is_empty()
+            && code.len() <= self.limit()
+            && code.bytes().all(|byte| byte.is_ascii_alphanumeric())
     }
 }
 
@@ -173,6 +181,9 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 pub fn format_size(size: u64, language: Language) -> String {
+    if size < 1024 {
+        return format!("{size} {}", language.text("B", "Б"));
+    }
     let size = size as f64;
     if size >= 1024. * 1024. * 1024. {
         format!(
@@ -194,6 +205,22 @@ pub fn format_size(size: u64, language: Language) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_codes_respect_fixed_and_unrestricted_lengths() {
+        assert!(CodeLength::Six.accepts("Abc123"));
+        assert!(!CodeLength::Six.accepts("Abc1234"));
+        assert!(CodeLength::Any.accepts(&"a".repeat(32)));
+        assert!(!CodeLength::Any.accepts(&"a".repeat(33)));
+        assert!(!CodeLength::Any.accepts("A B"));
+    }
+
+    #[test]
+    fn sub_kilobyte_files_display_the_byte_count() {
+        assert_eq!(format_size(0, Language::English), "0 B");
+        assert_eq!(format_size(1023, Language::Russian), "1023 Б");
+        assert_eq!(format_size(1024, Language::English), "1 KB");
+    }
 
     #[test]
     fn legacy_settings_use_defaults_for_missing_keys() {

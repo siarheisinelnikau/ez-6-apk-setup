@@ -1883,71 +1883,60 @@ impl Draw<'_> {
             motion.scene,
         );
 
-        let (message, color) = if !demo && step.kind.can_check_adb() && outcome != Outcome::Skipped
-        {
-            match outcome {
-                Outcome::Success | Outcome::AlreadyPresent => {
-                    (self.t(step.success.0, step.success.1), p.good)
-                }
-                Outcome::Failure | Outcome::Denied => {
-                    (self.t(step.failure.0, step.failure.1), p.bad)
-                }
-                Outcome::Skipped | Outcome::Unavailable => unreachable!(),
-                Outcome::Pending if selected_current && check_cancelled => {
-                    (self.t("Check cancelled.", "Проверка отменена."), p.muted)
-                }
-                Outcome::Pending if selected_current && checking => {
-                    (self.t(step.pending.0, step.pending.1), p.accent)
-                }
-                Outcome::Pending => (
-                    self.t("Waiting to check ADB.", "Ожидает проверки ADB."),
-                    p.muted,
-                ),
+        let adb_step = !demo && step.kind.can_check_adb();
+        let ((en, ru), color) = match outcome {
+            Outcome::Pending if adb_step && selected_current && check_cancelled => {
+                (("Check cancelled.", "Проверка отменена."), p.muted)
             }
-        } else {
-            let ((en, ru), color) = match outcome {
-                Outcome::Pending if selected_current && package_checking => (
-                    (
-                        "Reading installed versions…",
-                        "Читаем версии пакетов на ГУ…",
-                    ),
-                    p.accent,
+            Outcome::Pending if adb_step && selected_current && checking => {
+                (step.pending, p.accent)
+            }
+            Outcome::Pending if adb_step => {
+                (("Waiting to check ADB.", "Ожидает проверки ADB."), p.muted)
+            }
+            Outcome::Pending if selected_current && package_checking => (
+                (
+                    "Reading installed versions…",
+                    "Читаем версии пакетов на ГУ…",
                 ),
-                Outcome::Pending => (step.pending, p.muted),
-                Outcome::Success => (step.success, p.good),
-                Outcome::AlreadyPresent if step.kind == StepKind::InstallerCheck => (
-                    (
-                        "The installer API is already responding.",
-                        "API установки уже отвечает.",
-                    ),
-                    p.good,
+                p.accent,
+            ),
+            Outcome::Pending => (step.pending, p.muted),
+            Outcome::Success => (step.success, p.good),
+            Outcome::AlreadyPresent if adb_step => (step.success, p.good),
+            Outcome::AlreadyPresent if step.kind == StepKind::InstallerCheck => (
+                (
+                    "The installer API is already responding.",
+                    "API установки уже отвечает.",
                 ),
-                Outcome::AlreadyPresent => (
-                    (
-                        "The expected apps are already present.",
-                        "Ожидаемые приложения уже на ГУ.",
-                    ),
-                    p.good,
+                p.good,
+            ),
+            Outcome::AlreadyPresent => (
+                (
+                    "The expected apps are already present.",
+                    "Ожидаемые приложения уже на ГУ.",
                 ),
-                Outcome::Skipped => (("This step was skipped.", "Этот этап пропущен."), p.muted),
-                Outcome::Unavailable => (
-                    (
-                        "A supported firmware installer is required.",
-                        "Нужен поддерживаемый интерфейс установки.",
-                    ),
-                    p.warning,
+                p.good,
+            ),
+            Outcome::Skipped => (("This step was skipped.", "Этот этап пропущен."), p.muted),
+            Outcome::Unavailable => (
+                (
+                    "A supported firmware installer is required.",
+                    "Нужен поддерживаемый интерфейс установки.",
                 ),
-                Outcome::Failure => (step.failure, p.bad),
-                Outcome::Denied => (
-                    (
-                        "The firmware blocked this package.",
-                        "Прошивка отклонила пакет.",
-                    ),
-                    p.bad,
+                p.warning,
+            ),
+            Outcome::Failure => (step.failure, p.bad),
+            Outcome::Denied if adb_step => (step.failure, p.bad),
+            Outcome::Denied => (
+                (
+                    "The firmware blocked this package.",
+                    "Прошивка отклонила пакет.",
                 ),
-            };
-            (self.t(en, ru), color)
+                p.bad,
+            ),
         };
+        let message = self.t(en, ru);
         let notice = A::new(dx, detail.y + 229., dw, 114.);
         self.canvas.panel(
             notice,
@@ -2166,9 +2155,7 @@ impl Draw<'_> {
                         13,
                     );
                 }
-                Outcome::Pending
-                    if !demo && progress.kind() == Some(StepKind::Reconnect) =>
-                {
+                Outcome::Pending if !demo && progress.kind() == Some(StepKind::Reconnect) => {
                     self.choice(
                         secondary,
                         Action::CancelProgressCheck,
@@ -2189,8 +2176,9 @@ impl Draw<'_> {
                         13,
                     );
                 }
-                Outcome::Pending if !demo && progress.kind().is_some_and(StepKind::is_install_stage)
-                    => {
+                Outcome::Pending
+                    if !demo && progress.kind().is_some_and(StepKind::is_install_stage) =>
+                {
                     self.choice(
                         secondary,
                         Action::CancelProgressCheck,
@@ -2208,14 +2196,19 @@ impl Draw<'_> {
                         Some(StepKind::InstallerVerify) => {
                             self.t("Verify the installer", "Проверить установщик")
                         }
-                        Some(StepKind::Admission) => {
-                            self.t("Check approval", "Проверить допуск")
-                        }
+                        Some(StepKind::Admission) => self.t("Check approval", "Проверить допуск"),
                         Some(StepKind::Transfer) => self.t("Transfer APKs", "Передать APK"),
                         Some(StepKind::Install) => self.t("Install APKs", "Установить APK"),
                         _ => self.t("Install", "Установить"),
                     };
-                    self.button(primary, Action::CheckProgressAdb, label, true, installing, 13);
+                    self.button(
+                        primary,
+                        Action::CheckProgressAdb,
+                        label,
+                        true,
+                        !installing,
+                        13,
+                    );
                 }
                 Outcome::Pending if !demo => {
                     let cancel = if checking {

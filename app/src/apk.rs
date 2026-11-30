@@ -8,6 +8,18 @@ mod manifest;
 
 const MANIFEST_LIMIT: u64 = 4 * 1024 * 1024;
 
+pub(crate) fn valid_package_name(name: &str) -> bool {
+    name == "android"
+        || (name.len() <= 255
+            && name.contains('.')
+            && name.split('.').all(|segment| {
+                segment.starts_with(|ch: char| ch.is_ascii_alphabetic())
+                    && segment
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            }))
+}
+
 pub struct Apk {
     pub path: PathBuf,
     pub name: String,
@@ -158,11 +170,11 @@ pub(crate) mod tests {
         chunk
     }
 
-    fn sample_manifest() -> Vec<u8> {
+    fn sample_manifest(package: &str) -> Vec<u8> {
         let strings = [
             "manifest",
             "package",
-            "com.example.sample",
+            package,
             "versionName",
             "1.2.3",
             "versionCode",
@@ -208,7 +220,8 @@ pub(crate) mod tests {
         let mut apk = ZipWriter::new(Cursor::new(Vec::new()));
         let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
         apk.start_file("AndroidManifest.xml", options).unwrap();
-        apk.write_all(&sample_manifest()).unwrap();
+        apk.write_all(&sample_manifest("com.example.sample"))
+            .unwrap();
         apk.finish().unwrap().into_inner()
     }
 
@@ -222,9 +235,26 @@ pub(crate) mod tests {
 
     #[test]
     fn truncated_binary_xml_returns_an_error() {
-        let bytes = sample_manifest();
+        let bytes = sample_manifest("com.example.sample");
         for length in 0..bytes.len() {
             assert!(manifest::read(&bytes[..length]).is_err());
+        }
+    }
+
+    #[test]
+    fn manifest_requires_a_valid_android_package_name() {
+        for package in ["android", "com.Example_2.sample"] {
+            let metadata = manifest::read(&sample_manifest(package)).unwrap();
+            assert_eq!(metadata.package, package);
+        }
+        for package in [
+            "invalid package",
+            "com..sample",
+            "com.2sample",
+            "com.sample/",
+        ] {
+            let error = manifest::read(&sample_manifest(package)).err().unwrap();
+            assert_eq!(error.to_string(), "Invalid Android package name");
         }
     }
 
