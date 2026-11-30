@@ -1,10 +1,8 @@
 import android.app.PendingIntent;
-import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
-import android.content.IntentFilter;
 import android.content.pm.PackageInstaller;
-import android.os.Handler;
+import android.content.pm.PackageManager;
 import android.os.Looper;
 
 import java.io.FileInputStream;
@@ -12,48 +10,47 @@ import java.io.OutputStream;
 
 /**
  * Installs one APK through PackageInstaller from the adb shell, the way the
- * head unit firmware allows it. Rebuild the bundled dex with
+ * head unit firmware allows it, then waits until the package manager reports
+ * the requested version. Rebuild the bundled dex with
  * scripts/build-helper.ps1.
  *
  * Run on the head unit:
  *   adb shell 'CLASSPATH=/data/local/tmp/InstallHelper.dex
- *       app_process /system/bin InstallHelper /data/local/tmp/app.apk'
+ *       app_process /system/bin InstallHelper /data/local/tmp/app.apk <package> <versionCode>'
  *
- * Output contract shared with the Windows app:
- *   session=<id>              a PackageInstaller session was created
- *   committed=<id>            the installer reported success
- *   failed=<status> <text>    the installer rejected the package (exit code 1)
- *   warning=no commit result  the result broadcast never arrived, so the
- *                             caller has to verify the installed versions
+ * Output contract shared with the Windows app: the last line decides the
+ * outcome, the exit code is not looked at.
+ *   session=<id>       a PackageInstaller session was created
+ *   committed=<id>     the requested version is installed
+ *   failed=<text>      the requested version never appeared
  */
 public class InstallHelper {
-    private static final String ACTION = "com.installhelper.INSTALL_COMPLETE";
-    /** Context.RECEIVER_NOT_EXPORTED (API 33); the installer sends the result. */
-    private static final int RECEIVER_NOT_EXPORTED = 0x4;
-    /** PackageInstaller commits asynchronously; how long to wait for it. */
-    private static final long COMMIT_TIMEOUT_MS = 60_000L;
-
-    /** PackageInstaller.EXTRA_STATUS of the answer, when one arrived. */
-    private static int status;
-    /** False until the result broadcast is handled or the wait times out. */
-    private static boolean answered;
+    /** The commit is asynchronous; how long to wait for the package. */
+    private static final long INSTALL_TIMEOUT_MS = 60_000L;
+    private static final long POLL_INTERVAL_MS = 500L;
 
     public static void main(String[] args) {
         try {
             run(args);
         } catch (Throwable t) {
-            System.err.println(t);
-            System.exit(1);
+            // The Windows app reads the outcome from these lines, so a crash
+            // has to report a failure the same way the installer does.
+            System.out.println("failed=" + t);
+            t.printStackTrace();
         }
     }
 
     static void run(String[] args) throws Exception {
-        if (args.length < 1) {
-            System.err.println("usage: InstallHelper <apk-path>");
+        if (args.length < 3) {
+            System.err.println("usage: InstallHelper <apk-path> <package> <versionCode>");
             return;
         }
         String apkPath = args[0];
+        String name = args[1];
+        long versionCode = Long.parseLong(args[2]);
 
+        // The system context needs a Looper of this thread; the message loop
+        // itself is never started, the installer is polled instead.
         Looper.prepare();
         Class<?> atClass = Class.forName("android.app.ActivityThread");
         Object thread = atClass.getMethod("systemMain").invoke(null);
@@ -62,7 +59,8 @@ public class InstallHelper {
         // otherwise AMS forbids the shell from creating it.
         Context shellCtx = ctx.createPackageContext("com.android.shell", 0);
 
-        PackageInstaller pm = ctx.getPackageManager().getPackageInstaller();
+        PackageManager pm = ctx.getPackageManager();
+        PackageInstaller installer = pm.getPackageInstaller();
         PackageInstaller.SessionParams params = new PackageInstaller.SessionParams(
                 PackageInstaller.SessionParams.MODE_FULL_INSTALL);
         // For a NEW package PMS checks the initiator against
@@ -75,11 +73,11 @@ public class InstallHelper {
         } catch (Exception e) {
             System.err.println("setInstallerPackageName failed: " + e);
         }
-        final int sessionId = pm.createSession(params);
+        int sessionId = installer.createSession(params);
         System.out.println("session=" + sessionId);
         System.out.flush();
 
-        PackageInstaller.Session session = pm.openSession(sessionId);
+        PackageInstaller.Session session = installer.openSession(sessionId);
         try {
             OutputStream out = session.openWrite("base.apk", 0, -1);
             FileInputStream in = new FileInputStream(apkPath);
@@ -97,78 +95,42 @@ public class InstallHelper {
             throw e;
         }
 
-        // The commit is asynchronous: listen for the result before committing,
-        // then keep this thread's message loop alive until it arrives.
-        BroadcastReceiver answer = new BroadcastReceiver() {
-            @Override
-            public void onReceive(Context from, Intent intent) {
-                if (!ACTION.equals(intent.getAction()) || answered) {
-                    return;
-                }
-                answered = true;
-                status = intent.getIntExtra(
-                        PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_SUCCESS);
-                report(status, intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE),
-                        sessionId);
-                Looper.myLooper().quit();
-            }
-        };
-        boolean listening = false;
-        try {
-            shellCtx.registerReceiver(answer, new IntentFilter(ACTION), RECEIVER_NOT_EXPORTED);
-            listening = true;
-        } catch (Throwable olderApiRejectsFlag) {
-            // Before API 33 the flag is unknown; the plain registration is
-            // enough for a broadcast the installer sends to our PendingIntent.
-            try {
-                shellCtx.registerReceiver(answer, new IntentFilter(ACTION), 0);
-                listening = true;
-            } catch (Throwable cannotListen) {
-                // Without a receiver the outcome stays unknown, as it used to be.
-                System.err.println("No commit broadcast: " + cannotListen);
-            }
-        }
+        // commit() insists on an IntentSender. Nobody listens for this one:
+        // the outcome is read from the package manager below, so the head unit
+        // never has to run anything of ours beyond this short-lived process.
         PendingIntent pending = PendingIntent.getBroadcast(
                 shellCtx,
                 sessionId,
-                new Intent(ACTION),
+                new Intent("com.installhelper.INSTALL_COMPLETE"),
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         session.commit(pending.getIntentSender());
         session.close();
 
-        if (!listening) {
-            report(PackageInstaller.STATUS_SUCCESS, null, sessionId);
+        // The commit runs on its own; the package manager is the only
+        // component that knows when the package is really there.
+        long deadline = System.currentTimeMillis() + INSTALL_TIMEOUT_MS;
+        long installed = versionCode(pm, name);
+        while (installed != versionCode && System.currentTimeMillis() < deadline) {
+            Thread.sleep(POLL_INTERVAL_MS);
+            installed = versionCode(pm, name);
+        }
+        if (installed == versionCode) {
+            System.out.println("committed=" + sessionId);
+            System.out.flush();
             return;
         }
-        Handler main = new Handler(Looper.myLooper());
-        main.postDelayed(new Runnable() {
-            @Override
-            public void run() {
-                if (!answered) {
-                    answered = true;
-                    status = PackageInstaller.STATUS_SUCCESS;
-                    report(status, null, sessionId);
-                    System.out.println("warning=no commit result");
-                    System.out.flush();
-                }
-                Looper.myLooper().quit();
-            }
-        }, COMMIT_TIMEOUT_MS);
-        Looper.loop();
-        if (status != PackageInstaller.STATUS_SUCCESS) {
-            System.exit(1);
-        }
+        System.out.println("failed=" + name + " " + versionCode + " is not installed ("
+                + (installed < 0 ? "package absent" : "still version " + installed) + ")");
+        System.out.flush();
     }
 
-    /** Prints the outcome in the form the Windows app parses. */
-    private static void report(int status, String reason, int sessionId) {
-        if (status == PackageInstaller.STATUS_SUCCESS) {
-            System.out.println("committed=" + sessionId);
-        } else if (reason == null || reason.isEmpty()) {
-            System.out.println("failed=" + status);
-        } else {
-            System.out.println("failed=" + status + " " + reason.replace('\n', ' '));
+    /** The installed versionCode of a package, or -1 when it is not installed. */
+    @SuppressWarnings("deprecation")
+    private static long versionCode(PackageManager pm, String name) {
+        try {
+            return pm.getPackageInfo(name, 0).getLongVersionCode();
+        } catch (Exception unknown) {
+            return -1;
         }
-        System.out.flush();
     }
 }
