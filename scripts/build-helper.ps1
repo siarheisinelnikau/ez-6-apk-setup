@@ -1,0 +1,62 @@
+# Rebuilds app/Assets/helper/InstallHelper.dex from docs/InstallHelper.java.
+# Requires a JDK and an Android SDK with Build-Tools (d8) and one platform jar.
+param(
+    [string]$Sdk,
+    [string]$BuildTools,
+    [string]$Platform
+)
+
+$ErrorActionPreference = 'Stop'
+$root = Join-Path $PSScriptRoot '..'
+$source = Join-Path $root 'docs/InstallHelper.java'
+$destination = Join-Path $root 'app/Assets/helper/InstallHelper.dex'
+
+if (-not $Sdk) {
+    $candidates = @($env:ANDROID_HOME, $env:ANDROID_SDK_ROOT,
+        (Join-Path $env:LOCALAPPDATA 'Android\Sdk'), 'C:\Android\Sdk')
+    $Sdk = $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) } | Select-Object -First 1
+}
+if (-not $Sdk -or -not (Test-Path -LiteralPath $Sdk -PathType Container)) {
+    throw 'No Android SDK found. Pass -Sdk <path>.'
+}
+
+if (-not $BuildTools) {
+    $BuildTools = Get-ChildItem -LiteralPath (Join-Path $Sdk 'build-tools') -Directory |
+        Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
+}
+$d8 = Join-Path $BuildTools 'd8.bat'
+if (-not (Test-Path -LiteralPath $d8 -PathType Leaf)) { throw "Missing d8 in $BuildTools" }
+
+if (-not $Platform) {
+    # The head unit runs Android 12; any equal or newer platform jar is usable.
+    $Platform = Get-ChildItem -LiteralPath (Join-Path $Sdk 'platforms') -Directory |
+        Where-Object { $_.Name -match '^android-\d+$' } |
+        Sort-Object { [int](($_.Name -split '-')[-1]) } |
+        Where-Object { [int](($_.Name -split '-')[-1]) -ge 31 } |
+        Select-Object -First 1 -ExpandProperty FullName
+}
+$jar = Join-Path $Platform 'android.jar'
+if (-not (Test-Path -LiteralPath $jar -PathType Leaf)) { throw "Missing android.jar in $Platform" }
+
+$work = Join-Path ([IO.Path]::GetTempPath()) ("mazda-ez6-helper-" + [guid]::NewGuid().ToString('N'))
+$classes = Join-Path $work 'classes'
+$dex = Join-Path $work 'dex'
+[void][IO.Directory]::CreateDirectory($classes)
+[void][IO.Directory]::CreateDirectory($dex)
+try {
+    & javac --release 8 -Xlint:-options -cp $jar -d $classes $source
+    if ($LASTEXITCODE -ne 0) { throw 'javac failed' }
+
+    # Every generated class belongs on the command line, including the
+    # anonymous inner classes javac names Outer$1.class.
+    $inputs = Get-ChildItem -LiteralPath $classes -Filter '*.class' -File | Select-Object -ExpandProperty FullName
+    & cmd.exe /c $d8 --release --lib $jar --min-api 29 --output $dex @inputs
+    if ($LASTEXITCODE -ne 0) { throw 'd8 failed' }
+
+    $built = Join-Path $dex 'classes.dex'
+    if (-not (Test-Path -LiteralPath $built -PathType Leaf)) { throw 'd8 produced no classes.dex' }
+    Copy-Item -LiteralPath $built -Destination $destination -Force
+    Write-Output ("Installed {0} ({1} bytes)" -f $destination, (Get-Item -LiteralPath $destination).Length)
+} finally {
+    Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+}

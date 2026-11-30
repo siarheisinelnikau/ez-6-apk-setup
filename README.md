@@ -97,11 +97,12 @@ Failure [INSTALL_FAILED_INTERNAL_ERROR]
 adb shell ls -l /data/local/tmp/InstallHelper.dex
 ```
 
-Файл весит около 3,6 КБ. Если его нет, соберите утилиту из исходника `docs/InstallHelper.java` в этом репозитории: скомпилируйте класс против `android.jar` API 30, превратите в DEX утилитой `d8` из Android SDK Build-Tools и загрузите на ГУ:
+Файл весит около 6 КБ. Если его нет, соберите утилиту из исходника `docs/InstallHelper.java` в этом репозитории — скриптом `scripts/build-helper.ps1` (нужны JDK и Android SDK с Build-Tools) или вручную: скомпилируйте класс против `android.jar`, превратите в DEX утилитой `d8` из Android SDK Build-Tools и загрузите на ГУ. В `d8` передавайте все скомпилированные классы, включая вложенные `InstallHelper$1.class` и `InstallHelper$2.class`, иначе утилита упадёт при запуске:
 
 ```powershell
-javac -cp android.jar -d classes InstallHelper.java
-d8 --lib android.jar --output dex classes\InstallHelper.class
+.\scripts\build-helper.ps1
+javac --release 8 -cp android.jar -d classes docs\InstallHelper.java
+d8 --release --lib android.jar --min-api 29 --output dex classes\InstallHelper.class classes\InstallHelper$1.class classes\InstallHelper$2.class
 adb push dex\classes.dex /data/local/tmp/InstallHelper.dex
 adb shell chmod 644 /data/local/tmp/InstallHelper.dex
 ```
@@ -131,7 +132,7 @@ adb shell chmod 644 /data/local/tmp/InstallHelper.dex
 adb shell 'CLASSPATH=/data/local/tmp/InstallHelper.dex app_process /system/bin InstallHelper /data/local/tmp/app.apk'
 ```
 
-Успех — две строки с номером сессии: `session=…` и `committed=…`. Строка `committed=…` означает лишь то, что сессия передана `PackageInstaller` — коммит выполняется асинхронно, поэтому затем обязательно сверьте результат:
+Успех — две строки с номером сессии: `session=…` и `committed=…`. Утилита ждёт ответа `PackageInstaller`, поэтому `committed=…` означает завершившуюся установку; сверить результат всё равно стоит:
 
 ```powershell
 adb shell 'pm list packages -3'
@@ -191,7 +192,8 @@ adb logcat -d -v time | Select-String -Pattern 'Integrity check passed|PACKAGE_A
 | `not support adb install <пакет>` | Использованы `adb install`/`pm install`, сработал белый список | Ставить через `InstallHelper` |
 | `System server has no access to read file … fuse` | APK лежит в `/sdcard` | Перенести в `/data/local/tmp` |
 | `INSTALL_FAILED_VERSION_DOWNGRADE` | APK старее установленной версии | Удалить приложение, поставить заново |
-| `session=…` есть, пакета нет | Коммит сессии `PackageInstaller` асинхронен и мог быть отклонён прошивкой; либо неверное имя пакета | Сверить версии в утилите, проверить `aapt dump badging`, повторить установку |
+| `session=…` есть, пакета нет | Прошивка отклонила коммит — утилита печатает `failed=<код> <причина>`; либо неверное имя пакета | Сверить версии в утилите, проверить `aapt dump badging`, повторить установку |
+| `warning=no commit result` | `PackageInstaller` не прислал ответ о коммите — результат неизвестен | Сверить версии в утилите; при необходимости повторить установку |
 | Сервисный код не принят | Код привязан к дате на экране ГУ | Ввести код для текущей даты |
 
 Пароль оболочки хранится в открытом виде в `%LOCALAPPDATA%\MazdaEZ6Installer\settings.json`.

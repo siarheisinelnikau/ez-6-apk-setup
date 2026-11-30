@@ -97,11 +97,12 @@ The utility is already on the head unit. Check it:
 adb shell ls -l /data/local/tmp/InstallHelper.dex
 ```
 
-The file is about 3.6 KB. If it is missing, build the utility from the `docs/InstallHelper.java` source in this repository: compile the class against the API 30 `android.jar`, convert it to DEX with `d8` from the Android SDK Build-Tools, and upload it to the head unit:
+The file is about 6 KB. If it is missing, build the utility from the `docs/InstallHelper.java` source in this repository — with `scripts/build-helper.ps1` (needs a JDK and an Android SDK with Build-Tools) or by hand: compile the class against `android.jar`, convert it to DEX with `d8` from the Android SDK Build-Tools, and upload it to the head unit. Pass every compiled class to `d8`, including the nested `InstallHelper$1.class` and `InstallHelper$2.class`, otherwise the utility crashes on start:
 
 ```powershell
-javac -cp android.jar -d classes InstallHelper.java
-d8 --lib android.jar --output dex classes\InstallHelper.class
+.\scripts\build-helper.ps1
+javac --release 8 -cp android.jar -d classes docs\InstallHelper.java
+d8 --release --lib android.jar --min-api 29 --output dex classes\InstallHelper.class classes\InstallHelper$1.class classes\InstallHelper$2.class
 adb push dex\classes.dex /data/local/tmp/InstallHelper.dex
 adb shell chmod 644 /data/local/tmp/InstallHelper.dex
 ```
@@ -131,7 +132,7 @@ Upload both the utility and the APKs to `/data/local/tmp` on the head unit only.
 adb shell 'CLASSPATH=/data/local/tmp/InstallHelper.dex app_process /system/bin InstallHelper /data/local/tmp/app.apk'
 ```
 
-Success prints two lines with the session number: `session=…` and `committed=…`. The `committed=…` line only means the session was handed to `PackageInstaller` — the commit itself is asynchronous, so always verify the result:
+Success prints two lines with the session number: `session=…` and `committed=…`. The utility waits for the `PackageInstaller` answer, so `committed=…` means the installation finished; verifying it is still worth the trouble:
 
 ```powershell
 adb shell 'pm list packages -3'
@@ -191,7 +192,8 @@ Notes:
 | `not support adb install <package>` | `adb install`/`pm install` triggered the whitelist | Install through `InstallHelper` |
 | `System server has no access to read file … fuse` | The APK is in `/sdcard` | Move it to `/data/local/tmp` |
 | `INSTALL_FAILED_VERSION_DOWNGRADE` | The APK is older than the installed version | Uninstall the app, then install again |
-| `session=…` printed but no package | The `PackageInstaller` commit is asynchronous and the firmware may still reject it, or the package name is wrong | Re-check the versions in the app, verify with `aapt dump badging`, retry |
+| `session=…` printed but no package | The firmware rejected the commit — the utility prints `failed=<status> <reason>` — or the package name is wrong | Re-check the versions in the app, verify with `aapt dump badging`, retry |
+| `warning=no commit result` | `PackageInstaller` never reported the commit, so the outcome is unknown | Check the installed versions in the app and reinstall if needed |
 | Service PIN rejected | The code is tied to the head unit's date | Enter the code for the current date |
 
 The shell password is stored as plain text in `%LOCALAPPDATA%\MazdaEZ6Installer\settings.json`.
