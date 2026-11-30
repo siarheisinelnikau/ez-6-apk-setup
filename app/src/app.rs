@@ -39,7 +39,7 @@ use windows_sys::Win32::{
         Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND},
         Gdi::*,
     },
-    System::LibraryLoader::GetModuleHandleW,
+    System::{LibraryLoader::GetModuleHandleW, SystemInformation::GetLocalTime},
     UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
@@ -476,7 +476,7 @@ fn install_stage(
     match step {
         INSTALLER_CHECK => {
             adb.authorize_shell(serial, password, log)?;
-            let helper = adb.file_present(serial, password, adb::HELPER_DEX, log)?;
+            let helper = adb.helper_ready(serial, password, log)?;
             log(if helper {
                 format!("< {} is in place.", adb::HELPER_DEX)
             } else {
@@ -487,7 +487,7 @@ fn install_stage(
         }
         INSTALLER_PREPARE => {
             adb.deploy_helper(serial, password, log)?;
-            Ok(true)
+            Ok(false)
         }
         TRANSFER => {
             for (path, package) in work {
@@ -507,6 +507,9 @@ fn install_stage(
                 );
                 let committed = adb.install_apk(serial, password, package, log)?;
                 log(format!("< {package}: committed session {committed}"));
+                // The installer session reads the APK from /data/local/tmp
+                // only while it commits, so the copy can go now.
+                adb.remove_remote_apk(serial, password, package, log);
             }
             Ok(false)
         }
@@ -950,13 +953,22 @@ fn pick_apks(owner: HWND, language: Language) -> Result<Vec<PathBuf>> {
     unsafe {
         if GetOpenFileNameW(&mut open) == 0 {
             let code = CommDlgExtendedError();
+            if code == FNERR_BUFFERTOOSMALL {
+                bail!(
+                    "{}",
+                    language.text(
+                        "Too many APK files were selected. Add them in smaller batches.",
+                        "Выбрано слишком много APK. Добавляйте файлы меньшими партиями.",
+                    )
+                );
+            }
             if code != 0 {
                 bail!("Windows file picker error {code:#06x}");
             }
             return Ok(Vec::new());
         }
     }
-    // Формат буфера: [каталог] NUL имя1 NUL имя2 NUL NUL — либо один полный путь.
+    // The buffer contains one full path or a directory followed by NUL-separated names.
     let mut parts: Vec<PathBuf> = Vec::new();
     for chunk in buffer.split(|&c| c == 0) {
         if chunk.is_empty() {
@@ -1328,15 +1340,39 @@ impl App {
                         )),
                     }
                 }
+                // One head unit package can only be installed from one file,
+                // so a repeated package replaces the file already listed.
+                let incoming = files
+                    .iter()
+                    .filter_map(|file| file.metadata.as_ref().ok())
+                    .map(|metadata| metadata.package.as_str())
+                    .collect::<Vec<_>>();
+                let repeated = |apk: &Apk| {
+                    apk.metadata
+                        .as_ref()
+                        .is_ok_and(|metadata| incoming.contains(&metadata.package.as_str()))
+                };
+                let replaced = self.apks.iter().filter(|apk| repeated(apk)).count();
+                if replaced > 0 {
+                    self.apks.retain(|apk| !repeated(apk));
+                    self.log(format!(
+                        "< Replaced {replaced} APK(s) already listed for the same package"
+                    ));
+                }
                 self.apks.extend(files);
+                self.apps_top = self
+                    .apps_top
+                    .min(self.apks.len().saturating_sub(ui::APPS_VISIBLE));
                 self.sync_apk_step();
             }
             Event::PackageVersions { request, result } => {
                 self.finish_package_check(request, result)
             }
-            Event::InstallStage { request, step, result } => {
-                self.finish_install_stage(request, step, result)
-            }
+            Event::InstallStage {
+                request,
+                step,
+                result,
+            } => self.finish_install_stage(request, step, result),
             Event::RemovalInventory(result) => self.receive_removal_inventory(result),
             Event::RemovalProgress(stage, done, total) => {
                 if let Phase::Running { cancel, .. } = &self.removal.phase {
@@ -1498,30 +1534,22 @@ impl App {
             return;
         }
         let (en, ru) = match step {
-            INSTALLER_CHECK => {
-                (
-                    "Install stage: checking the installer…",
-                    "Этап установки: проверяем установщик…",
-                )
-            }
-            INSTALLER_PREPARE => {
-                (
-                    "Install stage: deploying the installer helper…",
-                    "Этап установки: разворачиваем компонент установки…",
-                )
-            }
-            TRANSFER => {
-                (
-                    "Install stage: transferring the selected APKs…",
-                    "Этап установки: передаём выбранные APK…",
-                )
-            }
-            INSTALL => {
-                (
-                    "Install stage: installing the selected APKs…",
-                    "Этап установки: устанавливаем выбранные APK…",
-                )
-            }
+            INSTALLER_CHECK => (
+                "Install stage: checking the installer…",
+                "Этап установки: проверяем установщик…",
+            ),
+            INSTALLER_PREPARE => (
+                "Install stage: deploying the installer helper…",
+                "Этап установки: разворачиваем компонент установки…",
+            ),
+            TRANSFER => (
+                "Install stage: transferring the selected APKs…",
+                "Этап установки: передаём выбранные APK…",
+            ),
+            INSTALL => (
+                "Install stage: installing the selected APKs…",
+                "Этап установки: устанавливаем выбранные APK…",
+            ),
             _ => ("Install stage…", "Этап установки…"),
         };
         self.log_text(en, ru);
@@ -1547,12 +1575,15 @@ impl App {
             .apks
             .iter()
             .filter(|file| {
-                self.maintenance.package_report.as_ref().is_some_and(|report| {
-                    matches!(
-                        report.status(file),
-                        crate::apk::Installed::Missing | crate::apk::Installed::Different(_)
-                    )
-                })
+                self.maintenance
+                    .package_report
+                    .as_ref()
+                    .is_some_and(|report| {
+                        matches!(
+                            report.status(file),
+                            crate::apk::Installed::Missing | crate::apk::Installed::Different(_)
+                        )
+                    })
             })
             .filter_map(|file| {
                 file.metadata
@@ -1571,20 +1602,15 @@ impl App {
         let sender = self.sender.clone();
         std::thread::spawn(move || {
             let mut log = |entry: String| sender.log(entry);
-            let result = install_stage(
-                &adb,
-                &serial,
-                &password,
+            let result = install_stage(&adb, &serial, &password, step, &work, &cancelled, &mut log)
+                .map_err(|error| format!("{error:#}"));
+            // The result is always reported: the running adb command has to
+            // finish before the next stage may start.
+            sender.send(Event::InstallStage {
+                request,
                 step,
-                &work,
-                &cancelled,
-                &mut log,
-            )
-            .map_err(|error| format!("{error:#}"));
-            if cancelled.load(Ordering::Relaxed) {
-                return;
-            }
-            sender.send(Event::InstallStage { request, step, result });
+                result,
+            });
         });
     }
 
@@ -1592,14 +1618,18 @@ impl App {
         let Some(active) = self.maintenance.install.as_ref() else {
             return;
         };
-        if request != active.id || self.maintenance.live.current() != Some(step) {
+        if request != active.id {
             return;
         }
+        let cancelled = active.cancelled.load(Ordering::Relaxed);
         self.maintenance.install = None;
+        if cancelled || self.maintenance.live.current() != Some(step) {
+            return;
+        }
         let from = self.maintenance.live.fraction();
         let outcome = match result {
-            // The installer check also reports whether everything is already
-            // ready — then preparation and the restart stage are skipped.
+            // The installer check also reports whether the helper is already
+            // deployed — then the deployment stage is skipped.
             Ok(true) => Outcome::AlreadyPresent,
             Ok(false) => Outcome::Success,
             Err(error) => {
@@ -1611,10 +1641,7 @@ impl App {
         if !changed {
             return;
         }
-        self.log_text(
-            "Install stage finished.",
-            "Этап установки завершён.",
-        );
+        self.log_text("Install stage finished.", "Этап установки завершён.");
         self.maintenance.live.advance();
         self.reset_dialog_hits();
         self.start_motion(Motion::Step { from });
@@ -1622,11 +1649,15 @@ impl App {
     }
 
     fn cancel_install_stage(&mut self) {
-        if let Some(request) = self.maintenance.install.take() {
-            request.cancelled.store(true, Ordering::Relaxed);
+        // The request stays active until the running adb command returns, so
+        // a second stage can never talk to the head unit in parallel.
+        if let Some(request) = self.maintenance.install.as_ref() {
+            if request.cancelled.swap(true, Ordering::Relaxed) {
+                return;
+            }
             self.log_text(
-                "Installation cancelled by the user.",
-                "Установка отменена пользователем.",
+                "Installation stops after the current command.",
+                "Установка остановится после текущей команды.",
             );
             self.mark_dirty();
         }
@@ -2329,7 +2360,7 @@ impl App {
         }
     }
 
-    // --- Геометрия и ввод ------------------------------------------------------
+    // --- Geometry and input --------------------------------------------------
 
     fn place(&mut self, suggested: *const RECT) {
         unsafe {
@@ -2392,8 +2423,8 @@ impl App {
         (logical * self.scale).round() as i32
     }
 
-    /// Координаты курсора в логических единицах; для мыши Windows уже
-    /// передаёт клиентские координаты — важно не делать лишний пересчёт.
+    /// Cursor coordinates in logical units. Windows already sends client
+    /// coordinates for mouse messages, so no second conversion is needed.
     fn logical(&self, value: LPARAM) -> (f32, f32) {
         (
             (value as u16 as i16) as f32 / self.scale,
@@ -2401,7 +2432,7 @@ impl App {
         )
     }
 
-    /// Для WM_NCHITTEST: там приходят экранные координаты.
+    /// Screen coordinates, as WM_NCHITTEST receives them.
     fn cursor(&self, hwnd: HWND, l: LPARAM) -> (f32, f32) {
         unsafe {
             let mut point = POINT {
@@ -2533,7 +2564,7 @@ impl App {
         self.mark_dirty();
     }
 
-    // --- Действия --------------------------------------------------------------
+    // --- Actions -------------------------------------------------------------
 
     fn close(&mut self) {
         if self.cancel_removal() {
@@ -2917,12 +2948,10 @@ impl App {
             return;
         }
         if (INSTALLER_CHECK..=INSTALL).contains(&step) {
-            // Перезапуск ГУ, переподключение и допуск — этапы варианта
-            // с подготовкой; установка через helper их не выполняет.
-            self.maintenance.live.skip_overhead_stages();
-            let Some(step) = self.maintenance.live.current() else {
-                return;
-            };
+            // A live installation runs the environment check, the helper
+            // deployment, the transfer, and the installation. The head unit
+            // restart, the reconnection, and the approval check stay marked
+            // unavailable because they need the firmware installer API.
             self.start_install_stage(step);
             return;
         }
@@ -2952,6 +2981,13 @@ impl App {
     fn set_code_length(&mut self, length: CodeLength) {
         if self.settings.code_length != length {
             self.settings.code_length = length;
+            if self.service_code.len() > length.limit() {
+                self.service_code.clear();
+                self.log_text(
+                    "< Service code cleared because the selected length is shorter.",
+                    "< Сервисный код очищен, так как выбрана меньшая длина.",
+                );
+            }
             self.paste_failed = false;
             self.edit_settings();
         }
@@ -2972,7 +3008,7 @@ impl App {
     }
 
     fn paste_code(&mut self) {
-        if let Some(code) = clipboard_code(self.window) {
+        if let Some(code) = clipboard_code(self.window, self.settings.code_length) {
             self.service_code = code;
             self.paste_failed = false;
             self.log_text("< Service code pasted.", "< Сервисный код вставлен.");
@@ -3015,11 +3051,7 @@ impl App {
         self.mark_dirty();
         let sender = self.sender.clone();
         std::thread::spawn(move || {
-            let result = adb.open_settings(
-                &serial,
-                &password,
-                &mut |entry| sender.log(entry),
-            );
+            let result = adb.open_settings(&serial, &password, &mut |entry| sender.log(entry));
             sender.send(Event::DeviceSettings(
                 result.map_err(|error| format!("{error:#}")),
             ));
@@ -3236,7 +3268,7 @@ impl App {
             Some(Action::ServiceCode)
                 if self.dialog == Some(Dialog::Code)
                     && ch.is_ascii_alphanumeric()
-                    && self.service_code.len() < CodeLength::MAX =>
+                    && self.service_code.len() < self.settings.code_length.limit() =>
             {
                 self.service_code.push(ch);
                 self.paste_failed = false;
@@ -3390,7 +3422,7 @@ fn write_clipboard_text(window: HWND, text: &str) -> ClipboardWrite {
     }
 }
 
-fn clipboard_code(window: HWND) -> Option<String> {
+fn clipboard_code(window: HWND, code_length: CodeLength) -> Option<String> {
     use windows_sys::Win32::System::{
         DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard},
         Memory::{GlobalLock, GlobalSize, GlobalUnlock},
@@ -3417,10 +3449,7 @@ fn clipboard_code(window: HWND) -> Option<String> {
                 .and_then(|end| String::from_utf16(&data[..end]).ok());
             GlobalUnlock(handle);
             let text = text.as_deref()?.trim();
-            (!text.is_empty()
-                && text.len() <= CodeLength::MAX
-                && text.bytes().all(|byte| byte.is_ascii_alphanumeric()))
-            .then(|| text.to_owned())
+            code_length.accepts(text).then(|| text.to_owned())
         })();
         CloseClipboard();
         result
@@ -3428,15 +3457,11 @@ fn clipboard_code(window: HWND) -> Option<String> {
 }
 
 fn stamp() -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    let seconds = now.as_secs() % 86_400;
+    let mut time = SYSTEMTIME::default();
+    unsafe { GetLocalTime(&mut time) };
     format!(
         "[{:02}:{:02}:{:02}]",
-        seconds / 3600,
-        seconds % 3600 / 60,
-        seconds % 60
+        time.wHour, time.wMinute, time.wSecond
     )
 }
 
@@ -3461,6 +3486,19 @@ mod tests {
             deadline: Instant::now() + ADB_WAIT,
             last: None,
         });
+    }
+
+    #[test]
+    fn service_code_input_respects_the_selected_length() {
+        let mut app = with_saved_vin();
+        app.dialog = Some(Dialog::Code);
+        app.focus = Some(Action::ServiceCode);
+        app.settings.code_length = CodeLength::Six;
+        for character in "Abc123".chars() {
+            assert!(app.char(character));
+        }
+        assert!(!app.char('x'));
+        assert_eq!(app.service_code, "Abc123");
     }
 
     #[test]
@@ -3742,5 +3780,59 @@ mod tests {
         assert_eq!(app.maintenance.live.status(APP_CHECK), Outcome::Skipped);
         assert!(app.maintenance.package_request.is_none());
         assert!(app.maintenance.package_report.as_ref().unwrap().all_match());
+    }
+
+    #[test]
+    fn differing_versions_start_the_live_install_stages() {
+        let mut app = with_saved_vin();
+        // A window handle is required for the stage timers and the poll timer.
+        app.window = std::ptr::dangling_mut::<std::ffi::c_void>();
+        app.dialog = Some(Dialog::Progress);
+        app.maintenance.target_serial = Some("head-unit".to_owned());
+        while app.maintenance.live.current() != Some(INVENTORY) {
+            if app.maintenance.live.outcome() == Outcome::Pending {
+                assert!(app.maintenance.live.mark(Outcome::Success));
+            }
+            assert!(app.maintenance.live.advance());
+        }
+        app.apks
+            .push(example_apk("Sample.apk", "com.example.sample"));
+        app.maintenance.package_report = Some(PackageReport::compare(&app.apks, BTreeMap::new()));
+        assert!(app.maintenance.live.mark(Outcome::Success));
+
+        app.perform(Action::ProgressNext);
+
+        assert_eq!(app.maintenance.live.current(), Some(INSTALLER_CHECK));
+        // The stage runs for real, so without an authorized ADB session the
+        // installer check reports the failure instead of staying pending.
+        assert_eq!(
+            app.maintenance.live.status(INSTALLER_CHECK),
+            Outcome::Failure
+        );
+        assert!(app
+            .logs
+            .iter()
+            .any(|line| line.contains("No authorized ADB session")));
+    }
+
+    #[test]
+    fn the_live_installer_step_offers_the_install_action() -> Result<()> {
+        let _graphics = GdiPlus::start()?;
+        let mut app = with_saved_vin();
+        app.dialog = Some(Dialog::Progress);
+        while app.maintenance.live.current() != Some(INSTALLER_CHECK) {
+            if app.maintenance.live.outcome() == Outcome::Pending {
+                assert!(app.maintenance.live.mark(Outcome::Success));
+            }
+            assert!(app.maintenance.live.advance());
+        }
+
+        app.render_surface(ui::WIDTH, ui::HEIGHT, Some(1.));
+
+        assert!(app
+            .hits
+            .iter()
+            .any(|hit| hit.action == Action::CheckProgressAdb));
+        Ok(())
     }
 }

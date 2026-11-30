@@ -1,5 +1,5 @@
-// Примитивы рисования поверх GDI+. Механика перенесена из проекта Desktop
-// Radio (GPLv3) и сокращена до нужного установщику подмножества.
+// Drawing primitives on top of GDI+. The mechanics were ported from the
+// Desktop Radio project (GPLv3) and trimmed to what the installer needs.
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use anyhow::{bail, ensure, Result};

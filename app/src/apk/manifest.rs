@@ -171,6 +171,10 @@ fn read_manifest(element: &[u8], pool: &StringPool<'_>) -> Result<Metadata> {
     let package = package
         .filter(|name| !name.is_empty())
         .context("Missing manifest package name")?;
+    ensure!(
+        super::valid_package_name(&package),
+        "Invalid Android package name"
+    );
     let version_code =
         version_code.map(|code| (u64::from(version_major.unwrap_or(0)) << 32) | u64::from(code));
     Ok(Metadata {

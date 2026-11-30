@@ -1,8 +1,9 @@
 use crate::model::{data_dir, write_atomic, Device};
 use anyhow::{bail, ensure, Context, Result};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{ErrorKind, Read, Seek, Write, SeekFrom};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -267,7 +268,7 @@ impl Adb {
     }
 
     pub fn device(&self, log: &mut impl FnMut(String)) -> Result<Device> {
-        let output = self.run_logged(&["devices", "-l"], log)?;
+        let output = self.run_with_timeout(&["devices", "-l"], Duration::from_secs(10), log)?;
         ensure!(output.status.success(), "adb devices: {}", text(&output));
         select_device(&String::from_utf8_lossy(&output.stdout))
     }
@@ -301,7 +302,12 @@ impl Adb {
         parse_installed_versions(&stdout)
     }
 
-    pub fn open_settings(&self, serial: &str, password: &str, log: &mut impl FnMut(String)) -> Result<()> {
+    pub fn open_settings(
+        &self,
+        serial: &str,
+        password: &str,
+        log: &mut impl FnMut(String),
+    ) -> Result<()> {
         let output = self.shell(
             serial,
             &["am", "start", "-W", "-a", "android.settings.SETTINGS"],
@@ -335,7 +341,13 @@ impl Adb {
             "Shell is not authorized: {message}"
         );
         log("< The shell asks for the password — sending the stored one".to_owned());
-        let output = self.shell(serial, &["password", password], password, SHELL_TIMEOUT, log)?;
+        let output = self.shell(
+            serial,
+            &["password", password],
+            password,
+            SHELL_TIMEOUT,
+            log,
+        )?;
         let message = text(&output);
         ensure!(
             password_accepted(&message),
@@ -343,7 +355,10 @@ impl Adb {
         );
         let output = self.shell(serial, &["id"], password, SHELL_TIMEOUT, log)?;
         let message = text(&output);
-        ensure!(shell_authorized(&message), "Shell is still not authorized: {message}");
+        ensure!(
+            shell_authorized(&message),
+            "Shell is still not authorized: {message}"
+        );
         Ok(())
     }
 
@@ -378,16 +393,48 @@ impl Adb {
         Ok(())
     }
 
-    /// Uploads the installer dex from the bundled assets when it is missing.
+    /// `true` when the head unit already holds the bundled installer dex,
+    /// verified by its SHA-256 checksum.
+    pub fn helper_ready(
+        &self,
+        serial: &str,
+        password: &str,
+        log: &mut impl FnMut(String),
+    ) -> Result<bool> {
+        if !self.file_present(serial, password, HELPER_DEX, log)? {
+            return Ok(false);
+        }
+        let output = self.shell(
+            serial,
+            &["sha256sum", HELPER_DEX],
+            password,
+            SHELL_TIMEOUT,
+            log,
+        )?;
+        ensure!(
+            output.status.success(),
+            "Read the helper checksum: {}",
+            text(&output)
+        );
+        let expected = format!("{:x}", Sha256::digest(helper_dex()));
+        Ok(checksum_matches(
+            &String::from_utf8_lossy(&output.stdout),
+            HELPER_DEX,
+            &expected,
+        ))
+    }
+
+    /// Uploads the installer dex from the bundled assets unless the head unit
+    /// already holds an identical copy.
     pub fn deploy_helper(
         &self,
         serial: &str,
         password: &str,
         log: &mut impl FnMut(String),
     ) -> Result<()> {
-        if self.file_present(serial, password, HELPER_DEX, log)? {
+        if self.helper_ready(serial, password, log)? {
             log(format!(
-                "< {HELPER_DEX} is already on the head unit — skipping the upload"
+                "< {HELPER_DEX} already matches the bundled build — skipping the upload"
             ));
             return Ok(());
         }
@@ -395,16 +442,29 @@ impl Adb {
             "> Deploying InstallHelper.dex ({} bytes) to {HELPER_DEX}",
             helper_dex().len()
         ));
-        let local = std::env::temp_dir().join("InstallHelper.dex");
-        fs::write(&local, helper_dex()).context("Write InstallHelper.dex to the temp folder")?;
+        let local = temp_path("InstallHelper");
         let result = (|| -> Result<()> {
+            {
+                let mut staged = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&local)
+                    .context("Create InstallHelper.dex in the temp folder")?;
+                staged.write_all(helper_dex())?;
+                staged.sync_all()?;
+            }
             self.push_file(serial, &local, HELPER_DEX, log)?;
-            let output =
-                self.shell(serial, &["chmod", "644", HELPER_DEX], password, SHELL_TIMEOUT, log)?;
+            let output = self.shell(
+                serial,
+                &["chmod", "644", HELPER_DEX],
+                password,
+                SHELL_TIMEOUT,
+                log,
+            )?;
             ensure!(output.status.success(), "chmod: {}", text(&output));
             ensure!(
-                self.file_present(serial, password, HELPER_DEX, log)?,
-                "InstallHelper.dex did not land in /data/local/tmp"
+                self.helper_ready(serial, password, log)?,
+                "InstallHelper.dex did not match the bundled build after the upload"
             );
             Ok(())
         })();
@@ -421,7 +481,7 @@ impl Adb {
         package: &str,
         log: &mut impl FnMut(String),
     ) -> Result<u64> {
-        let remote = format!("{REMOTE_APK_DIR}/{package}.apk");
+        let remote = remote_apk(package);
         let output = self.shell(
             serial,
             &[
@@ -449,13 +509,56 @@ impl Adb {
         package: &str,
         log: &mut impl FnMut(String),
     ) -> Result<()> {
-        let remote = format!("{REMOTE_APK_DIR}/{package}.apk");
+        let remote = remote_apk(package);
         log(format!(
             "> Transferring {package} — {} bytes",
-            std::fs::metadata(local).map(|metadata| metadata.len()).unwrap_or(0)
+            std::fs::metadata(local)
+                .map(|metadata| metadata.len())
+                .unwrap_or(0)
         ));
         self.push_file(serial, local, &remote, log)
     }
+
+    /// Deletes the transferred APK from the head unit. Best effort: a full
+    /// `/data/local/tmp` would break the next transfer, so the copy is not
+    /// left behind after a successful installation.
+    pub fn remove_remote_apk(
+        &self,
+        serial: &str,
+        password: &str,
+        package: &str,
+        log: &mut impl FnMut(String),
+    ) {
+        let remote = remote_apk(package);
+        if let Err(error) = self.shell(serial, &["rm", "-f", &remote], password, SHELL_TIMEOUT, log)
+        {
+            log(format!("< Could not remove {remote}: {error:#}"));
+        }
+    }
+}
+
+/// The only path the system installer accepts for a transferred APK.
+fn remote_apk(package: &str) -> String {
+    format!("{REMOTE_APK_DIR}/{package}.apk")
+}
+
+/// Matches one `sha256sum` line (`<64 hex digits>  <path>`) against the
+/// expected digest of the file that line reports.
+fn checksum_matches(output: &str, path: &str, expected: &str) -> bool {
+    let mut lines = output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    let (Some(line), None) = (lines.next(), lines.next()) else {
+        return false;
+    };
+    let Some((actual, reported)) = line.split_once(char::is_whitespace) else {
+        return false;
+    };
+    actual.len() == 64
+        && actual.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && actual.eq_ignore_ascii_case(expected)
+        && reported.trim_start() == path
 }
 
 fn parse_installed_versions(output: &str) -> Result<BTreeMap<String, u64>> {
@@ -516,41 +619,60 @@ fn parse_committed_session(output: &str) -> Result<u64> {
         _ => bail!("The installer session did not commit: {output}"),
     }
 }
+/// A private, uniquely named path in the shared temporary folder.
+fn temp_path(stem: &str) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    std::env::temp_dir().join(format!(
+        "mazda-{stem}-{}-{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
 fn capture_file() -> Result<fs::File> {
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
 
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let file = std::env::temp_dir().join(format!(
-        "mazda-adb-output-{}-{}.tmp",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
     Ok(fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create_new(true)
         .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
-        .open(file)?)
+        .open(temp_path("adb-output"))?)
 }
 
 fn select_device(output: &str) -> Result<Device> {
-    let (_, lines) = output
-        .split_once("List of devices attached")
+    let mut lines = output.lines();
+    lines
+        .find(|line| line.trim() == "List of devices attached")
         .context("Missing ADB device list")?;
     let mut status = Device::Disconnected;
-    for line in lines.lines() {
-        let mut fields = line.split_whitespace();
-        let (Some(serial), Some(state)) = (fields.next(), fields.next()) else {
+    for line in lines {
+        let line = line.trim();
+        let Some((serial, rest)) = line
+            .strip_prefix("(no serial number)")
+            .map(|rest| ("", rest))
+            .or_else(|| line.split_once(char::is_whitespace))
+        else {
             continue;
+        };
+        if serial.ends_with(':') || serial == "*" {
+            continue;
+        }
+        let mut fields = rest.split_whitespace();
+        let device = match fields.next() {
+            Some("device") if !serial.is_empty() => Device::Ready(serial.to_owned()),
+            Some("unauthorized") => Device::Unauthorized,
+            Some(
+                "device" | "offline" | "bootloader" | "host" | "recovery" | "rescue" | "sideload"
+                | "authorizing" | "connecting" | "detached" | "unknown",
+            ) => Device::Offline,
+            Some("no") if fields.next() == Some("permissions") => Device::Offline,
+            _ => continue,
         };
         if status != Device::Disconnected {
             return Ok(Device::Multiple);
         }
-        status = match state {
-            "device" => Device::Ready(serial.to_owned()),
-            "unauthorized" => Device::Unauthorized,
-            _ => Device::Offline,
-        };
+        status = device;
     }
     Ok(status)
 }
@@ -582,9 +704,36 @@ mod tests {
     #[test]
     fn shell_authorization_is_detected() {
         assert!(shell_authorized("uid=2000(shell) uid=2000 gid=2000"));
-        assert!(!shell_authorized("Please enter password, use \"adb shell password\""));
+        assert!(!shell_authorized(
+            "Please enter password, use \"adb shell password\""
+        ));
         assert!(password_accepted("PASSWORD IS RIGHT"));
         assert!(!password_accepted("WRONG PASSWORD"));
+    }
+
+    #[test]
+    fn helper_checksum_output_is_verified_exactly() {
+        let digest = "a".repeat(64);
+        let line = format!("{digest}  {HELPER_DEX}");
+        assert!(checksum_matches(&line, HELPER_DEX, &digest));
+        assert!(!checksum_matches(&line, HELPER_DEX, &"b".repeat(64)));
+        // A different file, a short digest, or extra output is not a match.
+        assert!(!checksum_matches(
+            &line,
+            "/data/local/tmp/other.dex",
+            &digest
+        ));
+        assert!(!checksum_matches(
+            &format!("{:063}", 1),
+            HELPER_DEX,
+            &digest
+        ));
+        assert!(!checksum_matches(
+            &format!("{line}\n{line}"),
+            HELPER_DEX,
+            &digest
+        ));
+        assert!(!checksum_matches("Permission denied", HELPER_DEX, &digest));
     }
 
     #[test]
@@ -627,6 +776,17 @@ mod tests {
         );
         assert_eq!(scan("phone device\nez6 device"), Device::Multiple);
         assert_eq!(scan("ez6 offline"), Device::Offline);
+        assert_eq!(
+            scan(
+                "ez6 device product:j90a\nadb: device connectivity warning\nadditional diagnostic"
+            ),
+            Device::Ready("ez6".to_owned())
+        );
+        assert_eq!(
+            scan("ez6 device\n(no serial number) no permissions"),
+            Device::Multiple
+        );
+        assert_eq!(scan("(no serial number) device"), Device::Offline);
         assert_eq!(scan(""), Device::Disconnected);
         assert!(select_device("error: could not start server").is_err());
     }

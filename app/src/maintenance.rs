@@ -7,7 +7,7 @@ pub struct Step {
     pub failure: (&'static str, &'static str),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StepKind {
     Vin,
     Connection,
@@ -36,11 +36,10 @@ impl StepKind {
         )
     }
 
-    /// Steps performed by the installer itself: helper deployment,
-    /// transfer, and installation.
-    /// Этапы, которые живой поток установки выполняет сам: проверка
-    /// окружения, деплой хелпера, передача и установка. Перезапуск ГУ,
-    /// переподключение, проверка и допуск — пропускаются.
+    /// Steps a live installation performs by itself: the environment check,
+    /// the helper deployment, the transfer, and the installation. The head
+    /// unit restart, the reconnection, and the approval check belong to the
+    /// firmware installer API and are never run live.
     pub fn is_install_stage(self) -> bool {
         matches!(
             self,
@@ -238,8 +237,32 @@ impl Progress {
             live: true,
             ..Self::default()
         };
-        progress.outcomes[INSTALLER_CHECK..APP_CHECK].fill(Outcome::Unavailable);
+        progress.mark_firmware_only_steps();
         progress
+    }
+
+    /// Marks the stages a live installation cannot run — they need the
+    /// firmware installer API — while keeping the helper stages actionable.
+    fn mark_firmware_only_steps(&mut self) {
+        for (step, outcome) in self
+            .outcomes
+            .iter_mut()
+            .enumerate()
+            .take(APP_CHECK)
+            .skip(INSTALLER_CHECK)
+        {
+            if !STEPS[step].kind.is_install_stage() {
+                *outcome = Outcome::Unavailable;
+            }
+        }
+    }
+
+    /// Moves past the firmware stages so the workflow never rests on a step
+    /// the live installation is unable to complete.
+    fn advance_past_firmware_steps(&mut self) {
+        while self.index < STEPS.len() && self.outcomes[self.index] == Outcome::Unavailable {
+            self.index += 1;
+        }
     }
 
     pub fn current(self) -> Option<usize> {
@@ -316,33 +339,8 @@ impl Progress {
         if self.live && self.index >= APK_READ {
             self.index = APK_READ;
             self.outcomes[APK_READ..].fill(Outcome::Pending);
-            self.outcomes[INSTALLER_CHECK..APP_CHECK].fill(Outcome::Unavailable);
+            self.mark_firmware_only_steps();
         }
-    }
-
-    /// Живой поток не выполняет перезапуск ГУ, переподключение, проверку
-    /// установщика и допуск — помечает эти этапы `Skipped` и переходит
-    /// к передаче APK.
-    pub fn skip_overhead_stages(&mut self) -> bool {
-        if !self.live {
-            return false;
-        }
-        let mut changed = false;
-        while let Some(step) = self.current() {
-            if !matches!(
-                STEPS[step].kind,
-                StepKind::InstallerRestart
-                    | StepKind::Reconnect
-                    | StepKind::InstallerVerify
-                    | StepKind::Admission
-            ) {
-                break;
-            }
-            self.outcomes[step] = Outcome::Skipped;
-            self.index += 1;
-            changed = true;
-        }
-        changed
     }
 
     pub fn mark(&mut self, outcome: Outcome) -> bool {
@@ -394,6 +392,9 @@ impl Progress {
             return false;
         };
         self.outcomes[start..=self.index].fill(Outcome::Pending);
+        if self.live {
+            self.mark_firmware_only_steps();
+        }
         self.index = start;
         true
     }
@@ -403,6 +404,9 @@ impl Progress {
             return false;
         }
         self.outcomes[APK_READ..].fill(Outcome::Pending);
+        if self.live {
+            self.mark_firmware_only_steps();
+        }
         self.index = APK_READ;
         true
     }
@@ -417,12 +421,22 @@ impl Progress {
                 self.outcomes[INSTALLER_CHECK..=APP_CHECK].fill(Outcome::Skipped);
                 self.index = SUMMARY;
             }
+            // Live: the helper is already on the head unit, so only its
+            // deployment is skipped. The demo models a responding firmware
+            // installer API and jumps straight to the approval check.
+            Outcome::AlreadyPresent if self.live && self.index == INSTALLER_CHECK => {
+                self.outcomes[INSTALLER_PREPARE] = Outcome::Skipped;
+                self.index = INSTALLER_PREPARE + 1;
+                self.advance_past_firmware_steps();
+            }
             Outcome::AlreadyPresent => {
                 self.outcomes[INSTALLER_CHECK + 1..ADMISSION].fill(Outcome::Skipped);
                 self.index = ADMISSION;
             }
-            Outcome::Unavailable => self.index = APP_CHECK,
-            _ => self.index += 1,
+            _ => {
+                self.index += 1;
+                self.advance_past_firmware_steps();
+            }
         }
         true
     }
@@ -569,14 +583,17 @@ mod tests {
             assert!(progress.mark(Outcome::Success));
             assert!(progress.advance());
         }
-        assert!(progress.mark(Outcome::Success));
-        assert!(progress.advance());
-        assert_eq!(progress.current(), Some(INSTALLER_CHECK));
-        assert!(!progress.mark(Outcome::Success));
-        assert!(progress.advance());
-        assert_eq!(progress.current(), Some(APP_CHECK));
-        assert_eq!(progress.status(ADMISSION + 1), Outcome::Unavailable);
-        assert_eq!(progress.status(ADMISSION + 2), Outcome::Unavailable);
+        while progress.current() != Some(APP_CHECK) {
+            if progress.outcome() == Outcome::Pending {
+                assert!(progress.mark(Outcome::Success));
+            }
+            assert!(progress.advance());
+        }
+        // The restart, reconnection, verification, and approval stages need
+        // the firmware installer API, so they are never completed live.
+        assert_eq!(progress.status(RECONNECT), Outcome::Unavailable);
+        assert_eq!(progress.status(ADMISSION), Outcome::Unavailable);
+        assert!(!progress.mark(Outcome::Skipped));
         assert!(progress.mark(Outcome::Failure));
         assert!(progress.show_summary());
         assert_eq!(progress.current(), Some(SUMMARY));
@@ -584,5 +601,83 @@ mod tests {
         progress.reset_files();
         assert_eq!(progress.current(), Some(APK_READ));
         assert_eq!(progress.status(INVENTORY), Outcome::Pending);
+    }
+
+    #[test]
+    fn live_workflow_runs_every_install_stage_after_the_versions_differ() {
+        let mut progress = Progress::live();
+        progress.sync_vin(true);
+        while progress.current() != Some(INVENTORY) {
+            assert!(progress.mark(Outcome::Success));
+            assert!(progress.advance());
+        }
+        assert!(progress.mark(Outcome::Success));
+        assert!(progress.advance());
+
+        // The helper is missing, so the deployment stage runs and the restart,
+        // reconnection, verification, and approval stages are stepped over.
+        let mut ran = Vec::new();
+        while progress.current() != Some(APP_CHECK) {
+            let step = progress.current().unwrap();
+            assert_eq!(
+                progress.outcome(),
+                Outcome::Pending,
+                "The live workflow stopped at step {}",
+                step + 1
+            );
+            ran.push(STEPS[step].kind);
+            assert!(progress.mark(Outcome::Success));
+            assert!(progress.advance());
+        }
+        assert_eq!(
+            ran,
+            [
+                StepKind::InstallerCheck,
+                StepKind::InstallerPrepare,
+                StepKind::Transfer,
+                StepKind::Install,
+            ]
+        );
+
+        assert!(progress.mark(Outcome::Success));
+        assert!(progress.advance());
+        assert!(progress.mark(Outcome::Success));
+        assert!(progress.advance());
+        assert_eq!(progress.current(), None);
+        // The four firmware stages stay uncompleted in a live run.
+        assert_eq!(progress.completed(), STEPS.len() - 4);
+    }
+
+    #[test]
+    fn a_deployed_helper_skips_only_the_deployment_stage() {
+        let mut progress = Progress::live();
+        while progress.current() != Some(INSTALLER_CHECK) {
+            if progress.outcome() == Outcome::Pending {
+                assert!(progress.mark(Outcome::Success));
+            }
+            assert!(progress.advance());
+        }
+        assert!(progress.mark(Outcome::AlreadyPresent));
+        assert!(progress.advance());
+        assert_eq!(progress.current(), Some(TRANSFER));
+        assert_eq!(progress.status(INSTALLER_PREPARE), Outcome::Skipped);
+        assert_eq!(progress.status(TRANSFER), Outcome::Pending);
+    }
+
+    #[test]
+    fn a_live_retry_keeps_the_firmware_stages_unavailable() {
+        let mut progress = Progress::live();
+        while progress.current() != Some(TRANSFER) {
+            if progress.outcome() == Outcome::Pending {
+                assert!(progress.mark(Outcome::Success));
+            }
+            assert!(progress.advance());
+        }
+        assert!(progress.mark(Outcome::Failure));
+        assert!(progress.retry());
+        assert_eq!(progress.current(), Some(INVENTORY));
+        assert_eq!(progress.status(RECONNECT), Outcome::Unavailable);
+        assert_eq!(progress.status(ADMISSION), Outcome::Unavailable);
+        assert_eq!(progress.status(INSTALLER_CHECK), Outcome::Pending);
     }
 }

@@ -209,14 +209,7 @@ fn parse_packages(output: &str) -> Result<Vec<Package>> {
             continue;
         }
         ensure!(
-            !name.is_empty()
-                && name.len() <= 255
-                && name.split('.').all(|part| {
-                    part.starts_with(|ch: char| ch.is_ascii_alphabetic())
-                        && part
-                            .bytes()
-                            .all(|ch| ch.is_ascii_alphanumeric() || ch == b'_')
-                }),
+            crate::apk::valid_package_name(name),
             "Invalid Android package name"
         );
         let version = version.parse::<u64>().context("Invalid package version")?;

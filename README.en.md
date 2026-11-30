@@ -12,7 +12,9 @@
 
 ## What the app does
 
-The main use for this Windows utility is installing third-party APKs on the Mazda EZ‑6 head unit. The workflow was tested on firmware `V1.2.18.58`. The app inspects the APKs and the installed versions, deploys the installer helper to the head unit, transfers the selected APKs, and installs them. It also checks the USB connection and opens Android Settings on the car's screen. The command log on the right shows the commands and the head unit's responses; the animated demo walks through the same stages with sample data.
+> **Disclaimer.** The utility touches the firmware as little as possible: APK files are installed into `/data` with the built-in `PackageInstaller`, and the system partitions, the bootloader, and the head unit settings stay untouched. Even so, the author accepts no responsibility for any consequences of using this software — including firmware faults, data loss, or unexpected head unit behaviour. Use it at your own risk.
+
+The main use for this Windows utility is installing third-party APKs on the Mazda EZ‑6 head unit. The workflow was tested on firmware `V1.2.18.58`. The app checks the USB connection, reads the APK manifests and compares them with the installed packages, deploys the installer helper to the head unit, transfers the selected APKs, and installs them with the built-in `PackageInstaller`. It also opens Android Settings on the car's screen. The command log on the right shows the commands and the head unit's responses; the animated demo walks through the same stages with sample data.
 
 **Language and time zone.** Select **Language, time zone** in the app, then choose the language and time zone in the head unit's built-in Android Settings. An authorized ADB connection is enough. Changing these settings requires no firmware flashing, APK transfer, or restart.
 
@@ -22,22 +24,22 @@ The main use for this Windows utility is installing third-party APKs on the Mazd
 
 - A Windows x64 PC or laptop.
 - A USB‑A to USB‑A diagnostic data cable.
-- The service-menu PIN. The installer computes it for yesterday, today, and tomorrow in the **Legacy PIN calculation** card: the code depends on the last four VIN digits and the head unit's date (UTC+8), so it changes daily and is entered again at every mode switch. The formula and the Device switching procedure are in `docs/DEVICE_MODE.md`.
+- The service code issued for your head unit. Use **Head unit setup** → **Service code** to enter or paste it. See [USB Device mode](docs/DEVICE_MODE.md).
 
 Run the standalone EXE. It includes `adb.exe`, `AdbWinApi.dll`, and `AdbWinUsbApi.dll`. The app extracts them to its directory under `%LOCALAPPDATA%` when it first needs ADB.
 
 ## Using the app
 
 1. Enter the last four VIN digits. A saved VIN completes this step.
-2. Connect the PC using the diagnostic cable and switch USB from **Host** to **Device** in the head unit's service menu, entering the PIN from the **Legacy PIN calculation** card. The app starts its bundled ADB and waits for one device with the `device` status. You can cancel the wait and retry. The ADB shell password is stored in preferences (the default is `*2@#Shell`) and is supplied by the app for head unit commands; if a command still answers `Please enter password` after a reboot, enter the password manually once — the authorization holds until the next reboot.
+2. Connect the PC using the diagnostic cable and switch USB from **Host** to **Device** in the head unit's service menu, entering your issued service code if prompted. The app starts its bundled ADB and waits for one device with the `device` status. You can cancel the wait and retry. The ADB shell password is stored in preferences (the default is `*2@#Shell`) and is supplied by the app for head unit commands; if a command still answers `Please enter password` after a reboot, enter the password manually once — the authorization holds until the next reboot.
 3. Select **Language, time zone** and make your changes on the head unit screen.
-4. To compare versions, choose **Add APKs…** and open **Maintenance steps**. The app reads APK manifests on the PC, confirms the same head unit is connected, and compares package names and version codes. Matching versions are marked as already installed. When something needs to be installed or updated, press **Install**: the app verifies the installer component, transfers the APKs, installs them, and compares the versions again.
+4. To compare versions, choose **Add APKs…** and open **Maintenance steps**. The app reads APK manifests on the PC, confirms the same head unit is connected, and compares package names and version codes. Matching versions are marked as already installed. When something needs to be installed or updated, press **Install**: the app checks the installer helper, transfers the APKs, installs them, and compares the versions again.
 
 ## Manual steps without EZ‑6 APK Setup
 
 The steps below use the head unit screen and PowerShell with `adb` available. Replace `SERIAL` with the serial number in the first column of `adb devices -l`.
 
-1. **Connect the PC to the head unit.** In the head unit's service menu, switch USB from **Host** to **Device**. Enter the PIN if prompted — the installer shows it in the **Legacy PIN calculation** card (see `docs/DEVICE_MODE.md`).
+1. **Connect the PC to the head unit.** In the head unit's service menu, switch USB from **Host** to **Device**. Enter the issued service code if prompted. See [USB Device mode](docs/DEVICE_MODE.md).
 2. **Check ADB on the PC.** The command should print the client version.
 
    ```powershell
@@ -129,7 +131,7 @@ Upload both the utility and the APKs to `/data/local/tmp` on the head unit only.
 adb shell 'CLASSPATH=/data/local/tmp/InstallHelper.dex app_process /system/bin InstallHelper /data/local/tmp/app.apk'
 ```
 
-Success prints two lines with the session number: `session=…` and `committed=…`. Then always verify the result:
+Success prints two lines with the session number: `session=…` and `committed=…`. The `committed=…` line only means the session was handed to `PackageInstaller` — the commit itself is asynchronous, so always verify the result:
 
 ```powershell
 adb shell 'pm list packages -3'
@@ -189,8 +191,10 @@ Notes:
 | `not support adb install <package>` | `adb install`/`pm install` triggered the whitelist | Install through `InstallHelper` |
 | `System server has no access to read file … fuse` | The APK is in `/sdcard` | Move it to `/data/local/tmp` |
 | `INSTALL_FAILED_VERSION_DOWNGRADE` | The APK is older than the installed version | Uninstall the app, then install again |
-| `session=…` printed but no package | Wrong package name | Verify with `aapt dump badging`, retry |
+| `session=…` printed but no package | The `PackageInstaller` commit is asynchronous and the firmware may still reject it, or the package name is wrong | Re-check the versions in the app, verify with `aapt dump badging`, retry |
 | Service PIN rejected | The code is tied to the head unit's date | Enter the code for the current date |
+
+The shell password is stored as plain text in `%LOCALAPPDATA%\MazdaEZ6Installer\settings.json`.
 
 ## Demo and command log
 
