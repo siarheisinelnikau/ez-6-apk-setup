@@ -1,0 +1,522 @@
+use super::*;
+use super::{head_unit::install_stage, screenshots::example_apk};
+use crate::maintenance::VIN;
+
+fn with_saved_vin() -> App {
+    App::new(
+        null_mut(),
+        Settings {
+            vin: "0024".to_owned(),
+            ..Settings::default()
+        },
+    )
+}
+
+fn begin_check(app: &mut App) {
+    app.maintenance.adb = Some(AdbCheck::Checking {
+        step: app.maintenance.live.current().unwrap(),
+        deadline: Instant::now() + ADB_WAIT,
+        last: None,
+    });
+}
+
+#[test]
+fn service_code_input_respects_the_selected_length() {
+    let mut app = with_saved_vin();
+    app.dialog = Some(Dialog::Code);
+    app.focus = Some(Action::ServiceCode);
+    app.settings.code_length = CodeLength::Six;
+    for character in "Abc123".chars() {
+        assert!(app.char(character));
+    }
+    assert!(!app.char('x'));
+    assert_eq!(app.service_code, "Abc123");
+}
+
+#[test]
+fn splash_animation_waits_for_the_first_presentation() {
+    let mut app = with_saved_vin();
+    app.startup = true;
+    app.animate = true;
+    assert_eq!(app.motion_frame().scene, 0.);
+
+    let now = Instant::now();
+    let start = now - SPLASH_DURATION / 8;
+    app.splash_first_presented_at = Some(start);
+    app.animation = Some(Animation {
+        motion: Motion::Splash,
+        start,
+    });
+    assert!((0.12..0.5).contains(&app.motion_frame().scene));
+    app.stop_motion();
+    assert_eq!(app.motion_frame().scene, 1.);
+
+    app.splash_first_presented_at = Instant::now().checked_sub(SPLASH_DURATION);
+    assert_eq!(app.motion_frame().scene, 1.);
+
+    app.splash_first_presented_at = None;
+    app.animate = false;
+    assert_eq!(app.motion_frame().scene, 1.);
+}
+
+#[test]
+fn splash_watchdog_opens_the_workspace_without_a_presentation() {
+    let mut app = with_saved_vin();
+    app.startup = true;
+
+    app.message(null_mut(), WM_TIMER, SPLASH_WATCHDOG_TIMER, 0);
+
+    assert!(!app.startup);
+    assert!(app.dirty);
+    assert!(app
+        .logs
+        .iter()
+        .any(|row| row.ends_with("Startup splash could not be displayed.")));
+}
+
+#[test]
+fn close_can_only_be_clicked_once_it_appears_on_the_splash() -> Result<()> {
+    let _graphics = GdiPlus::start()?;
+    let mut app = with_saved_vin();
+    app.startup = true;
+    assert!(app.render_surface(ui::WIDTH, ui::HEIGHT, Some(0.)));
+    assert!(!app.hits.iter().any(|hit| hit.action == Action::Close));
+    app.dirty = true;
+    assert!(app.render_surface(ui::WIDTH, ui::HEIGHT, Some(0.3)));
+    assert!(app.hits.iter().any(|hit| hit.action == Action::Close));
+    Ok(())
+}
+
+#[test]
+fn head_unit_settings_request_and_connection_requirement_are_logged() {
+    let mut app = with_saved_vin();
+    app.perform(Action::DeviceSettings);
+    assert!(app
+        .logs
+        .iter()
+        .any(|line| line.ends_with("> Open head unit settings")));
+    assert!(app
+        .logs
+        .iter()
+        .any(|line| line.ends_with("< Connect one head unit first.")));
+}
+
+#[test]
+fn clearing_the_command_log_requires_confirmation() {
+    let mut app = with_saved_vin();
+    app.log("> adb devices -l".to_owned());
+    let initial = app.logs.clone();
+    app.perform(Action::ConfirmClearLogs);
+    assert_eq!(app.logs, initial);
+
+    app.perform(Action::ClearLogs);
+    assert!(app.confirm_clear_logs);
+    assert_eq!(app.logs, initial);
+    assert!(app.key(VK_ESCAPE));
+    assert!(!app.confirm_clear_logs);
+    assert_eq!(app.logs, initial);
+
+    app.perform(Action::ClearLogs);
+    app.perform(Action::ConfirmClearLogs);
+    assert!(app.logs.is_empty());
+    assert!(!app.confirm_clear_logs);
+    assert_eq!(app.logs_top, 0);
+}
+
+#[test]
+fn arrow_keys_scroll_the_log_during_clear_confirmation() {
+    let mut app = with_saved_vin();
+    for row in 0..ui::logs_visible(false) + 6 {
+        app.log(format!("< Output {row}"));
+    }
+    app.perform(Action::ClearLogs);
+    let bottom = app.logs_top;
+    assert_eq!(app.focus, Some(Action::CancelClearLogs));
+    assert!(app.key(VK_UP));
+    assert_eq!(app.logs_top, bottom - 3);
+
+    app.focus = Some(Action::ConfirmClearLogs);
+    assert!(app.key(VK_DOWN));
+    assert_eq!(app.logs_top, bottom);
+    assert_eq!(app.apps_top, 0);
+}
+
+#[test]
+fn apk_log_keeps_numeric_version_and_escapes_single_line_fields() {
+    let mut app = with_saved_vin();
+    app.apply(Event::ApkFiles(vec![Apk {
+        path: PathBuf::from("app.apk"),
+        name: "app.apk".to_owned(),
+        size: 0,
+        metadata: Ok(crate::apk::Metadata {
+            package: "info.test\n\u{202e}".to_owned(),
+            version_name: None,
+            version_code: Some(123),
+        }),
+    }]));
+
+    assert_eq!(app.logs.len(), 1);
+    assert!(app.logs[0].ends_with(r"< APK app.apk · info.test\n\u{202e} · 123"));
+}
+
+#[test]
+fn copying_the_command_log_includes_rows_outside_the_viewport() {
+    let mut app = with_saved_vin();
+    for row in 0..ui::logs_visible(false) + 4 {
+        app.log(format!("< Ответ {row}"));
+    }
+    let end = app.logs_top;
+    assert!(end > 0);
+    let expected = app.logs.clone();
+
+    app.copy_logs(|_, text| {
+        assert_eq!(text.split("\r\n").collect::<Vec<_>>(), expected);
+        ClipboardWrite::Copied
+    });
+    assert_eq!(app.log_copy_feedback, Some(LogCopyFeedback::Copied));
+    app.copy_logs(|_, _| ClipboardWrite::Failed);
+    assert_eq!(app.log_copy_feedback, Some(LogCopyFeedback::Failed));
+    assert_eq!(app.logs, expected);
+    assert_eq!(app.logs_top, end);
+}
+
+#[test]
+fn keyboard_reaches_the_log_and_close_after_repeated_workflow_actions() {
+    let mut app = with_saved_vin();
+    app.hits = [
+        Action::DialogClose,
+        Action::ProgressNext,
+        Action::DialogClose,
+        Action::CopyLogs,
+        Action::Close,
+    ]
+    .into_iter()
+    .map(|action| Hit {
+        area: Area::new(0., 0., 1., 1.),
+        action,
+    })
+    .collect();
+    app.focus = Some(Action::DialogClose);
+    for action in [
+        Action::ProgressNext,
+        Action::CopyLogs,
+        Action::Close,
+        Action::DialogClose,
+    ] {
+        app.move_focus(false);
+        assert_eq!(app.focus, Some(action));
+    }
+    app.move_focus(true);
+    assert_eq!(app.focus, Some(Action::Close));
+}
+
+#[test]
+fn saved_vin_is_complete_and_incomplete_vin_reopens_the_first_step() {
+    let mut app = with_saved_vin();
+    assert_eq!(app.maintenance.live.status(VIN), Outcome::Success);
+    assert_eq!(app.maintenance.live.current(), Some(USB_DEVICE));
+    app.vin_digits[3] = b' ';
+    app.sync_vin_step();
+    assert_eq!(app.maintenance.live.current(), Some(VIN));
+    app.vin_digits[3] = b'4';
+    app.sync_vin_step();
+    assert_eq!(app.maintenance.live.current(), Some(USB_DEVICE));
+
+    let invalid = App::new(
+        null_mut(),
+        Settings {
+            vin: "001234".to_owned(),
+            ..Settings::default()
+        },
+    );
+    assert_eq!(invalid.maintenance.live.current(), Some(VIN));
+}
+
+#[test]
+fn adb_client_check_is_independent_of_the_head_unit_connection() {
+    use crate::maintenance::ADB_CLIENT;
+
+    let mut app = with_saved_vin();
+    app.dialog = Some(Dialog::Progress);
+    begin_check(&mut app);
+    app.apply(Event::AdbClientChecked(None));
+    assert_eq!(app.maintenance.live.status(ADB_CLIENT), Outcome::Failure);
+
+    app.apply(Event::AdbClientChecked(Some(Adb {
+        path: "fixture-adb.exe".into(),
+    })));
+    app.apply(Event::DeviceScan(Ok(Device::Disconnected)));
+    assert_eq!(app.maintenance.live.status(ADB_CLIENT), Outcome::Success);
+    assert_eq!(app.maintenance.live.current(), Some(USB_DEVICE));
+    assert_eq!(app.maintenance.live.status(ADB_READY), Outcome::Pending);
+
+    app.apply(Event::DeviceScan(Ok(Device::Ready("head-unit".into()))));
+    assert_eq!(app.maintenance.live.current(), Some(ADB_READY));
+    assert_eq!(app.maintenance.live.outcome(), Outcome::Success);
+    app.perform(Action::ProgressNext);
+    assert_eq!(app.maintenance.live.current(), Some(APK_READ));
+}
+
+#[test]
+fn polling_waits_for_adb_and_ignores_a_late_result_after_cancellation() {
+    let mut app = with_saved_vin();
+    app.dialog = Some(Dialog::Progress);
+    begin_check(&mut app);
+    app.apply(Event::DeviceScan(Ok(Device::Unauthorized)));
+    assert_eq!(app.maintenance.live.current(), Some(ADB_READY));
+    assert_eq!(app.maintenance.live.outcome(), Outcome::Pending);
+    assert!(matches!(
+        app.maintenance.adb,
+        Some(AdbCheck::Checking {
+            last: Some(Device::Unauthorized),
+            ..
+        })
+    ));
+
+    app.perform(Action::CancelProgressCheck);
+    app.apply(Event::DeviceScan(Ok(Device::Ready("test".into()))));
+    assert!(matches!(app.maintenance.adb, Some(AdbCheck::Cancelled)));
+    assert_eq!(app.maintenance.live.outcome(), Outcome::Pending);
+}
+
+#[test]
+fn package_check_skips_unneeded_install_steps_and_rejects_a_late_result() {
+    let mut app = with_saved_vin();
+    app.dialog = Some(Dialog::Progress);
+    while app.maintenance.live.current() != Some(INVENTORY) {
+        if app.maintenance.live.outcome() == Outcome::Pending {
+            assert!(app.maintenance.live.mark(Outcome::Success));
+        }
+        assert!(app.maintenance.live.advance());
+    }
+    app.apks
+        .push(example_apk("Sample.apk", "com.example.sample"));
+    let installed = BTreeMap::from([("com.example.sample".to_owned(), 1)]);
+    app.maintenance.package_request = Some(PackageRequest::new(1, INVENTORY));
+    app.perform(Action::CancelProgressCheck);
+    app.apply(Event::PackageVersions {
+        request: 1,
+        result: Ok(installed.clone()),
+    });
+    assert_eq!(app.maintenance.live.outcome(), Outcome::Pending);
+    assert!(app.maintenance.package_report.is_none());
+
+    app.maintenance.package_request = Some(PackageRequest::new(2, INVENTORY));
+    app.apply(Event::PackageVersions {
+        request: 2,
+        result: Ok(installed),
+    });
+    assert_eq!(app.maintenance.live.outcome(), Outcome::AlreadyPresent);
+    app.perform(Action::ProgressNext);
+    assert_eq!(app.maintenance.live.current(), Some(SUMMARY));
+    assert_eq!(app.maintenance.live.status(APP_CHECK), Outcome::Skipped);
+    assert!(app.maintenance.package_request.is_none());
+    assert!(app.maintenance.package_report.as_ref().unwrap().all_match());
+}
+
+#[test]
+fn differing_versions_start_the_live_install_stages() {
+    let mut app = with_saved_vin();
+    // A window handle is required for the stage timers and the poll timer.
+    app.window = std::ptr::dangling_mut::<std::ffi::c_void>();
+    app.dialog = Some(Dialog::Progress);
+    app.maintenance.target_serial = Some("head-unit".to_owned());
+    while app.maintenance.live.current() != Some(INVENTORY) {
+        if app.maintenance.live.outcome() == Outcome::Pending {
+            assert!(app.maintenance.live.mark(Outcome::Success));
+        }
+        assert!(app.maintenance.live.advance());
+    }
+    app.apks
+        .push(example_apk("Sample.apk", "com.example.sample"));
+    app.maintenance.package_report = Some(PackageReport::compare(&app.apks, BTreeMap::new()));
+    assert!(app.maintenance.live.mark(Outcome::Success));
+
+    app.perform(Action::ProgressNext);
+
+    assert_eq!(app.maintenance.live.current(), Some(INSTALLER_CHECK));
+    // The stage runs for real, so without an authorized ADB session the
+    // installer check reports the failure instead of staying pending.
+    assert_eq!(
+        app.maintenance.live.status(INSTALLER_CHECK),
+        Outcome::Failure
+    );
+    assert!(app
+        .logs
+        .iter()
+        .any(|line| line.contains("No authorized ADB session")));
+}
+
+#[test]
+fn the_live_installer_step_offers_the_install_action() -> Result<()> {
+    let _graphics = GdiPlus::start()?;
+    let mut app = with_saved_vin();
+    app.dialog = Some(Dialog::Progress);
+    while app.maintenance.live.current() != Some(INSTALLER_CHECK) {
+        if app.maintenance.live.outcome() == Outcome::Pending {
+            assert!(app.maintenance.live.mark(Outcome::Success));
+        }
+        assert!(app.maintenance.live.advance());
+    }
+
+    app.render_surface(ui::WIDTH, ui::HEIGHT, Some(1.));
+
+    assert!(app
+        .hits
+        .iter()
+        .any(|hit| hit.action == Action::CheckProgressAdb));
+    Ok(())
+}
+
+/// Walks the live workflow to `step` the way the finished checks and the
+/// user clicking "Next step" would.
+fn advance_live(app: &mut App, step: usize) {
+    while app.maintenance.live.current() != Some(step) {
+        if app.maintenance.live.outcome() == Outcome::Pending {
+            app.maintenance.live.mark(Outcome::Success);
+        }
+        app.maintenance.live.advance();
+    }
+}
+
+fn sample_apk() -> (PathBuf, String, Option<u64>) {
+    (
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"),
+        "com.example.sample".to_owned(),
+        Some(7_u64),
+    )
+}
+
+#[test]
+fn the_install_stage_hands_the_apk_to_the_helper_on_the_head_unit() -> Result<()> {
+    let head = adb::fake::Head::answering("session=17\ncommitted=17\n")?;
+    let work = vec![sample_apk()];
+    let mut lines = Vec::new();
+    let already_ready = install_stage(
+        &head.adb(),
+        "SERIAL",
+        "",
+        INSTALL,
+        &work,
+        &AtomicBool::new(false),
+        &mut |entry| lines.push(entry),
+    )?;
+    assert!(
+        !already_ready,
+        "the helper installed the package, it was not already there"
+    );
+    // `cmd.exe` re-quotes arguments holding an `=`, so compare unquoted.
+    let calls = head.calls().replace('"', "");
+    assert!(
+        calls.contains(
+            "app_process /system/bin InstallHelper /data/local/tmp/com.example.sample.apk com.example.sample 7"
+        ),
+        "{calls}"
+    );
+    assert!(
+        calls.contains("rm -f /data/local/tmp/com.example.sample.apk"),
+        "{calls}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line == "< com.example.sample: committed session 17"),
+        "{lines:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_install_stage_fails_when_the_head_unit_rejects_the_package() -> Result<()> {
+    let head =
+        adb::fake::Head::answering("session=17\nfailed=com.example.sample 7 is not installed\n")?;
+    let work = vec![sample_apk()];
+    let error = install_stage(
+        &head.adb(),
+        "SERIAL",
+        "",
+        INSTALL,
+        &work,
+        &AtomicBool::new(false),
+        &mut |_| {},
+    )
+    .err()
+    .context("a package the firmware rejects must not pass the stage")?;
+    assert!(format!("{error:#}").contains("is not installed"));
+    // The transferred copy stays on the head unit for the next attempt.
+    assert!(!head.calls().contains("rm -f"), "{}", head.calls());
+    Ok(())
+}
+
+#[test]
+fn an_install_stage_with_nothing_to_do_says_so_instead_of_passing() -> Result<()> {
+    let head = adb::fake::Head::answering("")?;
+    for step in [TRANSFER, INSTALL] {
+        let error = install_stage(
+            &head.adb(),
+            "SERIAL",
+            "",
+            step,
+            &[],
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .err()
+        .context("an empty work list must not look like a finished stage")?;
+        assert!(format!("{error:#}").contains("no APK"), "{error:#}");
+    }
+    // A step the stage does not implement cannot report that the head unit
+    // is already where it should be; that answer belongs to one step only.
+    let error = install_stage(
+        &head.adb(),
+        "SERIAL",
+        "",
+        APP_CHECK,
+        &[],
+        &AtomicBool::new(false),
+        &mut |_| {},
+    )
+    .err()
+    .context("a step without a stage must not report a result")?;
+    assert!(
+        format!("{error:#}").contains("no installation stage"),
+        "{error:#}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_committed_install_moves_the_workflow_to_the_version_check() {
+    let mut app = with_saved_vin();
+    advance_live(&mut app, INSTALL);
+    app.maintenance.install = Some(PackageRequest::new(1, INSTALL));
+    app.apply(Event::InstallStage {
+        request: 1,
+        step: INSTALL,
+        result: Ok(false),
+    });
+    assert_eq!(app.maintenance.live.status(INSTALL), Outcome::Success);
+    assert_eq!(app.maintenance.live.current(), Some(APP_CHECK));
+}
+
+#[test]
+fn a_rejected_install_stops_the_workflow_without_claiming_success() {
+    let mut app = with_saved_vin();
+    advance_live(&mut app, INSTALL);
+    app.maintenance.install = Some(PackageRequest::new(1, INSTALL));
+    app.apply(Event::InstallStage {
+        request: 1,
+        step: INSTALL,
+        result: Err("com.example.sample 7 is not installed".to_owned()),
+    });
+    assert_eq!(app.maintenance.live.status(INSTALL), Outcome::Failure);
+    assert_eq!(app.maintenance.live.current(), Some(INSTALL));
+    assert!(app
+        .logs
+        .iter()
+        .any(|line| line.contains("Install stage failed")));
+    assert!(!app
+        .logs
+        .iter()
+        .any(|line| line.contains("Install stage finished")));
+}

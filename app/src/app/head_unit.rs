@@ -1,0 +1,441 @@
+//! Everything the app asks the head unit to do over ADB, run in a worker
+//! thread so the window keeps drawing.
+
+use super::*;
+
+/// One installation stage, executed in a worker thread. Every command and
+/// every head unit response goes into the log. `true` reports that the stage
+/// had nothing left to do because the head unit is already where it should
+/// be — only the installer check is allowed to say so.
+pub(super) fn install_stage(
+    adb: &adb::Adb,
+    serial: &str,
+    password: &str,
+    step: usize,
+    work: &[(PathBuf, String, Option<u64>)],
+    cancelled: &AtomicBool,
+    log: &mut impl FnMut(String),
+) -> anyhow::Result<bool> {
+    match step {
+        INSTALLER_CHECK => {
+            adb.authorize_shell(serial, password, log)?;
+            let helper = adb.helper_ready(serial, password, log)?;
+            log(if helper {
+                format!("< {} is in place.", adb::HELPER_DEX)
+            } else {
+                format!("< {} is missing — it will be uploaded.", adb::HELPER_DEX)
+            });
+            // The helper is in place — the deployment stage can be skipped.
+            Ok(helper)
+        }
+        INSTALLER_PREPARE => {
+            adb.deploy_helper(serial, password, log)?;
+            Ok(false)
+        }
+        TRANSFER => {
+            // The stage would otherwise report success without the head unit
+            // ever seeing a byte, because there was nothing to hand it.
+            ensure!(
+                !work.is_empty(),
+                "The version comparison left no APK to transfer"
+            );
+            for (path, package, _) in work {
+                ensure!(
+                    !cancelled.load(Ordering::Relaxed),
+                    "The transfer was cancelled"
+                );
+                adb.push_apk(serial, path, package, log)?;
+            }
+            Ok(false)
+        }
+        INSTALL => {
+            ensure!(
+                !work.is_empty(),
+                "The version comparison left no APK to install"
+            );
+            for (_, package, version_code) in work {
+                ensure!(
+                    !cancelled.load(Ordering::Relaxed),
+                    "The installation was cancelled"
+                );
+                // Without a versionCode there is nothing to wait for, so the
+                // helper could not tell an installed package from a rejected.
+                let Some(version_code) = version_code else {
+                    bail!("{package} has no versionCode — its installation cannot be verified");
+                };
+                let committed = adb.install_apk(serial, password, package, *version_code, log)?;
+                log(format!("< {package}: committed session {committed}"));
+                // The installer session reads the APK from /data/local/tmp
+                // only while it commits, so the copy can go now.
+                adb.remove_remote_apk(serial, password, package, log);
+            }
+            Ok(false)
+        }
+        other => bail!("Step {other} has no installation stage to run"),
+    }
+}
+
+impl App {
+    pub(super) fn refresh_devices(&mut self) {
+        if self.scanning || self.opening_settings {
+            return;
+        }
+        self.scanning = true;
+        self.device_notice = None;
+        self.mark_dirty();
+        let sender = self.sender.clone();
+        let adb = self.adb.clone();
+        std::thread::spawn(move || {
+            let mut log = |entry| sender.log(entry);
+            let adb = match adb {
+                Some(adb) => Some(adb),
+                None => {
+                    let adb = adb::locate(&mut log);
+                    sender.send(Event::AdbClientChecked(adb.clone()));
+                    adb
+                }
+            };
+            let device = adb.map_or(Ok(Device::Unavailable), |adb| adb.device(&mut log));
+            sender.send(Event::DeviceScan(
+                device.map_err(|error| format!("{error:#}")),
+            ));
+        });
+    }
+
+    pub(super) fn finish_adb_check(&mut self) {
+        let before = self.maintenance.live.fraction();
+        let Some(AdbCheck::Checking {
+            step,
+            deadline,
+            last,
+        }) = &mut self.maintenance.adb
+        else {
+            return;
+        };
+        *last = Some(self.device.clone());
+        let ready = match &self.device {
+            Device::Ready(serial) => Some(serial),
+            _ => None,
+        };
+        let through = match self.device {
+            Device::Multiple => Some(DISCOVERY),
+            Device::Ready(_) | Device::Unauthorized | Device::Offline => Some(ADB_READY),
+            _ => None,
+        };
+        if let Some(through) = through {
+            self.maintenance.live.record_adb_client(true);
+            while self
+                .maintenance
+                .live
+                .current()
+                .is_some_and(|active| active < through)
+            {
+                self.maintenance.live.mark(Outcome::Success);
+                self.maintenance.live.advance();
+            }
+            *step = self.maintenance.live.current().unwrap_or(*step);
+        }
+        if let Some(serial) = ready {
+            self.maintenance.target_serial = Some(serial.clone());
+        }
+        let success = ready.is_some();
+        if success || Instant::now() >= *deadline {
+            self.complete_adb_check(self.device.clone(), success, before);
+        } else if before != self.maintenance.live.fraction() && !self.maintenance.simulation {
+            self.start_motion(Motion::Step { from: before });
+        }
+    }
+
+    pub(super) fn tick_adb_check(&mut self) {
+        let Some(AdbCheck::Checking { deadline, last, .. }) = &self.maintenance.adb else {
+            return;
+        };
+        if Instant::now() >= *deadline {
+            self.complete_adb_check(
+                last.clone().unwrap_or(Device::ScanFailed),
+                false,
+                self.maintenance.live.fraction(),
+            );
+        } else {
+            self.refresh_devices();
+        }
+    }
+
+    pub(super) fn complete_adb_check(&mut self, device: Device, success: bool, from: f32) {
+        let Some(AdbCheck::Checking { step, .. }) = self.maintenance.adb.take() else {
+            return;
+        };
+        if !self.window.is_null() {
+            unsafe { KillTimer(self.window, ADB_POLL_TIMER) };
+        }
+        let progress = &mut self.maintenance.live;
+        if progress.current() != Some(step) {
+            return;
+        }
+        let outcome = if success {
+            Outcome::Success
+        } else {
+            Outcome::Failure
+        };
+        let changed = progress.mark(outcome);
+        self.maintenance.adb = Some(AdbCheck::Checked { step, device });
+        if changed && !self.maintenance.simulation && self.dialog != Some(Dialog::Code) {
+            self.reset_dialog_hits();
+            self.start_motion(Motion::Step { from });
+        }
+    }
+
+    pub(super) fn cancel_package_check(&mut self) {
+        if let Some(request) = self.maintenance.package_request.take() {
+            request.cancelled.store(true, Ordering::Relaxed);
+            self.mark_dirty();
+        }
+    }
+
+    /// Starts one installation stage in a worker thread: helper deployment,
+    /// transfer, and installation run with full command logging.
+    pub(super) fn start_install_stage(&mut self, step: usize) {
+        if self.maintenance.install.is_some() || self.maintenance.package_request.is_some() {
+            return;
+        }
+        let (en, ru) = match step {
+            INSTALLER_CHECK => (
+                "Install stage: checking the installer…",
+                "Этап установки: проверяем установщик…",
+            ),
+            INSTALLER_PREPARE => (
+                "Install stage: deploying the installer helper…",
+                "Этап установки: разворачиваем компонент установки…",
+            ),
+            TRANSFER => (
+                "Install stage: transferring the selected APKs…",
+                "Этап установки: передаём выбранные APK…",
+            ),
+            INSTALL => (
+                "Install stage: installing the selected APKs…",
+                "Этап установки: устанавливаем выбранные APK…",
+            ),
+            _ => ("Install stage…", "Этап установки…"),
+        };
+        self.log_text(en, ru);
+        let Some(adb) = self.adb.clone() else {
+            self.maintenance.live.mark(Outcome::Failure);
+            self.log_text(
+                "No authorized ADB session for the installation.",
+                "Нет авторизованной ADB-сессии для установки.",
+            );
+            self.mark_dirty();
+            return;
+        };
+        let Some(serial) = self.maintenance.target_serial.clone() else {
+            self.maintenance.live.mark(Outcome::Failure);
+            self.log_text(
+                "No authorized ADB session for the installation.",
+                "Нет авторизованной ADB-сессии для установки.",
+            );
+            self.mark_dirty();
+            return;
+        };
+        let work: Vec<(PathBuf, String, Option<u64>)> = self
+            .apks
+            .iter()
+            .filter(|file| {
+                self.maintenance
+                    .package_report
+                    .as_ref()
+                    .is_some_and(|report| {
+                        matches!(
+                            report.status(file),
+                            crate::apk::Installed::Missing | crate::apk::Installed::Different(_)
+                        )
+                    })
+            })
+            .filter_map(|file| {
+                let metadata = file.metadata.as_ref().ok()?;
+                Some((
+                    file.path.clone(),
+                    metadata.package.clone(),
+                    metadata.version_code,
+                ))
+            })
+            .collect();
+        let password = self.settings.password.clone();
+        self.next_install_request = self.next_install_request.wrapping_add(1);
+        let request = self.next_install_request;
+        let pending = PackageRequest::new(request, step);
+        let cancelled = Arc::clone(&pending.cancelled);
+        self.maintenance.install = Some(pending);
+        self.mark_dirty();
+        let sender = self.sender.clone();
+        std::thread::spawn(move || {
+            let mut log = |entry: String| sender.log(entry);
+            let result = install_stage(&adb, &serial, &password, step, &work, &cancelled, &mut log)
+                .map_err(|error| format!("{error:#}"));
+            // The result is always reported: the running adb command has to
+            // finish before the next stage may start.
+            sender.send(Event::InstallStage {
+                request,
+                step,
+                result,
+            });
+        });
+    }
+
+    pub(super) fn finish_install_stage(
+        &mut self,
+        request: u64,
+        step: usize,
+        result: Result<bool, String>,
+    ) {
+        let Some(active) = self.maintenance.install.as_ref() else {
+            return;
+        };
+        if request != active.id {
+            return;
+        }
+        let cancelled = active.cancelled.load(Ordering::Relaxed);
+        self.maintenance.install = None;
+        if cancelled || self.maintenance.live.current() != Some(step) {
+            return;
+        }
+        let from = self.maintenance.live.fraction();
+        let outcome = match result {
+            // The installer check also reports whether the helper is already
+            // deployed — then the deployment stage is skipped.
+            Ok(true) => Outcome::AlreadyPresent,
+            Ok(false) => Outcome::Success,
+            Err(error) => {
+                self.log(format!("Install stage failed: {error}"));
+                Outcome::Failure
+            }
+        };
+        let changed = self.maintenance.live.mark(outcome);
+        if !changed {
+            return;
+        }
+        // A failed stage has just been explained by the line above; claiming it
+        // finished as well would only muddy the log.
+        if outcome != Outcome::Failure {
+            self.log_text("Install stage finished.", "Этап установки завершён.");
+        }
+        self.maintenance.live.advance();
+        self.reset_dialog_hits();
+        self.start_motion(Motion::Step { from });
+        self.request_progress_check();
+    }
+
+    pub(super) fn cancel_install_stage(&mut self) {
+        // The request stays active until the running adb command returns, so
+        // a second stage can never talk to the head unit in parallel.
+        if let Some(request) = self.maintenance.install.as_ref() {
+            if request.cancelled.swap(true, Ordering::Relaxed) {
+                return;
+            }
+            self.log_text(
+                "Installation stops after the current command.",
+                "Установка остановится после текущей команды.",
+            );
+            self.mark_dirty();
+        }
+    }
+
+    pub(super) fn request_package_check(&mut self, step: usize) {
+        if self.maintenance.package_request.is_some() || self.reading_apks {
+            return;
+        }
+        let (Some(adb), Some(serial)) =
+            (self.adb.as_ref(), self.maintenance.target_serial.as_ref())
+        else {
+            self.maintenance.package_report = None;
+            self.maintenance.live.mark(Outcome::Failure);
+            self.log("No authorized ADB session for package inspection".to_owned());
+            self.mark_dirty();
+            return;
+        };
+        let adb = adb.clone();
+        let serial = serial.clone();
+        let password = self.settings.password.clone();
+        self.next_package_request = self.next_package_request.wrapping_add(1);
+        let request = self.next_package_request;
+        let pending = PackageRequest::new(request, step);
+        let cancelled = Arc::clone(&pending.cancelled);
+        self.maintenance.package_request = Some(pending);
+        self.mark_dirty();
+        let sender = self.sender.clone();
+        std::thread::spawn(move || {
+            if cancelled.load(Ordering::Relaxed) {
+                return;
+            }
+            let mut log = |entry| sender.log(entry);
+            let device = adb.device(&mut log);
+            if cancelled.load(Ordering::Relaxed) {
+                return;
+            }
+            let result = match device {
+                Ok(Device::Ready(found)) if found == serial => adb
+                    .installed_versions(&serial, &password, &mut log)
+                    .map_err(|error| format!("{error:#}")),
+                Ok(device) => Err(format!(
+                    "The selected head unit is unavailable. ADB: {device:?}"
+                )),
+                Err(error) => Err(format!("{error:#}")),
+            };
+            sender.send(Event::PackageVersions { request, result });
+        });
+    }
+
+    pub(super) fn finish_package_check(
+        &mut self,
+        request: u64,
+        result: Result<BTreeMap<String, u64>, String>,
+    ) {
+        let Some(active) = self.maintenance.package_request.as_ref() else {
+            return;
+        };
+        let step = active.step;
+        if request != active.id || self.maintenance.live.current() != Some(step) {
+            return;
+        }
+        self.maintenance.package_request = None;
+        let from = self.maintenance.live.fraction();
+        let outcome = match result {
+            Ok(versions) => {
+                let report = PackageReport::compare(&self.apks, versions);
+                let outcome = match (step, report.all_match()) {
+                    (INVENTORY, true) => Outcome::AlreadyPresent,
+                    (APP_CHECK, false) => Outcome::Failure,
+                    _ => Outcome::Success,
+                };
+                self.log(format!(
+                    "Package comparison: {} matching, {} missing, {} other version, {} unknown",
+                    report.matched, report.missing, report.different, report.unknown
+                ));
+                self.maintenance.package_report = Some(report);
+                outcome
+            }
+            Err(error) => {
+                self.log(format!("Read installed packages: {error}"));
+                self.maintenance.package_report = None;
+                Outcome::Failure
+            }
+        };
+        if self.maintenance.live.mark(outcome) && !self.maintenance.simulation {
+            self.reset_dialog_hits();
+            self.start_motion(Motion::Step { from });
+        }
+    }
+
+    pub(super) fn reset_package_steps(&mut self) {
+        self.cancel_package_check();
+        self.maintenance.package_report = None;
+        self.maintenance.live.reset_files();
+    }
+
+    pub(super) fn cancel_adb_check(&mut self) {
+        if matches!(self.maintenance.adb, Some(AdbCheck::Checking { .. })) {
+            unsafe { KillTimer(self.window, ADB_POLL_TIMER) };
+            self.maintenance.adb = Some(AdbCheck::Cancelled);
+            self.mark_dirty();
+        }
+    }
+}

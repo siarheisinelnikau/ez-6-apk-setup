@@ -1,0 +1,320 @@
+//! The screenshot harness: builds a window that shows one screen once.
+
+use super::*;
+
+pub(super) fn preview(
+    window: HWND,
+    screen: &str,
+    (language, theme): (Language, Theme),
+) -> Result<App> {
+    let log_view = matches!(
+        screen,
+        "populated" | "log-clear-confirm" | "log-copied" | "log-copy-failed"
+    );
+    let settings = Settings {
+        vin: if log_view || screen == "home-vin-complete" || screen.starts_with("progress-live") {
+            "1234"
+        } else {
+            ""
+        }
+        .to_owned(),
+        language,
+        theme,
+        ..Settings::default()
+    };
+    let mut app = App::new(window, settings);
+    app.device = Device::Disconnected;
+    match screen {
+        "" | "home" | "home-vin-complete" => {}
+        "startup" => app.startup = true,
+        "settings" => {
+            app.page = Page::Settings;
+            app.update = UpdateDisplay::Available("v0.2.0".to_owned());
+        }
+        "installed" | "installed-confirm" => {
+            app.page = Page::Installed;
+            app.device = Device::Ready("DEMO-HEAD-UNIT".to_owned());
+            app.removal.inventory = Some(removal::Inventory {
+                target: removal::Target {
+                    serial: "DEMO-HEAD-UNIT".to_owned(),
+                    user: 0,
+                },
+                packages: [
+                    ("app.example.filemanager", 18),
+                    ("app.example.maps", 1042),
+                    ("app.example.music", 56),
+                    ("app.example.podcasts", 304),
+                    ("app.example.radio", 23),
+                ]
+                .into_iter()
+                .map(|(name, version)| removal::Package {
+                    name: name.to_owned(),
+                    version,
+                    base: format!("/data/app/{name}/base.apk"),
+                })
+                .collect(),
+            });
+            app.removal.selected.extend([1, 4]);
+            if screen == "installed-confirm" {
+                app.removal.phase = Phase::Confirming;
+            }
+        }
+        "code" => {
+            app.dialog = Some(Dialog::Code);
+            app.settings.code_length = CodeLength::Twelve;
+            app.service_code = "EXAMPLE12345".to_owned();
+        }
+        "progress-live-connected" | "progress-live-offline" => {
+            app.dialog = Some(Dialog::Progress);
+            while app
+                .maintenance
+                .live
+                .current()
+                .is_some_and(|step| step < ADB_READY)
+            {
+                app.maintenance.live.mark(Outcome::Success);
+                app.maintenance.live.advance();
+            }
+            let online = screen == "progress-live-connected";
+            app.maintenance.adb = Some(AdbCheck::Checked {
+                step: ADB_READY,
+                device: if online {
+                    Device::Ready("DEMO-ADB".into())
+                } else {
+                    Device::Offline
+                },
+            });
+            if !online {
+                app.maintenance.live.mark(Outcome::Failure);
+            } else {
+                app.maintenance.live.mark(Outcome::Success);
+            }
+        }
+        "progress-home" => {
+            app.maintenance.simulation = true;
+            app.maintenance.demo = demo_case(&format!("progress-{}-pending", APK_READ + 1))?;
+        }
+        "progress-live-checking" | "progress-live-cancelled" => {
+            app.dialog = Some(Dialog::Progress);
+            app.maintenance.adb = if screen == "progress-live-checking" {
+                Some(AdbCheck::Checking {
+                    step: USB_DEVICE,
+                    deadline: Instant::now() + ADB_WAIT,
+                    last: None,
+                })
+            } else {
+                Some(AdbCheck::Cancelled)
+            };
+            if screen == "progress-live-checking" {
+                app.apply(Event::DeviceScan(Ok(Device::Unauthorized)));
+            }
+        }
+        "progress-live-inventory" | "progress-live-unavailable" | "progress-live-report" => {
+            app.dialog = Some(Dialog::Progress);
+            let target = if screen == "progress-live-inventory" {
+                INVENTORY
+            } else {
+                INVENTORY + 1
+            };
+            while app
+                .maintenance
+                .live
+                .current()
+                .is_some_and(|step| step < target)
+            {
+                app.maintenance.live.mark(Outcome::Success);
+                app.maintenance.live.advance();
+            }
+            app.apks
+                .push(example_apk("Offline Maps.apk", "com.example.maps"));
+            app.apks
+                .push(example_apk("Music Player.apk", "com.example.music"));
+            app.maintenance.package_report = Some(PackageReport::compare(
+                &app.apks,
+                BTreeMap::from([("com.example.maps".to_owned(), 1)]),
+            ));
+            if screen == "progress-live-inventory" {
+                app.maintenance.live.mark(Outcome::Success);
+            } else if screen == "progress-live-report" {
+                app.maintenance.live.advance();
+                app.maintenance.live.mark(Outcome::Failure);
+                app.maintenance.live.show_summary();
+            }
+        }
+        _ if log_view => {
+            app.confirm_clear_logs = screen == "log-clear-confirm";
+            app.log_copy_feedback = match screen {
+                "log-copied" => Some(LogCopyFeedback::Copied),
+                "log-copy-failed" => Some(LogCopyFeedback::Failed),
+                _ => None,
+            };
+            app.device = Device::Ready("DEMO-HEAD-UNIT".to_owned());
+            for (name, size) in [
+                ("Offline Maps.apk", 85_406_720),
+                ("Music Player.apk", 14_680_064),
+                ("A very long navigation application file name for testing filename clipping.apk", 11_101_122),
+                ("Podcast Player.apk", 31_457_280),
+                ("File Manager.apk", 4_194_304),
+                ("Photo Viewer.apk", 2_097_152),
+            ] {
+                app.apks.push(Apk {
+                    name: name.to_owned(),
+                    size,
+                    path: name.into(),
+                    metadata: Ok(Metadata {
+                        package: "com.example.companion".to_owned(),
+                        version_name: Some("1.0.0".to_owned()),
+                        version_code: Some(1),
+                    }),
+                });
+            }
+        }
+        _ if screen.starts_with("progress") => {
+            app.dialog = Some(Dialog::Progress);
+            app.maintenance.simulation = true;
+            app.maintenance.demo = demo_case(screen)?;
+        }
+        _ => bail!("Unknown screenshot view"),
+    }
+    if app.maintenance.simulation {
+        let demo = app.maintenance.demo;
+        if let Some(step) = demo.previous() {
+            app.log_demo_result(step, demo.status(step));
+        }
+        if let Some(step) = demo
+            .current()
+            .filter(|_| demo.outcome() != Outcome::Pending)
+        {
+            app.log_demo_result(step, demo.outcome());
+        }
+    } else if log_view || screen.starts_with("progress-live-") {
+        let status = match screen {
+            "progress-live-checking" => "unauthorized",
+            "progress-live-offline" => "offline",
+            _ => "device",
+        };
+        app.log("> adb version".to_owned());
+        app.log("< [exit 0] Android Debug Bridge version 1.0.41".to_owned());
+        app.log("> adb devices -l".to_owned());
+        app.log(format!(
+            "< [exit 0] List of devices attached\nDEMO-HEAD-UNIT {status}"
+        ));
+        if log_view {
+            app.log(
+                "> adb -s DEMO-HEAD-UNIT shell am start -W -a android.settings.SETTINGS".to_owned(),
+            );
+            app.log("< Status: ok\nActivity: com.android.settings/.Settings".to_owned());
+            if app.confirm_clear_logs {
+                app.focus = Some(Action::CancelClearLogs);
+            }
+        }
+    }
+    Ok(app)
+}
+
+pub(super) fn example_apk(name: &str, package: &str) -> Apk {
+    Apk {
+        name: name.to_owned(),
+        size: 8_192,
+        path: name.into(),
+        metadata: Ok(Metadata {
+            package: package.to_owned(),
+            version_name: Some("1.0.0".to_owned()),
+            version_code: Some(1),
+        }),
+    }
+}
+
+pub(super) fn demo_case(screen: &str) -> Result<Progress> {
+    let mut progress = Progress::default();
+    if screen == "progress" {
+        return Ok(progress);
+    }
+    let spec = screen
+        .strip_prefix("progress-")
+        .context("Expected a progress case")?;
+    let (prior_steps, result) = if spec == "complete" {
+        (STEPS.len(), "pending")
+    } else {
+        let (step, result) = spec
+            .split_once('-')
+            .context("Expected progress-N-outcome")?;
+        let step: usize = step.parse()?;
+        anyhow::ensure!((1..=STEPS.len()).contains(&step), "Step out of range");
+        (step - 1, result)
+    };
+    for _ in 0..prior_steps {
+        progress.mark(Outcome::Success);
+        progress.advance();
+    }
+    match result {
+        "pending" => {}
+        "retry" => {
+            progress.mark(Outcome::Failure);
+            progress.retry();
+        }
+        "success" => {
+            progress.mark(Outcome::Success);
+        }
+        "failure" => {
+            progress.mark(Outcome::Failure);
+        }
+        "denied" => {
+            anyhow::ensure!(
+                progress.mark(Outcome::Denied),
+                "Only package approval supports a denial result"
+            );
+        }
+        "present" => {
+            anyhow::ensure!(
+                progress.mark(Outcome::AlreadyPresent),
+                "Only the inventory and installer check support a present result"
+            );
+        }
+        _ => bail!("Expected pending, success, failure, retry, denied, or present"),
+    }
+    Ok(progress)
+}
+
+pub(super) fn screenshot(
+    path: &std::path::Path,
+    screen: &str,
+    scale: f32,
+    appearance: (Language, Theme),
+    sample: Option<f32>,
+) -> Result<()> {
+    anyhow::ensure!(
+        (0.75..=3.).contains(&scale),
+        "Screenshot scale must be between 0.75 and 3"
+    );
+    let _gdi = GdiPlus::start()?;
+    let reveal = screen == "startup-transition";
+    let mut app = preview(
+        null_mut(),
+        if reveal { "populated" } else { screen },
+        appearance,
+    )?;
+    app.scale = scale;
+    let width = app.pixel(ui::WIDTH as f32);
+    let height = app.pixel(ui::HEIGHT as f32);
+    let sample = if reveal {
+        app.startup = true;
+        anyhow::ensure!(
+            app.render_surface(width, height, Some(1.)) && app.startup_art.is_some(),
+            "Render the night scene for the startup transition"
+        );
+        app.startup = false;
+        app.startup_art = None;
+        app.prepare_startup_reveal()?;
+        Some(sample.unwrap_or(0.50))
+    } else {
+        sample
+    };
+    anyhow::ensure!(
+        app.render_surface(width, height, sample),
+        "Render the installer screenshot"
+    );
+    app.surface
+        .context("Missing screenshot surface")?
+        .save_png(path)
+}
