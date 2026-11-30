@@ -35,7 +35,7 @@ fn main() {
     println!("cargo:rustc-env=BUNDLED_ADB_VERSION={version}");
 
     let helper_assets = std::path::Path::new("Assets/helper");
-    for name in ["InstallHelper.dex", "ez6_payload.txt", "ez6_unlock.sh"] {
+    for name in ["InstallHelper.dex"] {
         let path = helper_assets.join(name);
         println!("cargo:rerun-if-changed={}", path.display());
         assert!(

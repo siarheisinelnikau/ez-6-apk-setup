@@ -1,17 +1,25 @@
 import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
-import android.os.Looper;
 import android.content.pm.PackageInstaller;
+import android.os.Looper;
 
 import java.io.FileInputStream;
 import java.io.OutputStream;
 
 public class InstallHelper {
-    public static void main(String[] args) throws Exception {
+    public static void main(String[] args) {
+        try {
+            run(args);
+        } catch (Throwable t) {
+            System.err.println(t);
+        }
+    }
+
+    static void run(String[] args) throws Exception {
         if (args.length < 1) {
             System.err.println("usage: InstallHelper <apk-path>");
-            System.exit(2);
+            return;
         }
         String apkPath = args[0];
 

@@ -1445,6 +1445,34 @@ impl App {
         if self.maintenance.install.is_some() || self.maintenance.package_request.is_some() {
             return;
         }
+        let (en, ru) = match step {
+            INSTALLER_CHECK => {
+                (
+                    "Install stage: checking the installer…",
+                    "Этап установки: проверяем установщик…",
+                )
+            }
+            INSTALLER_PREPARE => {
+                (
+                    "Install stage: deploying the installer helper…",
+                    "Этап установки: разворачиваем компонент установки…",
+                )
+            }
+            TRANSFER => {
+                (
+                    "Install stage: transferring the selected APKs…",
+                    "Этап установки: передаём выбранные APK…",
+                )
+            }
+            INSTALL => {
+                (
+                    "Install stage: installing the selected APKs…",
+                    "Этап установки: устанавливаем выбранные APK…",
+                )
+            }
+            _ => ("Install stage…", "Этап установки…"),
+        };
+        self.log_text(en, ru);
         let Some(adb) = self.adb.clone() else {
             self.maintenance.live.mark(Outcome::Failure);
             self.log_text(
@@ -1531,6 +1559,10 @@ impl App {
         if !changed {
             return;
         }
+        self.log_text(
+            "Install stage finished.",
+            "Этап установки завершён.",
+        );
         self.maintenance.live.advance();
         self.reset_dialog_hits();
         self.start_motion(Motion::Step { from });
@@ -1540,6 +1572,10 @@ impl App {
     fn cancel_install_stage(&mut self) {
         if let Some(request) = self.maintenance.install.take() {
             request.cancelled.store(true, Ordering::Relaxed);
+            self.log_text(
+                "Installation cancelled by the user.",
+                "Установка отменена пользователем.",
+            );
             self.mark_dirty();
         }
     }

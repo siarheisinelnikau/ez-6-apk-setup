@@ -96,7 +96,7 @@ The utility is already on the head unit. Check it:
 adb shell ls -l /data/local/tmp/InstallHelper.dex
 ```
 
-The file is about 3.3 KB. If it is missing, build the utility from the `docs/InstallHelper.java` source in this repository: compile the class against the API 30 `android.jar`, convert it to DEX with `d8` from the Android SDK Build-Tools, and upload it to the head unit:
+The file is about 3.6 KB. If it is missing, build the utility from the `docs/InstallHelper.java` source in this repository: compile the class against the API 30 `android.jar`, convert it to DEX with `d8` from the Android SDK Build-Tools, and upload it to the head unit:
 
 ```powershell
 javac -cp android.jar -d classes InstallHelper.java
@@ -142,10 +142,12 @@ The app must appear among third-party packages (`pm list packages -3`) with the 
 
 ### Firmware specifics
 
+The package whitelist and the allowed installers are baked into the firmware (the `ro.config.adb_install_package` and `ro.config.default_app_installer` sysprops) — we never populate or change them, and a reboot does not touch them either.
+
 Installation through `InstallHelper` does not restart the head unit and does not change any settings — it works at any point in a session:
 
 - **updating an already installed app** always works;
-- **the first installation of a new package** can be declined by the firmware policy (`not support adb install <package>`) — the head unit's answer is visible in the log; retry the installation later or see the separate instruction for lifting the ban.
+- **the first installation of a new package** can be declined by the firmware policy (`not support adb install <package>`) — the head unit's answer is visible in the log. The reason is the active ban: `sys.config.app_install_disabled` is set again at every head unit boot, and the restart is needed so the install service re-reads the ban state. Retry the installation after the ban is lifted.
 
 The shell password after a head unit reboot is entered by the app automatically (stored in preferences, **ADB shell password**); change it there if needed.
 
