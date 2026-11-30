@@ -52,6 +52,7 @@ const MOTION_TIMER: usize = 4;
 const ADB_POLL_TIMER: usize = 5;
 const SPLASH_TIMER: usize = 6;
 const LOG_COPY_TIMER: usize = 7;
+const SPLASH_WATCHDOG_TIMER: usize = 8;
 const SPLASH_DURATION: Duration = Duration::from_millis(1_720);
 const STARTUP_REVEAL_DURATION: Duration = Duration::from_millis(440);
 const PAGE_DURATION: Duration = Duration::from_millis(240);
@@ -195,7 +196,23 @@ struct RenderDiagnostic {
     phase: usize,
     stats: RenderStats,
     splash_visible_for: Duration,
+    reveal_prepare_time: Duration,
     samples: Vec<serde_json::Value>,
+}
+
+impl RenderDiagnostic {
+    fn finish(self, error: Option<&str>) {
+        let report = serde_json::json!({
+            "backend": "GDI and GDI+ on a 32-bit DIB; BitBlt to the window",
+            "pid": std::process::id(),
+            "splash_visible_ms": self.splash_visible_for.as_secs_f64() * 1000.,
+            "reveal_prepare_ms": self.reveal_prepare_time.as_secs_f64() * 1000.,
+            "samples": self.samples,
+            "error": error,
+        });
+        let result = std::fs::write(self.path, report.to_string());
+        unsafe { PostQuitMessage(i32::from(error.is_some() || result.is_err())) };
+    }
 }
 
 #[derive(Clone)]
@@ -391,6 +408,9 @@ fn run_message_loop(mut app: App) -> Result<()> {
     APP.with(|state| *state.borrow_mut() = Some(app));
     let mut message = MSG::default();
     let status = unsafe {
+        if SetTimer(window, SPLASH_WATCHDOG_TIMER, 5_000, None) == 0 {
+            with_app(App::finish_splash);
+        }
         if diagnostic {
             ShowWindow(window, SW_HIDE);
             ShowWindow(window, SW_SHOWNOACTIVATE);
@@ -408,7 +428,7 @@ fn run_message_loop(mut app: App) -> Result<()> {
             DispatchMessageW(&message);
         }
     };
-    APP.with(|state| state.borrow_mut().take());
+    let app = APP.with(|state| state.borrow_mut().take());
     if status < 0 {
         bail!(
             "Read the window message queue: {}",
@@ -416,8 +436,8 @@ fn run_message_loop(mut app: App) -> Result<()> {
         );
     }
     anyhow::ensure!(
-        message.wParam == 0,
-        "The render diagnostics could not write the report"
+        message.wParam == 0 && app.is_none_or(|app| app.diagnostic.is_none()),
+        "The render diagnostics did not complete successfully"
     );
     Ok(())
 }
@@ -798,6 +818,7 @@ fn run_diagnostics(path: PathBuf) -> Result<()> {
         phase: 0,
         stats: RenderStats::default(),
         splash_visible_for: Duration::ZERO,
+        reveal_prepare_time: Duration::ZERO,
         samples: Vec::new(),
     });
     run_message_loop(app)
@@ -1038,7 +1059,7 @@ impl App {
         let bounded: String = characters.by_ref().take(4096).collect();
         let mut rows = bounded
             .lines()
-            .flat_map(|line| ui::wrap_line(line, ui::LOG_COLUMNS))
+            .flat_map(|line| ui::wrap_line(&escape_log_field(line), ui::LOG_COLUMNS))
             .take(MAX_ENTRY_ROWS + 1)
             .collect::<Vec<_>>();
         let clipped = rows.len() > MAX_ENTRY_ROWS || characters.next().is_some();
@@ -1268,13 +1289,23 @@ impl App {
                 self.reading_apks = false;
                 for file in &files {
                     match &file.metadata {
-                        Ok(metadata) => self.log(format!(
-                            "< APK {} · {} · {}",
-                            file.name,
-                            metadata.package,
-                            metadata.version_name.as_deref().unwrap_or("—")
+                        Ok(metadata) => {
+                            let version = match (&metadata.version_name, metadata.version_code) {
+                                (Some(name), Some(code)) => format!("{name} (code {code})"),
+                                _ => metadata.version().unwrap_or_else(|| "—".to_owned()),
+                            };
+                            self.log(format!(
+                                "< APK {} · {} · {}",
+                                escape_log_field(&file.name),
+                                escape_log_field(&metadata.package),
+                                escape_log_field(&version),
+                            ));
+                        }
+                        Err(error) => self.log(format!(
+                            "< {}: {}",
+                            escape_log_field(&file.path.to_string_lossy()),
+                            escape_log_field(error),
                         )),
-                        Err(error) => self.log(format!("< {}: {error}", file.name)),
                     }
                 }
                 self.apks.extend(files);
@@ -1319,9 +1350,10 @@ impl App {
                         "< Latest version installed.",
                         "< Установлена последняя версия.",
                     ),
-                    UpdateDisplay::Unpublished => {
-                        self.log_text("< No release is published.", "< Релиз ещё не опубликован.")
-                    }
+                    UpdateDisplay::Unpublished => self.log_text(
+                        "< No compatible releases are available yet.",
+                        "< Совместимых релизов пока нет.",
+                    ),
                     UpdateDisplay::Unconfigured => self.log_text(
                         "< Update source is unconfigured.",
                         "< Источник обновлений не настроен.",
@@ -1701,6 +1733,9 @@ impl App {
                     MOTION_TIMER => self.tick_motion(),
                     ADB_POLL_TIMER => self.tick_adb_check(),
                     SPLASH_TIMER => self.finish_splash(),
+                    SPLASH_WATCHDOG_TIMER if self.splash_first_presented_at.is_none() => {
+                        self.finish_splash();
+                    }
                     LOG_COPY_TIMER => {
                         unsafe { KillTimer(self.window, LOG_COPY_TIMER) };
                         if self.pending_log_copy.is_some() {
@@ -1984,20 +2019,21 @@ impl App {
             }
             6 => 5_000,
             _ => {
-                let report = serde_json::json!({
-                    "backend": "GDI and GDI+ on a 32-bit DIB; BitBlt to the window",
-                    "pid": std::process::id(),
-                    "splash_visible_ms": run.splash_visible_for.as_secs_f64() * 1000.,
-                    "samples": run.samples,
-                });
-                let result = std::fs::write(run.path, report.to_string());
-                unsafe { PostQuitMessage(i32::from(result.is_err())) };
+                run.finish(None);
                 return;
             }
         };
         run.phase += 1;
         self.diagnostic = Some(run);
-        unsafe { SetTimer(self.window, RENDER_TIMER, next_ms, None) };
+        self.schedule_render_sample(next_ms);
+    }
+
+    fn schedule_render_sample(&mut self, delay_ms: u32) {
+        if unsafe { SetTimer(self.window, RENDER_TIMER, delay_ms, None) } == 0 {
+            if let Some(run) = self.diagnostic.take() {
+                run.finish(Some("Could not schedule the next render sample"));
+            }
+        }
     }
 
     fn visible(&self) -> bool {
@@ -2006,6 +2042,7 @@ impl App {
 
     fn begin_splash(&mut self) {
         self.splash_first_presented_at = Some(Instant::now());
+        unsafe { KillTimer(self.window, SPLASH_WATCHDOG_TIMER) };
         if unsafe {
             SetTimer(
                 self.window,
@@ -2022,22 +2059,44 @@ impl App {
     }
 
     fn finish_splash(&mut self) {
-        unsafe { KillTimer(self.window, SPLASH_TIMER) };
+        if !self.startup {
+            return;
+        }
+        if !self.window.is_null() {
+            unsafe {
+                KillTimer(self.window, SPLASH_TIMER);
+                KillTimer(self.window, SPLASH_WATCHDOG_TIMER);
+            }
+        }
         self.stop_motion();
         self.startup = false;
         self.startup_art = None;
         let first_present = self.splash_first_presented_at.take();
-        if let Some(diagnostic) = &mut self.diagnostic {
-            diagnostic.splash_visible_for =
-                first_present.map_or(Duration::ZERO, |start| start.elapsed());
-            unsafe { SetTimer(self.window, RENDER_TIMER, 650, None) };
+        if let Some(mut diagnostic) = self.diagnostic.take() {
+            let Some(first_present) = first_present else {
+                diagnostic.finish(Some("The startup window did not present a splash frame"));
+                return;
+            };
+            diagnostic.splash_visible_for = first_present.elapsed();
+            self.diagnostic = Some(diagnostic);
+            self.schedule_render_sample(650);
+        } else if first_present.is_none() {
+            self.log_text(
+                "< Startup splash could not be displayed.",
+                "< Не удалось отобразить заставку.",
+            );
         } else if self.demo_only {
             self.log_text("< Demo ready.", "< Демо готово.");
         } else {
             self.log_text("< Interface ready.", "< Интерфейс готов.");
         }
         if self.animate && self.visible() && first_present.is_some() {
-            match self.prepare_startup_reveal() {
+            let start = self.diagnostic.as_ref().map(|_| Instant::now());
+            let result = self.prepare_startup_reveal();
+            if let (Some(diagnostic), Some(start)) = (&mut self.diagnostic, start) {
+                diagnostic.reveal_prepare_time = start.elapsed();
+            }
+            match result {
                 Ok(()) => {
                     self.start_motion(Motion::StartupReveal);
                     return;
@@ -3110,6 +3169,8 @@ impl App {
                     Some(
                         Action::CopyLogs
                             | Action::ClearLogs
+                            | Action::ConfirmClearLogs
+                            | Action::CancelClearLogs
                             | Action::ScrollLogs(_)
                             | Action::ScrollThumbLogs
                     )
@@ -3236,10 +3297,30 @@ fn animations_enabled() -> bool {
 
 const UNICODE_CLIPBOARD_TEXT: u32 = 13;
 
+fn escape_log_field(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        if character.is_control()
+            || matches!(
+                character,
+                '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+            )
+        {
+            escaped.extend(character.escape_default());
+        } else {
+            escaped.push(character);
+        }
+    }
+    escaped
+}
+
 fn write_clipboard_text(window: HWND, text: &str) -> ClipboardWrite {
     use windows_sys::Win32::System::{
-        DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
-        Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
+        DataExchange::{
+            CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW,
+            SetClipboardData,
+        },
+        Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT},
     };
 
     if window.is_null() {
@@ -3247,6 +3328,12 @@ fn write_clipboard_text(window: HWND, text: &str) -> ClipboardWrite {
     }
     let data = wide(&text.replace('\0', "\u{fffd}"));
     unsafe {
+        // Keep diagnostic data out of Windows clipboard history and device sync.
+        let exclude =
+            RegisterClipboardFormatW(wide("ExcludeClipboardContentFromMonitorProcessing").as_ptr());
+        if exclude == 0 {
+            return ClipboardWrite::Failed;
+        }
         let handle = GlobalAlloc(GMEM_MOVEABLE, std::mem::size_of_val(data.as_slice()));
         if handle.is_null() {
             return ClipboardWrite::Failed;
@@ -3258,13 +3345,22 @@ fn write_clipboard_text(window: HWND, text: &str) -> ClipboardWrite {
         }
         std::ptr::copy_nonoverlapping(data.as_ptr(), destination, data.len());
         GlobalUnlock(handle);
+        let marker = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, size_of::<u32>());
+        if marker.is_null() {
+            GlobalFree(handle);
+            return ClipboardWrite::Failed;
+        }
         if OpenClipboard(window) == 0 {
             GlobalFree(handle);
+            GlobalFree(marker);
             return ClipboardWrite::Busy;
         }
-        let copied =
-            EmptyClipboard() != 0 && !SetClipboardData(UNICODE_CLIPBOARD_TEXT, handle).is_null();
+        let excluded = EmptyClipboard() != 0 && !SetClipboardData(exclude, marker).is_null();
+        let copied = excluded && !SetClipboardData(UNICODE_CLIPBOARD_TEXT, handle).is_null();
         CloseClipboard();
+        if !excluded {
+            GlobalFree(marker);
+        }
         if copied {
             ClipboardWrite::Copied
         } else {
@@ -3374,6 +3470,21 @@ mod tests {
     }
 
     #[test]
+    fn splash_watchdog_opens_the_workspace_without_a_presentation() {
+        let mut app = with_saved_vin();
+        app.startup = true;
+
+        app.message(null_mut(), WM_TIMER, SPLASH_WATCHDOG_TIMER, 0);
+
+        assert!(!app.startup);
+        assert!(app.dirty);
+        assert!(app
+            .logs
+            .iter()
+            .any(|row| row.ends_with("Startup splash could not be displayed.")));
+    }
+
+    #[test]
     fn close_can_only_be_clicked_once_it_appears_on_the_splash() -> Result<()> {
         let _graphics = GdiPlus::start()?;
         let mut app = with_saved_vin();
@@ -3420,6 +3531,42 @@ mod tests {
         assert!(app.logs.is_empty());
         assert!(!app.confirm_clear_logs);
         assert_eq!(app.logs_top, 0);
+    }
+
+    #[test]
+    fn arrow_keys_scroll_the_log_during_clear_confirmation() {
+        let mut app = with_saved_vin();
+        for row in 0..ui::logs_visible(false) + 6 {
+            app.log(format!("< Output {row}"));
+        }
+        app.perform(Action::ClearLogs);
+        let bottom = app.logs_top;
+        assert_eq!(app.focus, Some(Action::CancelClearLogs));
+        assert!(app.key(VK_UP));
+        assert_eq!(app.logs_top, bottom - 3);
+
+        app.focus = Some(Action::ConfirmClearLogs);
+        assert!(app.key(VK_DOWN));
+        assert_eq!(app.logs_top, bottom);
+        assert_eq!(app.apps_top, 0);
+    }
+
+    #[test]
+    fn apk_log_keeps_numeric_version_and_escapes_single_line_fields() {
+        let mut app = with_saved_vin();
+        app.apply(Event::ApkFiles(vec![Apk {
+            path: PathBuf::from("app.apk"),
+            name: "app.apk".to_owned(),
+            size: 0,
+            metadata: Ok(crate::apk::Metadata {
+                package: "info.test\n\u{202e}".to_owned(),
+                version_name: None,
+                version_code: Some(123),
+            }),
+        }]));
+
+        assert_eq!(app.logs.len(), 1);
+        assert!(app.logs[0].ends_with(r"< APK app.apk · info.test\n\u{202e} · 123"));
     }
 
     #[test]
