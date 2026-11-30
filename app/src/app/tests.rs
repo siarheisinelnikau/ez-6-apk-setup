@@ -14,7 +14,7 @@ fn with_saved_vin() -> App {
 
 fn begin_check(app: &mut App) {
     app.maintenance.adb = Some(AdbCheck::Checking {
-        step: app.maintenance.live.current().unwrap(),
+        step: app.maintenance.steps().current().unwrap(),
         deadline: Instant::now() + ADB_WAIT,
         last: None,
     });
@@ -213,14 +213,14 @@ fn keyboard_reaches_the_log_and_close_after_repeated_workflow_actions() {
 #[test]
 fn saved_vin_is_complete_and_incomplete_vin_reopens_the_first_step() {
     let mut app = with_saved_vin();
-    assert_eq!(app.maintenance.live.status(VIN), Outcome::Success);
-    assert_eq!(app.maintenance.live.current(), Some(USB_DEVICE));
+    assert_eq!(app.maintenance.steps().status(VIN), Outcome::Success);
+    assert_eq!(app.maintenance.steps().current(), Some(USB_DEVICE));
     app.vin_digits[3] = b' ';
     app.sync_vin_step();
-    assert_eq!(app.maintenance.live.current(), Some(VIN));
+    assert_eq!(app.maintenance.steps().current(), Some(VIN));
     app.vin_digits[3] = b'4';
     app.sync_vin_step();
-    assert_eq!(app.maintenance.live.current(), Some(USB_DEVICE));
+    assert_eq!(app.maintenance.steps().current(), Some(USB_DEVICE));
 
     let invalid = App::new(
         null_mut(),
@@ -229,7 +229,7 @@ fn saved_vin_is_complete_and_incomplete_vin_reopens_the_first_step() {
             ..Settings::default()
         },
     );
-    assert_eq!(invalid.maintenance.live.current(), Some(VIN));
+    assert_eq!(invalid.maintenance.steps().current(), Some(VIN));
 }
 
 #[test]
@@ -240,21 +240,21 @@ fn adb_client_check_is_independent_of_the_head_unit_connection() {
     app.dialog = Some(Dialog::Progress);
     begin_check(&mut app);
     app.apply(Event::AdbClientChecked(None));
-    assert_eq!(app.maintenance.live.status(ADB_CLIENT), Outcome::Failure);
+    assert_eq!(app.maintenance.steps().status(ADB_CLIENT), Outcome::Failure);
 
     app.apply(Event::AdbClientChecked(Some(Adb {
         path: "fixture-adb.exe".into(),
     })));
     app.apply(Event::DeviceScan(Ok(Device::Disconnected)));
-    assert_eq!(app.maintenance.live.status(ADB_CLIENT), Outcome::Success);
-    assert_eq!(app.maintenance.live.current(), Some(USB_DEVICE));
-    assert_eq!(app.maintenance.live.status(ADB_READY), Outcome::Pending);
+    assert_eq!(app.maintenance.steps().status(ADB_CLIENT), Outcome::Success);
+    assert_eq!(app.maintenance.steps().current(), Some(USB_DEVICE));
+    assert_eq!(app.maintenance.steps().status(ADB_READY), Outcome::Pending);
 
     app.apply(Event::DeviceScan(Ok(Device::Ready("head-unit".into()))));
-    assert_eq!(app.maintenance.live.current(), Some(ADB_READY));
-    assert_eq!(app.maintenance.live.outcome(), Outcome::Success);
+    assert_eq!(app.maintenance.steps().current(), Some(ADB_READY));
+    assert_eq!(app.maintenance.steps().outcome(), Outcome::Success);
     app.perform(Action::ProgressNext);
-    assert_eq!(app.maintenance.live.current(), Some(APK_READ));
+    assert_eq!(app.maintenance.steps().current(), Some(APK_READ));
 }
 
 #[test]
@@ -263,8 +263,8 @@ fn polling_waits_for_adb_and_ignores_a_late_result_after_cancellation() {
     app.dialog = Some(Dialog::Progress);
     begin_check(&mut app);
     app.apply(Event::DeviceScan(Ok(Device::Unauthorized)));
-    assert_eq!(app.maintenance.live.current(), Some(ADB_READY));
-    assert_eq!(app.maintenance.live.outcome(), Outcome::Pending);
+    assert_eq!(app.maintenance.steps().current(), Some(ADB_READY));
+    assert_eq!(app.maintenance.steps().outcome(), Outcome::Pending);
     assert!(matches!(
         app.maintenance.adb,
         Some(AdbCheck::Checking {
@@ -276,18 +276,18 @@ fn polling_waits_for_adb_and_ignores_a_late_result_after_cancellation() {
     app.perform(Action::CancelProgressCheck);
     app.apply(Event::DeviceScan(Ok(Device::Ready("test".into()))));
     assert!(matches!(app.maintenance.adb, Some(AdbCheck::Cancelled)));
-    assert_eq!(app.maintenance.live.outcome(), Outcome::Pending);
+    assert_eq!(app.maintenance.steps().outcome(), Outcome::Pending);
 }
 
 #[test]
 fn package_check_skips_unneeded_install_steps_and_rejects_a_late_result() {
     let mut app = with_saved_vin();
     app.dialog = Some(Dialog::Progress);
-    while app.maintenance.live.current() != Some(INVENTORY) {
-        if app.maintenance.live.outcome() == Outcome::Pending {
-            assert!(app.maintenance.live.mark(Outcome::Success));
+    while app.maintenance.steps().current() != Some(INVENTORY) {
+        if app.maintenance.steps().outcome() == Outcome::Pending {
+            assert!(app.maintenance.steps_mut().mark(Outcome::Success));
         }
-        assert!(app.maintenance.live.advance());
+        assert!(app.maintenance.steps_mut().advance());
     }
     app.apks
         .push(example_apk("Sample.apk", "com.example.sample"));
@@ -298,7 +298,7 @@ fn package_check_skips_unneeded_install_steps_and_rejects_a_late_result() {
         request: 1,
         result: Ok(installed.clone()),
     });
-    assert_eq!(app.maintenance.live.outcome(), Outcome::Pending);
+    assert_eq!(app.maintenance.steps().outcome(), Outcome::Pending);
     assert!(app.maintenance.package_report.is_none());
 
     app.maintenance.package_request = Some(PackageRequest::new(2, INVENTORY));
@@ -306,10 +306,10 @@ fn package_check_skips_unneeded_install_steps_and_rejects_a_late_result() {
         request: 2,
         result: Ok(installed),
     });
-    assert_eq!(app.maintenance.live.outcome(), Outcome::AlreadyPresent);
+    assert_eq!(app.maintenance.steps().outcome(), Outcome::AlreadyPresent);
     app.perform(Action::ProgressNext);
-    assert_eq!(app.maintenance.live.current(), Some(SUMMARY));
-    assert_eq!(app.maintenance.live.status(APP_CHECK), Outcome::Skipped);
+    assert_eq!(app.maintenance.steps().current(), Some(SUMMARY));
+    assert_eq!(app.maintenance.steps().status(APP_CHECK), Outcome::Skipped);
     assert!(app.maintenance.package_request.is_none());
     assert!(app.maintenance.package_report.as_ref().unwrap().all_match());
 }
@@ -321,24 +321,24 @@ fn differing_versions_start_the_live_install_stages() {
     app.window = std::ptr::dangling_mut::<std::ffi::c_void>();
     app.dialog = Some(Dialog::Progress);
     app.maintenance.target_serial = Some("head-unit".to_owned());
-    while app.maintenance.live.current() != Some(INVENTORY) {
-        if app.maintenance.live.outcome() == Outcome::Pending {
-            assert!(app.maintenance.live.mark(Outcome::Success));
+    while app.maintenance.steps().current() != Some(INVENTORY) {
+        if app.maintenance.steps().outcome() == Outcome::Pending {
+            assert!(app.maintenance.steps_mut().mark(Outcome::Success));
         }
-        assert!(app.maintenance.live.advance());
+        assert!(app.maintenance.steps_mut().advance());
     }
     app.apks
         .push(example_apk("Sample.apk", "com.example.sample"));
     app.maintenance.package_report = Some(PackageReport::compare(&app.apks, BTreeMap::new()));
-    assert!(app.maintenance.live.mark(Outcome::Success));
+    assert!(app.maintenance.steps_mut().mark(Outcome::Success));
 
     app.perform(Action::ProgressNext);
 
-    assert_eq!(app.maintenance.live.current(), Some(INSTALLER_CHECK));
+    assert_eq!(app.maintenance.steps().current(), Some(INSTALLER_CHECK));
     // The stage runs for real, so without an authorized ADB session the
     // installer check reports the failure instead of staying pending.
     assert_eq!(
-        app.maintenance.live.status(INSTALLER_CHECK),
+        app.maintenance.steps().status(INSTALLER_CHECK),
         Outcome::Failure
     );
     assert!(app
@@ -352,11 +352,11 @@ fn the_live_installer_step_offers_the_install_action() -> Result<()> {
     let _graphics = GdiPlus::start()?;
     let mut app = with_saved_vin();
     app.dialog = Some(Dialog::Progress);
-    while app.maintenance.live.current() != Some(INSTALLER_CHECK) {
-        if app.maintenance.live.outcome() == Outcome::Pending {
-            assert!(app.maintenance.live.mark(Outcome::Success));
+    while app.maintenance.steps().current() != Some(INSTALLER_CHECK) {
+        if app.maintenance.steps().outcome() == Outcome::Pending {
+            assert!(app.maintenance.steps_mut().mark(Outcome::Success));
         }
-        assert!(app.maintenance.live.advance());
+        assert!(app.maintenance.steps_mut().advance());
     }
 
     app.render_surface(ui::WIDTH, ui::HEIGHT, Some(1.));
@@ -371,11 +371,11 @@ fn the_live_installer_step_offers_the_install_action() -> Result<()> {
 /// Walks the live workflow to `step` the way the finished checks and the
 /// user clicking "Next step" would.
 fn advance_live(app: &mut App, step: usize) {
-    while app.maintenance.live.current() != Some(step) {
-        if app.maintenance.live.outcome() == Outcome::Pending {
-            app.maintenance.live.mark(Outcome::Success);
+    while app.maintenance.steps().current() != Some(step) {
+        if app.maintenance.steps().outcome() == Outcome::Pending {
+            app.maintenance.steps_mut().mark(Outcome::Success);
         }
-        app.maintenance.live.advance();
+        app.maintenance.steps_mut().advance();
     }
 }
 
@@ -495,8 +495,8 @@ fn a_committed_install_moves_the_workflow_to_the_version_check() {
         step: INSTALL,
         result: Ok(false),
     });
-    assert_eq!(app.maintenance.live.status(INSTALL), Outcome::Success);
-    assert_eq!(app.maintenance.live.current(), Some(APP_CHECK));
+    assert_eq!(app.maintenance.steps().status(INSTALL), Outcome::Success);
+    assert_eq!(app.maintenance.steps().current(), Some(APP_CHECK));
 }
 
 #[test]
@@ -509,8 +509,8 @@ fn a_rejected_install_stops_the_workflow_without_claiming_success() {
         step: INSTALL,
         result: Err("com.example.sample 7 is not installed".to_owned()),
     });
-    assert_eq!(app.maintenance.live.status(INSTALL), Outcome::Failure);
-    assert_eq!(app.maintenance.live.current(), Some(INSTALL));
+    assert_eq!(app.maintenance.steps().status(INSTALL), Outcome::Failure);
+    assert_eq!(app.maintenance.steps().current(), Some(INSTALL));
     assert!(app
         .logs
         .iter()
@@ -519,4 +519,47 @@ fn a_rejected_install_stops_the_workflow_without_claiming_success() {
         .logs
         .iter()
         .any(|line| line.contains("Install stage finished")));
+}
+
+#[test]
+fn the_demo_marks_the_step_the_operator_answered() {
+    let mut app = with_saved_vin();
+    app.maintenance.mode = Mode::demo();
+    assert_eq!(app.maintenance.steps().current(), Some(VIN));
+    assert_eq!(app.maintenance.mode.choose(Outcome::Success), Some(VIN));
+    assert_eq!(app.maintenance.steps().status(VIN), Outcome::Success);
+    // Answering the same step twice is not a second result.
+    assert_eq!(app.maintenance.mode.choose(Outcome::Failure), None);
+}
+
+#[test]
+fn a_package_answer_from_the_head_unit_moves_no_step_of_the_demo() {
+    let mut app = with_saved_vin();
+    app.maintenance.mode = Mode::demo();
+    app.maintenance.package_request = Some(PackageRequest::new(1, VIN));
+    app.apply(Event::PackageVersions {
+        request: 1,
+        result: Ok(BTreeMap::new()),
+    });
+    assert_eq!(app.maintenance.steps().outcome(), Outcome::Pending);
+    assert!(app.maintenance.package_request.is_none());
+    assert!(app.maintenance.package_report.is_none());
+}
+
+#[test]
+fn an_install_stage_that_finishes_during_the_demo_completes_no_step() {
+    let mut app = with_saved_vin();
+    app.maintenance.mode = Mode::demo();
+    app.maintenance.install = Some(PackageRequest::new(1, VIN));
+    app.apply(Event::InstallStage {
+        request: 1,
+        step: VIN,
+        result: Ok(false),
+    });
+    assert_eq!(app.maintenance.steps().outcome(), Outcome::Pending);
+    assert!(app.maintenance.install.is_none());
+    assert!(app
+        .logs
+        .iter()
+        .all(|line| !line.contains("Install stage finished")));
 }

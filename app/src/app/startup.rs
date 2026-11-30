@@ -62,7 +62,7 @@ pub fn run() -> Result<()> {
             let _gdi = GdiPlus::start()?;
             let window = create_window()?;
             let mut app = preview(window, "progress", appearance)?;
-            app.demo_only = true;
+            app.launch = Launch::Demo;
             app.place(null());
             run_message_loop(app)
         }

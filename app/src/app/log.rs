@@ -112,11 +112,16 @@ impl App {
         self.log_text(en, ru);
     }
 
-    pub(super) fn log_demo_result(&mut self, index: usize, outcome: Outcome) {
+    /// Reports a step the operator decided in the demo, so the log never
+    /// reads like the head unit answered a command it was never given.
+    pub(super) fn log_step_result(&mut self, index: usize, outcome: Outcome) {
         let step = &STEPS[index];
         let english = self.settings.language == Language::English;
         let local = |(en, ru)| if english { en } else { ru };
-        let demo = local(("Demo", "Демо"));
+        let Some(caption) = self.maintenance.mode.caption() else {
+            return;
+        };
+        let caption = local(caption);
         let action = match step.kind {
             StepKind::AdbClient => "adb version",
             StepKind::Discovery | StepKind::AdbReady | StepKind::Reconnect => "adb devices -l",
@@ -135,7 +140,7 @@ impl App {
             Outcome::Denied => ("Package approval was denied.", "Прошивка отклонила пакет."),
             _ => return,
         };
-        self.log(format!("> {demo} · {action}"));
-        self.log(format!("< {demo} · {}", local(result)));
+        self.log(format!("> {caption} · {action}"));
+        self.log(format!("< {caption} · {}", local(result)));
     }
 }

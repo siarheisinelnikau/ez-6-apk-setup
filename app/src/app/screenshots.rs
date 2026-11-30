@@ -68,12 +68,12 @@ pub(super) fn preview(
             app.dialog = Some(Dialog::Progress);
             while app
                 .maintenance
-                .live
+                .steps()
                 .current()
                 .is_some_and(|step| step < ADB_READY)
             {
-                app.maintenance.live.mark(Outcome::Success);
-                app.maintenance.live.advance();
+                app.maintenance.steps_mut().mark(Outcome::Success);
+                app.maintenance.steps_mut().advance();
             }
             let online = screen == "progress-live-connected";
             app.maintenance.adb = Some(AdbCheck::Checked {
@@ -85,14 +85,14 @@ pub(super) fn preview(
                 },
             });
             if !online {
-                app.maintenance.live.mark(Outcome::Failure);
+                app.maintenance.steps_mut().mark(Outcome::Failure);
             } else {
-                app.maintenance.live.mark(Outcome::Success);
+                app.maintenance.steps_mut().mark(Outcome::Success);
             }
         }
         "progress-home" => {
-            app.maintenance.simulation = true;
-            app.maintenance.demo = demo_case(&format!("progress-{}-pending", APK_READ + 1))?;
+            app.maintenance.mode =
+                Mode::showing_demo(demo_case(&format!("progress-{}-pending", APK_READ + 1))?);
         }
         "progress-live-checking" | "progress-live-cancelled" => {
             app.dialog = Some(Dialog::Progress);
@@ -118,12 +118,12 @@ pub(super) fn preview(
             };
             while app
                 .maintenance
-                .live
+                .steps()
                 .current()
                 .is_some_and(|step| step < target)
             {
-                app.maintenance.live.mark(Outcome::Success);
-                app.maintenance.live.advance();
+                app.maintenance.steps_mut().mark(Outcome::Success);
+                app.maintenance.steps_mut().advance();
             }
             app.apks
                 .push(example_apk("Offline Maps.apk", "com.example.maps"));
@@ -134,11 +134,11 @@ pub(super) fn preview(
                 BTreeMap::from([("com.example.maps".to_owned(), 1)]),
             ));
             if screen == "progress-live-inventory" {
-                app.maintenance.live.mark(Outcome::Success);
+                app.maintenance.steps_mut().mark(Outcome::Success);
             } else if screen == "progress-live-report" {
-                app.maintenance.live.advance();
-                app.maintenance.live.mark(Outcome::Failure);
-                app.maintenance.live.show_summary();
+                app.maintenance.steps_mut().advance();
+                app.maintenance.steps_mut().mark(Outcome::Failure);
+                app.maintenance.steps_mut().show_summary();
             }
         }
         _ if log_view => {
@@ -171,21 +171,20 @@ pub(super) fn preview(
         }
         _ if screen.starts_with("progress") => {
             app.dialog = Some(Dialog::Progress);
-            app.maintenance.simulation = true;
-            app.maintenance.demo = demo_case(screen)?;
+            app.maintenance.mode = Mode::showing_demo(demo_case(screen)?);
         }
         _ => bail!("Unknown screenshot view"),
     }
-    if app.maintenance.simulation {
-        let demo = app.maintenance.demo;
+    if !app.maintenance.mode.is_live() {
+        let demo = app.maintenance.steps();
         if let Some(step) = demo.previous() {
-            app.log_demo_result(step, demo.status(step));
+            app.log_step_result(step, demo.status(step));
         }
         if let Some(step) = demo
             .current()
             .filter(|_| demo.outcome() != Outcome::Pending)
         {
-            app.log_demo_result(step, demo.outcome());
+            app.log_step_result(step, demo.outcome());
         }
     } else if log_view || screen.starts_with("progress-live-") {
         let status = match screen {

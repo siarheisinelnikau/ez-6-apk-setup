@@ -49,10 +49,10 @@ pub(super) struct PendingLogCopy {
     pub(super) retries: u8,
 }
 
+/// What the maintenance workflow is on: the mode that drives it, and the
+/// head unit jobs a live run has in flight.
 pub(super) struct Maintenance {
-    pub(super) live: Progress,
-    pub(super) demo: Progress,
-    pub(super) simulation: bool,
+    pub(super) mode: Mode,
     pub(super) adb: Option<AdbCheck>,
     pub(super) target_serial: Option<String>,
     pub(super) package_request: Option<PackageRequest>,
@@ -63,9 +63,7 @@ pub(super) struct Maintenance {
 impl Default for Maintenance {
     fn default() -> Self {
         Self {
-            live: Progress::live(),
-            demo: Progress::default(),
-            simulation: false,
+            mode: Mode::live(),
             adb: None,
             target_serial: None,
             package_request: None,
@@ -76,20 +74,13 @@ impl Default for Maintenance {
 }
 
 impl Maintenance {
-    pub(super) fn state(&self) -> Progress {
-        if self.simulation {
-            self.demo
-        } else {
-            self.live
-        }
+    /// The step list the progress dialog is showing.
+    pub(super) fn steps(&self) -> Progress {
+        self.mode.progress()
     }
 
-    pub(super) fn state_mut(&mut self) -> &mut Progress {
-        if self.simulation {
-            &mut self.demo
-        } else {
-            &mut self.live
-        }
+    pub(super) fn steps_mut(&mut self) -> &mut Progress {
+        self.mode.progress_mut()
     }
 }
 

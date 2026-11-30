@@ -159,7 +159,7 @@ impl App {
         self.stop_motion();
         self.inspected_step = None;
         self.reset_dialog_hits();
-        if self.demo_only {
+        if self.launch.closes_when_the_dialog_closes() {
             self.close();
             return;
         }
@@ -169,7 +169,7 @@ impl App {
                 self.cancel_package_check();
                 self.focus = Some(Action::OpenProgress);
                 self.start_motion(Motion::Step {
-                    from: self.maintenance.state().fraction(),
+                    from: self.maintenance.steps().fraction(),
                 });
             }
             Dialog::Code => {
@@ -194,7 +194,7 @@ impl App {
             self.start_motion(Motion::Step { from });
             return;
         }
-        if !self.maintenance.simulation && action == Action::EnterVin {
+        if self.maintenance.mode.offers_navigation() && action == Action::EnterVin {
             self.close_dialog();
             let digit = self
                 .vin_digits
@@ -205,7 +205,7 @@ impl App {
             self.mark_dirty();
             return;
         }
-        if !self.maintenance.simulation && action == Action::OpenApkList {
+        if self.maintenance.mode.offers_navigation() && action == Action::OpenApkList {
             self.close_dialog();
             self.focus = Some(Action::AddApks);
             self.mark_dirty();
@@ -213,10 +213,12 @@ impl App {
         }
         let changed = match action {
             #[cfg(debug_assertions)]
-            Action::ProgressMode if !self.demo_only => {
+            Action::ProgressMode if self.launch.offers_the_demo_toggle() => {
                 self.cancel_adb_check();
                 self.cancel_package_check();
-                self.maintenance.simulation = !self.maintenance.simulation;
+                let vin_ready = self.vin_ready();
+                let adb_available = self.adb.is_some();
+                self.maintenance.mode = self.maintenance.mode.toggled(vin_ready, adb_available);
                 true
             }
             Action::CheckProgressAdb => {
@@ -229,20 +231,20 @@ impl App {
                 self.cancel_install_stage();
                 false
             }
-            Action::ProgressShowSummary if !self.maintenance.simulation => {
+            Action::ProgressShowSummary => {
                 self.cancel_package_check();
-                self.maintenance.live.show_summary()
+                self.maintenance.mode.show_summary()
             }
-            Action::ProgressResult(outcome) if self.maintenance.simulation => {
-                let changed = self.maintenance.demo.mark(outcome);
-                if let Some(step) = self.maintenance.demo.current().filter(|_| changed) {
-                    self.log_demo_result(step, outcome);
+            Action::ProgressResult(outcome) => match self.maintenance.mode.choose(outcome) {
+                Some(step) => {
+                    self.log_step_result(step, outcome);
+                    true
                 }
-                changed
-            }
+                None => false,
+            },
             Action::ProgressRetry => {
-                let changed = self.maintenance.state_mut().retry();
-                if let Some(step) = self.maintenance.state().current().filter(|_| changed) {
+                let changed = self.maintenance.steps_mut().retry();
+                if let Some(step) = self.maintenance.steps().current().filter(|_| changed) {
                     let (en, ru) = STEPS[step].name;
                     let message = if self.settings.language == Language::English {
                         format!("Retry from {en}")
@@ -253,29 +255,22 @@ impl App {
                 }
                 changed
             }
-            Action::ProgressNext => self.maintenance.state_mut().advance(),
-            Action::ProgressReset if self.maintenance.state().outcome() == Outcome::Denied => {
-                self.maintenance.state_mut().review_packages_after_denial()
+            Action::ProgressNext => self.maintenance.steps_mut().advance(),
+            Action::ProgressReset if self.maintenance.steps().outcome() == Outcome::Denied => {
+                self.maintenance.steps_mut().review_packages_after_denial()
             }
-            Action::ProgressReset if self.maintenance.state().current().is_none() => {
-                *self.maintenance.state_mut() = if self.maintenance.simulation {
-                    Progress::default()
-                } else {
-                    let mut progress = Progress::live();
-                    progress.sync_vin(self.vin_ready());
-                    if self.adb.is_some() {
-                        progress.record_adb_client(true);
-                    }
-                    self.maintenance.target_serial = None;
-                    self.maintenance.package_report = None;
-                    progress
-                };
+            Action::ProgressReset if self.maintenance.steps().current().is_none() => {
+                self.maintenance
+                    .mode
+                    .restart(self.vin_ready(), self.adb.is_some());
+                self.maintenance.target_serial = None;
+                self.maintenance.package_report = None;
                 true
             }
             _ => false,
         };
         if changed {
-            if !self.maintenance.simulation
+            if self.maintenance.mode.is_live()
                 && matches!(
                     action,
                     Action::ProgressNext | Action::ProgressRetry | Action::ProgressReset
@@ -293,17 +288,17 @@ impl App {
 
     pub(super) fn request_progress_check(&mut self) {
         if self.window.is_null()
-            || self.maintenance.simulation
+            || !self.maintenance.mode.polls_the_head_unit()
             || self.opening_settings
-            || self.maintenance.live.outcome() != Outcome::Pending
+            || self.maintenance.steps().outcome() != Outcome::Pending
         {
             return;
         }
-        let Some(step) = self.maintenance.live.current() else {
+        let Some(step) = self.maintenance.steps().current() else {
             return;
         };
         if step == SUMMARY {
-            self.maintenance.live.mark(Outcome::Success);
+            self.maintenance.steps_mut().mark(Outcome::Success);
             self.mark_dirty();
             return;
         }
@@ -321,7 +316,7 @@ impl App {
         }
         if !self
             .maintenance
-            .live
+            .steps()
             .kind()
             .is_some_and(StepKind::can_check_adb)
             || matches!(self.maintenance.adb, Some(AdbCheck::Checking { .. }))
@@ -329,7 +324,7 @@ impl App {
             return;
         }
         if self.adb.is_some() {
-            self.maintenance.live.record_adb_client(true);
+            self.maintenance.steps_mut().record_adb_client(true);
         }
         let timer = unsafe { SetTimer(self.window, ADB_POLL_TIMER, 1_000, None) };
         let deadline = Instant::now() + if timer != 0 { ADB_WAIT } else { Duration::ZERO };
