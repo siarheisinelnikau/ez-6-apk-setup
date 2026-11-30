@@ -24,13 +24,13 @@ The main use for this Windows utility is installing third-party APKs on the Mazd
 
 - A Windows x64 PC or laptop.
 - A USB‑A to USB‑A diagnostic data cable.
-- The service code issued for your head unit. Use **Head unit setup** → **Service code** to enter or paste it. See [USB Device mode](docs/DEVICE_MODE.md).
+- The service code issued for your head unit. Use **Head unit setup** → **Service code** to enter or paste it. From the last four VIN digits the app also shows a calculated code for yesterday, today, and tomorrow on the head unit's clock (UTC+8). Set the prefix and the code length of your firmware in **Preferences**: an empty prefix and 8 characters for the EZ-6 before OS 3.0, `C385` or `C385_MCA` and 12 characters for OS 3.1 and newer. The formula and worked examples are in the Russian setup guide. See [USB Device mode](docs/DEVICE_MODE.md).
 
 Run the standalone EXE. It includes `adb.exe`, `AdbWinApi.dll`, and `AdbWinUsbApi.dll`. The app extracts them to its directory under `%LOCALAPPDATA%` when it first needs ADB.
 
 ## Using the app
 
-1. Enter the last four VIN digits. A saved VIN completes this step.
+1. Enter the last four VIN digits. A saved VIN completes this step. The calculated service codes for yesterday, today, and tomorrow on the head unit's clock appear beside them.
 2. Connect the PC using the diagnostic cable and switch USB from **Host** to **Device** in the head unit's service menu, entering your issued service code if prompted. The app starts its bundled ADB and waits for one device with the `device` status. You can cancel the wait and retry. The ADB shell password is stored in preferences (the default is `*2@#Shell`) and is supplied by the app for head unit commands; if a command still answers `Please enter password` after a reboot, enter the password manually once — the authorization holds until the next reboot.
 3. Select **Language, time zone** and make your changes on the head unit screen.
 4. To compare versions, choose **Add APKs…** and open **Maintenance steps**. The app reads APK manifests on the PC, confirms the same head unit is connected, and compares package names and version codes. Matching versions are marked as already installed. When something needs to be installed or updated, press **Install**: the app checks the installer helper, transfers the APKs, installs them, and compares the versions again.

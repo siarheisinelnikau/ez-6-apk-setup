@@ -8,6 +8,7 @@ mod canvas;
 mod http;
 mod maintenance;
 mod model;
+mod pin;
 mod removal;
 mod ui;
 mod updates;

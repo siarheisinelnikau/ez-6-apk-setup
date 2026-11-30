@@ -23,6 +23,13 @@ pub(super) fn preview(
         ..Settings::default()
     };
     let mut app = App::new(window, settings);
+    // A screenshot has to come out the same on any day, so the offered
+    // engineering menu codes are pinned to a fixed head unit date.
+    app.refresh_pins(time::Date::from_calendar_date(
+        2026,
+        time::Month::November,
+        30,
+    )?);
     app.device = Device::Disconnected;
     match screen {
         "" | "home" | "home-vin-complete" => {}

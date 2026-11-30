@@ -563,3 +563,17 @@ fn an_install_stage_that_finishes_during_the_demo_completes_no_step() {
         .iter()
         .all(|line| !line.contains("Install stage finished")));
 }
+
+#[test]
+fn the_offered_codes_follow_the_vin_the_prefix_and_the_length() {
+    let mut app = with_saved_vin();
+    app.settings.vin = "1962".to_owned();
+    app.load_vin();
+    let day = time::Date::from_calendar_date(2026, time::Month::November, 30).unwrap();
+    app.refresh_pins(day);
+    assert_eq!(app.pins.items[1].1, "928c4850");
+    app.settings.prefix = "C385".to_owned();
+    app.settings.code_length = CodeLength::Twelve;
+    app.refresh_pins(day);
+    assert_eq!(app.pins.items[1].1, "5f2dbec02e42");
+}

@@ -97,6 +97,10 @@ pub fn data_dir() -> PathBuf {
 pub struct Settings {
     #[serde(default)]
     pub vin: String,
+    /// What the engineering menu code is calculated with: empty for the EZ-6
+    /// before OS 3.0, otherwise `C385`, `C385_MCA`, or `S202`.
+    #[serde(default)]
+    pub prefix: String,
     #[serde(default = "default_password")]
     pub password: String,
     #[serde(default = "enabled")]
@@ -125,6 +129,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             vin: String::new(),
+            prefix: String::new(),
             password: default_password(),
             check_on_startup: true,
             language: Language::English,
