@@ -1,0 +1,288 @@
+//! Commands that belong to a single page: settings, the APK list, the
+//! command log, and updates.
+
+use super::*;
+
+impl App {
+    pub(super) fn edit_settings(&mut self) {
+        self.save_pending = true;
+        self.mark_dirty();
+        if unsafe { SetTimer(self.window, SAVE_TIMER, 250, None) } == 0 {
+            self.persist();
+        }
+    }
+
+    pub(super) fn persist(&mut self) {
+        unsafe { KillTimer(self.window, SAVE_TIMER) };
+        self.save_pending = false;
+        self.settings.vin = String::from_utf8_lossy(&self.vin_digits)
+            .trim_end()
+            .to_owned();
+        self.settings_saved = match crate::model::save_settings(&self.settings) {
+            Ok(()) => true,
+            Err(error) => {
+                self.log(format!("Could not save preferences: {error:#}"));
+                false
+            }
+        };
+        self.mark_dirty();
+    }
+
+    pub(super) fn show_clear_confirmation(&mut self, shown: bool) {
+        if shown {
+            self.pending_log_copy = None;
+            self.log_copy_feedback = None;
+            if !self.window.is_null() {
+                unsafe { KillTimer(self.window, LOG_COPY_TIMER) };
+            }
+        }
+        let old_end = self
+            .logs
+            .len()
+            .saturating_sub(ui::logs_visible(self.confirm_clear_logs));
+        self.confirm_clear_logs = shown;
+        let end = self.logs.len().saturating_sub(ui::logs_visible(shown));
+        self.logs_top = if self.logs_top == old_end {
+            end
+        } else {
+            self.logs_top.min(end)
+        };
+        self.focus = Some(if shown {
+            Action::CancelClearLogs
+        } else {
+            Action::ClearLogs
+        });
+        self.hits.clear();
+        self.mark_dirty();
+    }
+
+    pub(super) fn copy_logs(&mut self, write: impl FnOnce(HWND, &str) -> ClipboardWrite) {
+        if self.logs.is_empty() || self.confirm_clear_logs {
+            return;
+        }
+        self.pending_log_copy = Some(PendingLogCopy {
+            text: self.logs.join("\r\n"),
+            retries: 3,
+        });
+        self.log_copy_feedback = None;
+        self.try_copy_logs(write);
+    }
+
+    pub(super) fn try_copy_logs(&mut self, write: impl FnOnce(HWND, &str) -> ClipboardWrite) {
+        let Some(mut request) = self.pending_log_copy.take() else {
+            return;
+        };
+        let result = write(self.window, &request.text);
+        if matches!(result, ClipboardWrite::Busy)
+            && request.retries > 0
+            && !self.window.is_null()
+            && unsafe { SetTimer(self.window, LOG_COPY_TIMER, 55, None) } != 0
+        {
+            request.retries -= 1;
+            self.pending_log_copy = Some(request);
+            self.mark_dirty();
+            return;
+        }
+        let copied = matches!(result, ClipboardWrite::Copied);
+        self.log_copy_feedback = Some(if copied {
+            LogCopyFeedback::Copied
+        } else {
+            LogCopyFeedback::Failed
+        });
+        if !self.window.is_null() {
+            unsafe {
+                SetTimer(
+                    self.window,
+                    LOG_COPY_TIMER,
+                    if copied { 2_200 } else { 3_800 },
+                    None,
+                )
+            };
+        }
+        self.mark_dirty();
+    }
+
+    pub(super) fn set_code_length(&mut self, length: CodeLength) {
+        if self.settings.code_length != length {
+            self.settings.code_length = length;
+            if self.service_code.len() > length.limit() {
+                self.service_code.clear();
+                self.log_text(
+                    "< Service code cleared because the selected length is shorter.",
+                    "< Сервисный код очищен, так как выбрана меньшая длина.",
+                );
+            }
+            self.paste_failed = false;
+            self.edit_settings();
+        }
+    }
+
+    pub(super) fn code_action(&mut self, action: Action) {
+        match action {
+            Action::CodeLength(length) => self.set_code_length(length),
+            Action::CodePaste => self.paste_code(),
+            Action::CodeClear => {
+                self.service_code.clear();
+                self.paste_failed = false;
+                self.focus = Some(Action::ServiceCode);
+                self.mark_dirty();
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn paste_code(&mut self) {
+        if let Some(code) = clipboard_code(self.window, self.settings.code_length) {
+            self.service_code = code;
+            self.paste_failed = false;
+            self.log_text("< Service code pasted.", "< Сервисный код вставлен.");
+        } else {
+            self.paste_failed = true;
+            self.log_text(
+                "< No usable code on the clipboard.",
+                "< В буфере обмена нет подходящего кода.",
+            );
+        }
+        self.focus = Some(Action::ServiceCode);
+        self.mark_dirty();
+    }
+
+    pub(super) fn open_hu_settings(&mut self) {
+        if self.scanning || self.opening_settings {
+            return;
+        }
+        let (Some(adb), Device::Ready(serial)) = (self.adb.clone(), &self.device) else {
+            self.log_text(
+                "< Connect one head unit first.",
+                "< Сначала подключите одно ГУ.",
+            );
+            self.device_notice = Some(DeviceNotice::ConnectOne);
+            self.page = Page::Home;
+            self.focus = None;
+            self.hot = None;
+            self.hits.clear();
+            self.mark_dirty();
+            return;
+        };
+        let serial = serial.clone();
+        let password = self.settings.password.clone();
+        self.opening_settings = true;
+        self.device_notice = None;
+        self.page = Page::Home;
+        self.focus = None;
+        self.hot = None;
+        self.hits.clear();
+        self.mark_dirty();
+        let sender = self.sender.clone();
+        std::thread::spawn(move || {
+            let result = adb.open_settings(&serial, &password, &mut |entry| sender.log(entry));
+            sender.send(Event::DeviceSettings(
+                result.map_err(|error| format!("{error:#}")),
+            ));
+        });
+    }
+
+    pub(super) fn add_apks(&mut self, paths: Result<Vec<PathBuf>>) {
+        let paths = match paths {
+            Ok(paths) => paths,
+            Err(error) => {
+                self.log(format!("APK picker: {error:#}"));
+                self.summary = Some(ApkNotice::PickerFailed);
+                self.mark_dirty();
+                return;
+            }
+        };
+        let total = paths.len();
+        let mut files = Vec::new();
+        for path in paths {
+            if !self.apks.iter().any(|apk| apk.path == path) && !files.contains(&path) {
+                files.push(path);
+            }
+        }
+        let added = files.len();
+        let skipped = total - added;
+        if total == 0 {
+            self.log_text("< APK selection closed.", "< Выбор APK закрыт.");
+            return;
+        }
+        let labels = if self.settings.language == Language::English {
+            ("Selected", "duplicates")
+        } else {
+            ("Выбрано", "дубликатов")
+        };
+        self.log(format!("< {} {total} · {} {skipped}", labels.0, labels.1));
+        self.summary = (skipped > 0).then_some(ApkNotice::Imported { added, skipped });
+        if files.is_empty() {
+            self.mark_dirty();
+            return;
+        }
+        self.reading_apks = true;
+        self.reset_package_steps();
+        self.sync_apk_step();
+        self.mark_dirty();
+        let sender = self.sender.clone();
+        std::thread::spawn(move || {
+            let files = files.into_iter().map(Apk::from_path).collect();
+            sender.send(Event::ApkFiles(files));
+        });
+    }
+
+    pub(super) fn sync_apk_step(&mut self) {
+        if self.maintenance.live.current() != Some(APK_READ) {
+            return;
+        }
+        let outcome = if self.apks.is_empty() || self.reading_apks {
+            Outcome::Pending
+        } else if self.apks.iter().all(|apk| apk.metadata.is_ok()) {
+            Outcome::Success
+        } else {
+            Outcome::Failure
+        };
+        let from = self.maintenance.live.fraction();
+        if self.maintenance.live.refresh_apk_check(outcome) && !self.maintenance.simulation {
+            self.start_motion(Motion::Step { from });
+        }
+    }
+
+    pub(super) fn check_update(&mut self) {
+        if matches!(
+            self.update,
+            UpdateDisplay::Checking | UpdateDisplay::Downloading(_) | UpdateDisplay::Restarting
+        ) {
+            return;
+        }
+        self.update = UpdateDisplay::Checking;
+        self.log_text("> Check for updates", "> Проверить обновления");
+        let sender = self.sender.clone();
+        std::thread::spawn(move || {
+            let result = updates::check().map_err(|error| format!("{error:#}"));
+            sender.send(Event::UpdateReady(result));
+        });
+    }
+
+    pub(super) fn install_update(&mut self) {
+        if !matches!(
+            self.update,
+            UpdateDisplay::Available(_) | UpdateDisplay::InstallFailed
+        ) {
+            return;
+        }
+        let Some(release) = self.release.clone() else {
+            return;
+        };
+        self.update = UpdateDisplay::Downloading(0);
+        self.log_text(
+            "> Download and install update",
+            "> Скачать и установить обновление",
+        );
+        let sender = self.sender.clone();
+        std::thread::spawn(move || {
+            let result = updates::download(&release, |percent| {
+                sender.send(Event::UpdateProgress(percent));
+            });
+            sender.send(Event::UpdateDone(
+                result.map_err(|error| format!("{error:#}")),
+            ));
+        });
+    }
+}
