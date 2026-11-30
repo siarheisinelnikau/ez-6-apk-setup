@@ -473,7 +473,9 @@ impl Adb {
     }
 
     /// Installs one APK with the helper: the session commits without the
-    /// `INSTALL_FROM_ADB` flag, and the commit id is returned.
+    /// `INSTALL_FROM_ADB` flag, and the commit id is returned. The helper
+    /// waits for the installer to answer, so a failure means the package was
+    /// not installed.
     pub fn install_apk(
         &self,
         serial: &str,
@@ -496,6 +498,12 @@ impl Adb {
             log,
         )?;
         let message = text(&output);
+        // A rejected package comes back as exit code 1 plus a
+        // `failed=<status> <reason>` line; that line explains the outcome far
+        // better than the exit code does, so it is reported first.
+        if let Some(reason) = parse_rejection(&message) {
+            bail!("Install {package}: the head unit rejected the installation: {reason}");
+        }
         ensure!(output.status.success(), "InstallHelper: {message}");
         parse_committed_session(&message).with_context(|| format!("Install {package}"))
     }
@@ -619,6 +627,17 @@ fn parse_committed_session(output: &str) -> Result<u64> {
         _ => bail!("The installer session did not commit: {output}"),
     }
 }
+
+/// The installer's reason for rejecting a package, reported as
+/// `failed=<status> <text>` instead of `committed=`.
+fn parse_rejection(output: &str) -> Option<String> {
+    output
+        .lines()
+        .map(str::trim)
+        .find_map(|line| line.strip_prefix("failed="))
+        .map(|reason| reason.trim().to_owned())
+}
+
 /// A private, uniquely named path in the shared temporary folder.
 fn temp_path(stem: &str) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -699,6 +718,18 @@ mod tests {
         );
         assert!(parse_committed_session("session=1").is_err());
         assert!(parse_committed_session("").is_err());
+    }
+
+    #[test]
+    fn installer_rejections_are_reported() {
+        assert_eq!(
+            parse_rejection(
+                "session=17\nfailed=3 INSTALL_FAILED_ABORTED: User rejected permissions"
+            )
+            .as_deref(),
+            Some("3 INSTALL_FAILED_ABORTED: User rejected permissions")
+        );
+        assert_eq!(parse_rejection("session=17\ncommitted=17"), None);
     }
 
     #[test]

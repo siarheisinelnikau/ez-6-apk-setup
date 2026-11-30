@@ -291,10 +291,16 @@ impl Progress {
         self.current().map(|i| STEPS[i].kind)
     }
 
+    /// Steps the run does not have to do anything about any more: completed,
+    /// already in place, skipped, and the firmware stages the live workflow
+    /// stepped over because it does not need them.
     pub fn completed(self) -> usize {
         self.outcomes
             .iter()
-            .filter(|outcome| outcome.succeeded())
+            .enumerate()
+            .filter(|(step, outcome)| {
+                outcome.succeeded() || (**outcome == Outcome::Unavailable && *step < self.index)
+            })
             .count()
     }
 
@@ -606,6 +612,9 @@ mod tests {
     #[test]
     fn live_workflow_runs_every_install_stage_after_the_versions_differ() {
         let mut progress = Progress::live();
+        // The firmware stages are not needed, but they are still ahead of the
+        // run, so they do not count as completed yet.
+        assert_eq!(progress.completed(), 0);
         progress.sync_vin(true);
         while progress.current() != Some(INVENTORY) {
             assert!(progress.mark(Outcome::Success));
@@ -644,8 +653,10 @@ mod tests {
         assert!(progress.mark(Outcome::Success));
         assert!(progress.advance());
         assert_eq!(progress.current(), None);
-        // The four firmware stages stay uncompleted in a live run.
-        assert_eq!(progress.completed(), STEPS.len() - 4);
+        // The four firmware stages were stepped over as not needed, so the
+        // run finishes with every stage accounted for.
+        assert_eq!(progress.completed(), STEPS.len());
+        assert_eq!(progress.fraction(), 1.);
     }
 
     #[test]
