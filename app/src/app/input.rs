@@ -290,6 +290,10 @@ impl App {
                         self.settings.password.pop();
                         self.edit_settings();
                     }
+                    Some(Action::Prefix) => {
+                        self.settings.prefix.pop();
+                        self.after_prefix_edit();
+                    }
                     Some(Action::ServiceCode) if self.dialog == Some(Dialog::Code) => {
                         self.service_code.pop();
                         self.paste_failed = false;
@@ -350,6 +354,13 @@ impl App {
                 self.settings.password.push(ch);
                 self.edit_settings();
             }
+            Some(Action::Prefix)
+                if (ch.is_ascii_alphanumeric() || ch == '_')
+                    && self.settings.prefix.chars().count() < 16 =>
+            {
+                self.settings.prefix.push(ch);
+                self.after_prefix_edit();
+            }
             Some(Action::ServiceCode)
                 if self.dialog == Some(Dialog::Code)
                     && ch.is_ascii_alphanumeric()
@@ -364,7 +375,15 @@ impl App {
         true
     }
 
+    /// The prefix is part of the value the code is calculated from, so the
+    /// offered codes follow every keystroke in it.
+    pub(super) fn after_prefix_edit(&mut self) {
+        self.refresh_pins(pin::china_date());
+        self.edit_settings();
+    }
+
     pub(super) fn after_vin_edit(&mut self) {
+        self.refresh_pins(pin::china_date());
         self.sync_vin_step();
         self.edit_settings();
     }

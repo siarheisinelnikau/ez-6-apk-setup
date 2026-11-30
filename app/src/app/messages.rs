@@ -25,6 +25,7 @@ impl App {
             }
             WM_TIMER => {
                 match w {
+                    CLOCK_TIMER => self.tick_clock(),
                     SAVE_TIMER => self.persist(),
                     RENDER_TIMER => self.sample_render(),
                     MOTION_TIMER => self.tick_motion(),

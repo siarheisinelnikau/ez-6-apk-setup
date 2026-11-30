@@ -41,6 +41,7 @@ use crate::{
         INSTALLER_CHECK, INSTALLER_PREPARE, INVENTORY, STEPS, SUMMARY, TRANSFER, USB_DEVICE,
     },
     model::{ApkNotice, CodeLength, Device, DeviceNotice, Event, Settings},
+    pin,
     ui::{
         self, Action, DialogView, Hit, LogCopyFeedback, ModalFrame, Page, ProgressView, Scrollbar,
         StartupArt, UpdateDisplay, View,
@@ -79,6 +80,7 @@ pub use startup::run;
 const CLASS: &str = "MazdaEZ6Installer.Window";
 const WAKE: u32 = WM_APP + 1;
 const PICK_APKS: u32 = WM_APP + 2;
+const CLOCK_TIMER: usize = 1;
 const SAVE_TIMER: usize = 2;
 const RENDER_TIMER: usize = 3;
 const MOTION_TIMER: usize = 4;
@@ -116,6 +118,8 @@ struct App {
     settings_saved: bool,
     save_pending: bool,
     vin_digits: [u8; 4],
+    pins: pin::Pins,
+    pin_date: time::Date,
     device: Device,
     page: Page,
     summary: Option<ApkNotice>,
@@ -156,6 +160,10 @@ fn run_message_loop(mut app: App) -> Result<()> {
     APP.with(|state| *state.borrow_mut() = Some(app));
     let mut message = MSG::default();
     let status = unsafe {
+        // The engineering menu codes roll over on the head unit's own day, so
+        // the window is redrawn when that day changes even if nobody touches
+        // it. Missing the change is not worth failing the start over.
+        SetTimer(window, CLOCK_TIMER, 30_000, None);
         if SetTimer(window, SPLASH_WATCHDOG_TIMER, 5_000, None) == 0 {
             with_app(App::finish_splash);
         }
@@ -246,6 +254,10 @@ impl App {
             settings_saved: true,
             save_pending: false,
             vin_digits: [b' '; 4],
+            // The codes are rebuilt from the VIN as soon as the saved
+            // preferences are read; these are only what the first frame shows.
+            pins: pin::pins(pin::china_date(), "", 0, pin::BASE_LENGTH),
+            pin_date: pin::china_date(),
             device: Device::Checking,
             page: Page::Home,
             summary: None,
@@ -287,7 +299,34 @@ impl App {
                 }
             }
         }
+        self.refresh_pins(pin::china_date());
         self.sync_vin_step();
+    }
+
+    /// The engineering menu code changes with the day on the head unit's own
+    /// clock, so the three offered codes are rebuilt whenever the VIN, the
+    /// prefix, the selected length, or that day changes.
+    fn refresh_pins(&mut self, date: time::Date) {
+        self.pin_date = date;
+        // An "any length" preference is about accepting a code somebody else
+        // issued; the code this car's own menu asks for is the short one.
+        let length = self
+            .settings
+            .code_length
+            .exact()
+            .unwrap_or(pin::BASE_LENGTH);
+        self.pins = pin::pins(date, &self.settings.prefix, self.vin_value(), length);
+    }
+
+    /// The head unit counts its day in China time, so the offered codes have
+    /// to follow that clock rather than the one on the PC.
+    fn tick_clock(&mut self) {
+        let today = pin::china_date();
+        if today == self.pin_date {
+            return;
+        }
+        self.refresh_pins(today);
+        self.mark_dirty();
     }
 
     fn sync_vin_step(&mut self) {
@@ -305,6 +344,14 @@ impl App {
 
     fn vin_ready(&self) -> bool {
         self.vin_digits.iter().all(|digit| digit.is_ascii_digit())
+    }
+
+    /// The four VIN digits the head unit asks for, read as the number its
+    /// engineering menu uses.
+    fn vin_value(&self) -> u16 {
+        self.vin_digits.iter().fold(0_u16, |value, digit| {
+            value * 10 + digit.saturating_sub(b'0') as u16
+        })
     }
 
     fn receive(&mut self) {

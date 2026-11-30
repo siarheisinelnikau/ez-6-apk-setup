@@ -113,6 +113,8 @@ impl App {
                 );
             }
             self.paste_failed = false;
+            // The offered engineering menu code is cut to this length.
+            self.refresh_pins(pin::china_date());
             self.edit_settings();
         }
     }

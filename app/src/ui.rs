@@ -9,6 +9,7 @@ use crate::maintenance::{
     Outcome, Progress, StepKind, INSTALLER_CHECK, INVENTORY, RECONNECT, STEPS, USB_DEVICE,
 };
 use crate::model::{format_size, ApkNotice, CodeLength, Device, DeviceNotice};
+use crate::pin;
 
 mod installed;
 mod scene;
@@ -103,6 +104,8 @@ pub enum Action {
     UpdateInstall,
     Vin(usize),
     Password,
+    /// The prefix the engineering menu code is calculated with.
+    Prefix,
     OpenProgress,
     OpenCode,
     DialogClose,
@@ -133,7 +136,10 @@ pub enum Action {
 
 impl Action {
     pub fn is_text_input(self) -> bool {
-        matches!(self, Self::Vin(_) | Self::ServiceCode | Self::Password)
+        matches!(
+            self,
+            Self::Vin(_) | Self::ServiceCode | Self::Password | Self::Prefix
+        )
     }
 
     pub fn tabbable(self) -> bool {
@@ -305,7 +311,11 @@ pub struct View<'a> {
     pub demo: bool,
     pub code_length: CodeLength,
     pub vin_digits: &'a [u8],
+    /// The engineering menu codes for the three days around today on the head
+    /// unit's clock, for the VIN that is typed in.
+    pub pins: &'a pin::Pins,
     pub password: &'a str,
+    pub prefix: &'a str,
     pub settings_saved: bool,
     pub device: &'a Device,
     pub removal: &'a crate::removal::State,
@@ -608,6 +618,14 @@ impl Draw<'_> {
             p.text,
             Left,
         );
+        self.text(
+            A::new(299., PIN_CARD.y + 15., 191., 20.),
+            self.t("Head unit time · UTC+8", "Время ГУ · UTC+8"),
+            12,
+            false,
+            p.muted,
+            Right,
+        );
         self.choice(
             A::new(PIN_CARD.right() - 166., PIN_CARD.y + 9., 149., 32.),
             Action::OpenCode,
@@ -664,17 +682,53 @@ impl Draw<'_> {
             p.outline,
             1.,
         );
-        self.text(
-            A::new(251., PIN_CARD.y + 45., 380., 24.),
-            self.t(
-                "Use your issued service code on the head unit.",
-                "Вводите выданный сервисный код на экране ГУ.",
-            ),
-            12,
-            false,
-            p.muted,
-            Left,
-        );
+        // A code printed for yesterday keeps working until the head unit
+        // rolls its own date over, so the three days are offered together.
+        let vin_ready = view.vin_digits.iter().all(u8::is_ascii_digit);
+        let labels = [
+            self.t("Yesterday", "Вчера"),
+            self.t("Today", "Сегодня"),
+            self.t("Tomorrow", "Завтра"),
+        ];
+        let code_width = (PIN_CARD.right() - 18. - 251. - 14.) / 3.;
+        for (index, ((date, value), label)) in view.pins.items.iter().zip(labels).enumerate() {
+            let x = 251. + index as f32 * (code_width + 7.);
+            let today = index == 1;
+            let short_date = date.get(5..).unwrap_or(date);
+            self.text(
+                A::new(x, PIN_CARD.y + 43., code_width, 20.),
+                &format!("{label} · {short_date}"),
+                12,
+                today,
+                p.muted,
+                Center,
+            );
+            let area = A::new(x, PIN_CARD.y + 70., code_width, 42.);
+            self.canvas.panel(
+                area,
+                7.,
+                if today { p.accent_panel } else { p.window },
+                Some(if today {
+                    blend(p.accent, p.outline, 92)
+                } else {
+                    p.outline
+                }),
+            );
+            self.text(
+                area,
+                if vin_ready { value.as_str() } else { "—" },
+                21,
+                true,
+                if !vin_ready {
+                    p.muted
+                } else if today {
+                    p.accent
+                } else {
+                    p.text
+                },
+                Center,
+            );
+        }
     }
 
     fn device(&mut self, view: &View<'_>) {
@@ -1223,16 +1277,18 @@ impl Draw<'_> {
             Left,
         );
         self.text(
-            A::new(engineering_x, engineering.y + 52., engineering_width, 18.),
-            self.t("Service code length", "Длина сервисного кода"),
+            A::new(engineering_x, engineering.y + 48., engineering_width, 20.),
+            self.t("Code prefix", "Префикс кода"),
             12,
             true,
             p.muted,
             Left,
         );
-        self.code_length_options(
-            A::new(engineering_x, engineering.y + 75., engineering_width, 29.),
-            view.code_length,
+        self.field(
+            A::new(engineering_x, engineering.y + 72., engineering_width, 36.),
+            Action::Prefix,
+            view.prefix,
+            self.t("No prefix", "Пустой префикс"),
         );
         self.text(
             A::new(engineering_x, engineering.y + 118., engineering_width, 20.),
@@ -1247,6 +1303,18 @@ impl Draw<'_> {
             Action::Password,
             view.password,
             self.t("No password", "Без пароля"),
+        );
+        self.text(
+            A::new(engineering_x, engineering.y + 182., engineering_width, 18.),
+            self.t("Service code length", "Длина сервисного кода"),
+            12,
+            true,
+            p.muted,
+            Left,
+        );
+        self.code_length_options(
+            A::new(engineering_x, engineering.y + 205., engineering_width, 29.),
+            view.code_length,
         );
         self.card(updates);
         self.text(
