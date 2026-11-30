@@ -4,36 +4,37 @@ use super::*;
 
 impl App {
     pub(super) fn view(&self) -> View<'_> {
-        let progress = self.maintenance.state();
-        let simulation = self.maintenance.simulation;
+        let progress = self.maintenance.steps();
+        let demo = !self.maintenance.mode.is_live();
+        // What the head unit is busy with only belongs to a live run; the
+        // demo has the operator at the controls instead.
+        let running = self.maintenance.mode.accepts_head_unit_results();
         let dialog = self.dialog.map(|dialog| match dialog {
             Dialog::Progress => DialogView::Progress(ProgressView {
                 state: progress,
-                demo: simulation,
-                can_return_home: !self.demo_only,
-                checking: !simulation
+                demo,
+                can_return_home: self.launch.returns_home(),
+                checking: running
                     && progress.kind().is_some_and(StepKind::can_check_adb)
                     && matches!(self.maintenance.adb, Some(AdbCheck::Checking { .. }))
                     && progress.outcome() == Outcome::Pending,
                 checked_device: match &self.maintenance.adb {
                     Some(AdbCheck::Checked { step, device })
-                        if !simulation && progress.current() == Some(*step) =>
+                        if running && progress.current() == Some(*step) =>
                     {
                         Some(device)
                     }
-                    Some(AdbCheck::Checking { last, .. }) if !simulation => last.as_ref(),
+                    Some(AdbCheck::Checking { last, .. }) if running => last.as_ref(),
                     _ => None,
                 },
                 inspected_step: self.inspected_step,
-                check_cancelled: !simulation
+                check_cancelled: running
                     && matches!(self.maintenance.adb, Some(AdbCheck::Cancelled)),
-                package_checking: !simulation && self.maintenance.package_request.is_some(),
-                installing: !simulation && self.maintenance.install.is_some(),
-                package_report: if simulation {
-                    None
-                } else {
-                    self.maintenance.package_report.as_ref()
-                },
+                package_checking: running && self.maintenance.package_request.is_some(),
+                installing: running && self.maintenance.install.is_some(),
+                package_report: running
+                    .then_some(self.maintenance.package_report.as_ref())
+                    .flatten(),
             }),
             Dialog::Code => DialogView::ServiceCode {
                 length: self.settings.code_length,
@@ -51,7 +52,7 @@ impl App {
             dialog,
             motion: self.motion_frame(),
             progress,
-            simulation,
+            demo,
             code_length: self.settings.code_length,
             vin_digits: &self.vin_digits,
             password: &self.settings.password,

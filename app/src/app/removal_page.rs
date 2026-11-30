@@ -13,7 +13,10 @@ use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWN
 
 impl App {
     pub(super) fn refresh_removal(&mut self) {
-        if !matches!(self.removal.phase, Phase::Idle) || self.scanning || self.demo_only {
+        if !matches!(self.removal.phase, Phase::Idle)
+            || self.scanning
+            || !self.launch.scans_installed_packages()
+        {
             return;
         }
         self.removal.clear_inventory();

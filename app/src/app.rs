@@ -49,6 +49,7 @@ use crate::{
 };
 
 use clipboard::{clipboard_code, escape_log_field, stamp, write_clipboard_text};
+use mode::{Launch, Mode};
 use screenshots::{preview, screenshot};
 use startup::{animations_enabled, pick_apks};
 use state::{
@@ -62,6 +63,7 @@ mod head_unit;
 mod input;
 mod log;
 mod messages;
+mod mode;
 mod pages;
 mod removal_page;
 mod render;
@@ -139,7 +141,7 @@ struct App {
     inspected_step: Option<usize>,
     service_code: String,
     paste_failed: bool,
-    demo_only: bool,
+    launch: Launch,
     diagnostic: Option<RenderDiagnostic>,
 }
 
@@ -269,7 +271,7 @@ impl App {
             inspected_step: None,
             service_code: String::new(),
             paste_failed: false,
-            demo_only: false,
+            launch: Launch::HeadUnit,
             diagnostic: None,
         };
         app.load_vin();
@@ -291,15 +293,13 @@ impl App {
     fn sync_vin_step(&mut self) {
         let ready = self.vin_ready();
         let from = self.motion_frame().completion;
-        if self.maintenance.live.sync_vin(ready) {
+        if self.maintenance.mode.sync_vin(ready) {
             self.cancel_adb_check();
             self.cancel_package_check();
             self.maintenance.package_report = None;
             self.maintenance.adb = None;
             self.maintenance.target_serial = None;
-            if !self.maintenance.simulation {
-                self.start_motion(Motion::Step { from });
-            }
+            self.start_motion(Motion::Step { from });
         }
     }
 
@@ -325,7 +325,9 @@ impl App {
                 if let Some(adb) = &adb {
                     self.log(format!("ADB: {}", adb.path.display()));
                 }
-                self.maintenance.live.record_adb_client(adb.is_some());
+                self.maintenance
+                    .steps_mut()
+                    .record_adb_client(adb.is_some());
                 if adb.is_none() {
                     self.log_text(
                         "< No working ADB client found.",

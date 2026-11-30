@@ -228,7 +228,7 @@ impl App {
     }
 
     pub(super) fn sync_apk_step(&mut self) {
-        if self.maintenance.live.current() != Some(APK_READ) {
+        if self.maintenance.steps().current() != Some(APK_READ) {
             return;
         }
         let outcome = if self.apks.is_empty() || self.reading_apks {
@@ -238,8 +238,8 @@ impl App {
         } else {
             Outcome::Failure
         };
-        let from = self.maintenance.live.fraction();
-        if self.maintenance.live.refresh_apk_check(outcome) && !self.maintenance.simulation {
+        let from = self.maintenance.steps().fraction();
+        if self.maintenance.mode.refresh_apk_check(outcome) {
             self.start_motion(Motion::Step { from });
         }
     }

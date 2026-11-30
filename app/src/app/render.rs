@@ -138,7 +138,7 @@ impl App {
         let next_ms = match run.phase {
             0 => 5_000,
             1 => {
-                self.maintenance.simulation = true;
+                self.maintenance.mode = Mode::demo();
                 self.open_dialog(Dialog::Progress);
                 1_350
             }
@@ -223,10 +223,9 @@ impl App {
                 "< Startup splash could not be displayed.",
                 "< Не удалось отобразить заставку.",
             );
-        } else if self.demo_only {
-            self.log_text("< Demo ready.", "< Демо готово.");
         } else {
-            self.log_text("< Interface ready.", "< Интерфейс готов.");
+            let (en, ru) = self.launch.greeting();
+            self.log_text(en, ru);
         }
         if self.animate && self.visible() && first_present.is_some() {
             let start = self.diagnostic.as_ref().map(|_| Instant::now());
@@ -321,7 +320,7 @@ impl App {
             self.stop_motion();
             if play_step {
                 self.start_motion(Motion::Step {
-                    from: self.maintenance.state().fraction(),
+                    from: self.maintenance.steps().fraction(),
                 });
                 return;
             }
@@ -333,7 +332,7 @@ impl App {
         let mut frame = ModalFrame {
             entrance: 1.,
             emphasis: 1.,
-            completion: self.maintenance.state().fraction(),
+            completion: self.maintenance.steps().fraction(),
             scene: 1.,
         };
         if self.startup {

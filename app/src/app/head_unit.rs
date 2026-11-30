@@ -103,18 +103,28 @@ impl App {
     }
 
     pub(super) fn finish_adb_check(&mut self) {
-        let before = self.maintenance.live.fraction();
-        let Some(AdbCheck::Checking {
-            step,
-            deadline,
-            last,
-        }) = &mut self.maintenance.adb
-        else {
+        if !self.maintenance.mode.accepts_head_unit_results() {
+            return;
+        }
+        let before = self.maintenance.steps().fraction();
+        // The remembered answer is read first: the step list is worked on
+        // below, and both live in the maintenance state.
+        let remembered = match &mut self.maintenance.adb {
+            Some(AdbCheck::Checking {
+                step,
+                deadline,
+                last,
+            }) => {
+                *last = Some(self.device.clone());
+                Some((*step, *deadline))
+            }
+            _ => None,
+        };
+        let Some((mut step, deadline)) = remembered else {
             return;
         };
-        *last = Some(self.device.clone());
         let ready = match &self.device {
-            Device::Ready(serial) => Some(serial),
+            Device::Ready(serial) => Some(serial.clone()),
             _ => None,
         };
         let through = match self.device {
@@ -123,25 +133,28 @@ impl App {
             _ => None,
         };
         if let Some(through) = through {
-            self.maintenance.live.record_adb_client(true);
+            self.maintenance.steps_mut().record_adb_client(true);
             while self
                 .maintenance
-                .live
+                .steps()
                 .current()
                 .is_some_and(|active| active < through)
             {
-                self.maintenance.live.mark(Outcome::Success);
-                self.maintenance.live.advance();
+                self.maintenance.steps_mut().mark(Outcome::Success);
+                self.maintenance.steps_mut().advance();
             }
-            *step = self.maintenance.live.current().unwrap_or(*step);
+            step = self.maintenance.steps().current().unwrap_or(step);
+            if let Some(AdbCheck::Checking { step: active, .. }) = &mut self.maintenance.adb {
+                *active = step;
+            }
         }
-        if let Some(serial) = ready {
+        if let Some(serial) = &ready {
             self.maintenance.target_serial = Some(serial.clone());
         }
         let success = ready.is_some();
-        if success || Instant::now() >= *deadline {
+        if success || Instant::now() >= deadline {
             self.complete_adb_check(self.device.clone(), success, before);
-        } else if before != self.maintenance.live.fraction() && !self.maintenance.simulation {
+        } else if before != self.maintenance.steps().fraction() {
             self.start_motion(Motion::Step { from: before });
         }
     }
@@ -154,7 +167,7 @@ impl App {
             self.complete_adb_check(
                 last.clone().unwrap_or(Device::ScanFailed),
                 false,
-                self.maintenance.live.fraction(),
+                self.maintenance.steps().fraction(),
             );
         } else {
             self.refresh_devices();
@@ -165,10 +178,13 @@ impl App {
         let Some(AdbCheck::Checking { step, .. }) = self.maintenance.adb.take() else {
             return;
         };
+        if !self.maintenance.mode.accepts_head_unit_results() {
+            return;
+        }
         if !self.window.is_null() {
             unsafe { KillTimer(self.window, ADB_POLL_TIMER) };
         }
-        let progress = &mut self.maintenance.live;
+        let progress = self.maintenance.steps_mut();
         if progress.current() != Some(step) {
             return;
         }
@@ -179,7 +195,7 @@ impl App {
         };
         let changed = progress.mark(outcome);
         self.maintenance.adb = Some(AdbCheck::Checked { step, device });
-        if changed && !self.maintenance.simulation && self.dialog != Some(Dialog::Code) {
+        if changed && self.dialog != Some(Dialog::Code) {
             self.reset_dialog_hits();
             self.start_motion(Motion::Step { from });
         }
@@ -219,7 +235,7 @@ impl App {
         };
         self.log_text(en, ru);
         let Some(adb) = self.adb.clone() else {
-            self.maintenance.live.mark(Outcome::Failure);
+            self.maintenance.steps_mut().mark(Outcome::Failure);
             self.log_text(
                 "No authorized ADB session for the installation.",
                 "Нет авторизованной ADB-сессии для установки.",
@@ -228,7 +244,7 @@ impl App {
             return;
         };
         let Some(serial) = self.maintenance.target_serial.clone() else {
-            self.maintenance.live.mark(Outcome::Failure);
+            self.maintenance.steps_mut().mark(Outcome::Failure);
             self.log_text(
                 "No authorized ADB session for the installation.",
                 "Нет авторизованной ADB-сессии для установки.",
@@ -295,10 +311,13 @@ impl App {
         }
         let cancelled = active.cancelled.load(Ordering::Relaxed);
         self.maintenance.install = None;
-        if cancelled || self.maintenance.live.current() != Some(step) {
+        if !self.maintenance.mode.accepts_head_unit_results() {
             return;
         }
-        let from = self.maintenance.live.fraction();
+        if cancelled || self.maintenance.steps().current() != Some(step) {
+            return;
+        }
+        let from = self.maintenance.steps().fraction();
         let outcome = match result {
             // The installer check also reports whether the helper is already
             // deployed — then the deployment stage is skipped.
@@ -309,7 +328,7 @@ impl App {
                 Outcome::Failure
             }
         };
-        let changed = self.maintenance.live.mark(outcome);
+        let changed = self.maintenance.steps_mut().mark(outcome);
         if !changed {
             return;
         }
@@ -318,7 +337,7 @@ impl App {
         if outcome != Outcome::Failure {
             self.log_text("Install stage finished.", "Этап установки завершён.");
         }
-        self.maintenance.live.advance();
+        self.maintenance.steps_mut().advance();
         self.reset_dialog_hits();
         self.start_motion(Motion::Step { from });
         self.request_progress_check();
@@ -347,7 +366,7 @@ impl App {
             (self.adb.as_ref(), self.maintenance.target_serial.as_ref())
         else {
             self.maintenance.package_report = None;
-            self.maintenance.live.mark(Outcome::Failure);
+            self.maintenance.steps_mut().mark(Outcome::Failure);
             self.log("No authorized ADB session for package inspection".to_owned());
             self.mark_dirty();
             return;
@@ -393,11 +412,14 @@ impl App {
             return;
         };
         let step = active.step;
-        if request != active.id || self.maintenance.live.current() != Some(step) {
+        if request != active.id || self.maintenance.steps().current() != Some(step) {
             return;
         }
         self.maintenance.package_request = None;
-        let from = self.maintenance.live.fraction();
+        if !self.maintenance.mode.accepts_head_unit_results() {
+            return;
+        }
+        let from = self.maintenance.steps().fraction();
         let outcome = match result {
             Ok(versions) => {
                 let report = PackageReport::compare(&self.apks, versions);
@@ -419,7 +441,7 @@ impl App {
                 Outcome::Failure
             }
         };
-        if self.maintenance.live.mark(outcome) && !self.maintenance.simulation {
+        if self.maintenance.steps_mut().mark(outcome) {
             self.reset_dialog_hits();
             self.start_motion(Motion::Step { from });
         }
@@ -428,7 +450,7 @@ impl App {
     pub(super) fn reset_package_steps(&mut self) {
         self.cancel_package_check();
         self.maintenance.package_report = None;
-        self.maintenance.live.reset_files();
+        self.maintenance.steps_mut().reset_files();
     }
 
     pub(super) fn cancel_adb_check(&mut self) {

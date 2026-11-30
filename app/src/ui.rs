@@ -301,7 +301,8 @@ pub struct View<'a> {
     pub dialog: Option<DialogView<'a>>,
     pub motion: ModalFrame,
     pub progress: Progress,
-    pub simulation: bool,
+    /// Whether the workflow on screen is the demo rather than a head unit run.
+    pub demo: bool,
     pub code_length: CodeLength,
     pub vin_digits: &'a [u8],
     pub password: &'a str,
@@ -586,7 +587,7 @@ impl Draw<'_> {
     fn home(&mut self, view: &View<'_>) {
         self.pin(view);
         self.device(view);
-        self.current_step(view.progress, view.simulation, &view.motion);
+        self.current_step(view.progress, view.demo, &view.motion);
         self.apps(view);
     }
 
@@ -636,7 +637,7 @@ impl Draw<'_> {
             let area = A::new(42. + index as f32 * 43., PIN_CARD.y + 70., 36., 42.);
             let action = Action::Vin(index);
             let focused = view.focus == Some(action);
-            let needed = !view.simulation
+            let needed = !view.demo
                 && view.progress.kind() == Some(StepKind::Vin)
                 && first_missing == Some(index);
             self.canvas.panel(
@@ -1480,7 +1481,7 @@ impl Draw<'_> {
         }
     }
 
-    fn current_step(&mut self, progress: Progress, simulation: bool, motion: &ModalFrame) {
+    fn current_step(&mut self, progress: Progress, demo: bool, motion: &ModalFrame) {
         let p = self.palette;
         self.card(CURRENT_CARD);
         let scene = A::new(CURRENT_CARD.right() - 270., CURRENT_CARD.y + 9., 252., 94.);
@@ -1490,7 +1491,7 @@ impl Draw<'_> {
             let step = &STEPS[index];
             let outcome = progress.outcome();
             let (status, color) = self.step_status(outcome, true);
-            let mode = if simulation {
+            let mode = if demo {
                 self.t("Demo · ", "Демо · ")
             } else {
                 ""
