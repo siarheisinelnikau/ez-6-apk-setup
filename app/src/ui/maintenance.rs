@@ -1,0 +1,874 @@
+//! The maintenance dialog: the steps of the workflow, the current one, and the
+//! service code the head unit asks for while the dialog is open.
+
+use super::*;
+
+impl Draw<'_> {
+    pub(super) fn service_code_overlay(
+        &mut self,
+        length: CodeLength,
+        code: &str,
+        paste_failed: bool,
+        motion: &ModalFrame,
+    ) {
+        let p = self.palette;
+        self.canvas.panel(
+            A::new(0., 0., CONTENT_WIDTH, HEIGHT as f32),
+            0.,
+            with_opacity(rgb(0x070a0e), 0.70 * motion.entrance),
+            None,
+        );
+        let (width, height) = (552., 326.);
+        let area = A::new(
+            (CONTENT_WIDTH - width) * 0.5,
+            (HEIGHT as f32 - height) * 0.5 + 14. * (1. - motion.entrance),
+            width,
+            height,
+        );
+        self.canvas
+            .gradient_panel(area, 18., p.raised, p.panel, blend(p.accent, p.outline, 90));
+        self.code_dialog(area, length, code, paste_failed);
+        self.icon_button(
+            A::new(area.right() - 55., area.y + 17., 35., 35.),
+            Action::DialogClose,
+            Icon::Close,
+            false,
+        );
+    }
+
+    pub(super) fn maintenance_workspace(&mut self, view: ProgressView<'_>, motion: &ModalFrame) {
+        let steps = A::new(24., LOGS_CARD.y, LEFT_WIDTH, LOGS_CARD.h);
+        self.card(steps);
+        self.card(LOGS_CARD);
+        self.maintenance_steps(steps, view, motion);
+    }
+
+    fn maintenance_steps(&mut self, area: A, view: ProgressView<'_>, motion: &ModalFrame) {
+        let ProgressView {
+            state: progress,
+            demo,
+            checking,
+            installing,
+            checked_device,
+            inspected_step: inspected,
+            check_cancelled,
+            package_checking,
+            package_report,
+            ..
+        } = view;
+        let p = self.palette;
+        let x = area.x + 22.;
+        let y = area.y;
+        let width = area.w - 44.;
+        let list_width = 224.;
+        let title = if demo {
+            self.t("Maintenance demo", "Демо обслуживания")
+        } else {
+            self.t("Live checks", "Рабочие проверки")
+        };
+        self.text(
+            A::new(x, y + 17., width - 176., 32.),
+            title,
+            23,
+            true,
+            p.text,
+            Left,
+        );
+        #[cfg(debug_assertions)]
+        if view.can_return_home {
+            let label = if demo {
+                self.t("Live checks", "К проверкам")
+            } else {
+                self.t("Try demo", "Открыть демо")
+            };
+            self.choice(
+                A::new(area.right() - 144., y + 18., 122., 33.),
+                Action::ProgressMode,
+                label,
+                false,
+                12,
+            );
+        }
+        let description = if demo {
+            self.t(
+                "Explore the simulated steps and their outcomes.",
+                "Симуляция этапов и их результатов.",
+            )
+        } else {
+            self.t(
+                "VIN, ADB connection and package versions.",
+                "VIN, связь с ГУ и сверка версий пакетов.",
+            )
+        };
+        self.text(
+            A::new(x, y + 54., width - 168., 23.),
+            description,
+            12,
+            false,
+            p.muted,
+            Left,
+        );
+        self.text(
+            A::new(area.right() - 182., y + 54., 160., 23.),
+            &format!(
+                "{} {}/{}",
+                self.t("Completed", "Пройдено"),
+                progress.completed(),
+                STEPS.len()
+            ),
+            13,
+            true,
+            p.accent,
+            Right,
+        );
+        self.progress(A::new(x, y + 83., width, 5.), motion.completion);
+
+        let index = inspected.or(progress.current()).unwrap_or(STEPS.len() - 1);
+        let start = index / PROGRESS_ROWS * PROGRESS_ROWS;
+        for (step_index, step) in STEPS.iter().enumerate().skip(start).take(PROGRESS_ROWS) {
+            let row = A::new(
+                x,
+                y + 107. + (step_index - start) as f32 * 53.,
+                list_width,
+                47.,
+            );
+            let active = progress.current() == Some(step_index);
+            let selected = index == step_index;
+            let (status, tone) = self.step_status(progress.status(step_index), active);
+            let action = Action::ProgressInspect(step_index);
+            let fill = if self.pressed == Some(action) {
+                blend(tone, p.window, 52)
+            } else if active {
+                blend(tone, p.panel, 26)
+            } else if self.hot == Some(action) {
+                p.raised
+            } else {
+                p.window
+            };
+            let edge = if selected {
+                blend(tone, p.outline, (145. + 40. * motion.emphasis) as u32)
+            } else {
+                p.outline
+            };
+            self.canvas.panel(row, 8., fill, Some(edge));
+            self.surround(row.inset(2., 2.), 7., action);
+            let badge = A::new(row.x + 10., row.y + 11., 24., 24.);
+            self.canvas.panel(badge, 6., blend(tone, fill, 52), None);
+            self.text(badge, &(step_index + 1).to_string(), 12, true, tone, Center);
+            self.text(
+                A::new(row.x + 44., row.y + 4., row.w - 53., 19.),
+                self.t(step.name.0, step.name.1),
+                12,
+                selected,
+                p.text,
+                Left,
+            );
+            self.text(
+                A::new(row.x + 44., row.y + 24., row.w - 53., 18.),
+                status,
+                11,
+                false,
+                tone,
+                Left,
+            );
+            self.hit(action, row);
+        }
+
+        if STEPS.len() > PROGRESS_ROWS {
+            let back = start.saturating_sub(PROGRESS_ROWS);
+            let forward = start + PROGRESS_ROWS;
+            self.button(
+                A::new(x, y + 427., 36., 31.),
+                Action::ProgressInspect(back),
+                "←",
+                false,
+                start > 0,
+                14,
+            );
+            self.button(
+                A::new(x + list_width - 36., y + 427., 36., 31.),
+                Action::ProgressInspect(forward.min(STEPS.len() - 1)),
+                "→",
+                false,
+                forward < STEPS.len(),
+                14,
+            );
+            self.text(
+                A::new(x + 47., y + 427., list_width - 94., 31.),
+                &format!(
+                    "{} / {}",
+                    start / PROGRESS_ROWS + 1,
+                    STEPS.len().div_ceil(PROGRESS_ROWS)
+                ),
+                12,
+                false,
+                p.muted,
+                Center,
+            );
+        }
+
+        let detail = A::new(
+            x + list_width + 14.,
+            y + 107.,
+            width - list_width - 14.,
+            360.,
+        );
+        let step = &STEPS[index];
+        let selected_current = progress.current() == Some(index);
+        let outcome = progress.status(index);
+        self.canvas.panel(detail, 12., p.raised, Some(p.outline));
+        let dx = detail.x + 16.;
+        let dw = detail.w - 32.;
+        self.text(
+            A::new(dx, detail.y + 10., dw - 115., 27.),
+            self.t(step.name.0, step.name.1),
+            15,
+            true,
+            p.text,
+            Left,
+        );
+        self.choice(
+            A::new(detail.right() - 126., detail.y + 11., 110., 25.),
+            Action::ReplayScene,
+            self.t("Replay scene", "Повторить сцену"),
+            false,
+            11,
+        );
+        let purpose = if !demo && step.kind == StepKind::Summary {
+            self.t(
+                "Review matches, missing apps, other versions\nand packages that could not be verified.",
+                "Посмотрите, какие версии совпали, чего нет\nна ГУ и какие пакеты не удалось сверить.",
+            )
+        } else {
+            self.t(step.purpose.0, step.purpose.1)
+        };
+        for (line, text) in purpose
+            .lines()
+            .flat_map(|line| wrap_line(line, 47))
+            .take(3)
+            .enumerate()
+        {
+            self.text(
+                A::new(dx, detail.y + 40. + line as f32 * 16., dw, 17.),
+                &text,
+                12,
+                false,
+                p.muted,
+                Left,
+            );
+        }
+        self.step_scene(
+            A::new(dx, detail.y + 90., dw, 127.),
+            step.kind,
+            outcome,
+            motion.scene,
+        );
+
+        let adb_step = !demo && step.kind.can_check_adb();
+        let ((en, ru), color) = match outcome {
+            Outcome::Pending if adb_step && selected_current && check_cancelled => {
+                (("Check cancelled.", "Проверка отменена."), p.muted)
+            }
+            Outcome::Pending if adb_step && selected_current && checking => {
+                (step.pending, p.accent)
+            }
+            Outcome::Pending if adb_step => {
+                (("Waiting to check ADB.", "Ожидает проверки ADB."), p.muted)
+            }
+            Outcome::Pending if selected_current && package_checking => (
+                (
+                    "Reading installed versions…",
+                    "Читаем версии пакетов на ГУ…",
+                ),
+                p.accent,
+            ),
+            Outcome::Pending => (step.pending, p.muted),
+            Outcome::Success => (step.success, p.good),
+            Outcome::AlreadyPresent if adb_step => (step.success, p.good),
+            Outcome::AlreadyPresent if step.kind == StepKind::InstallerCheck => (
+                (
+                    "The installer API is already responding.",
+                    "API установки уже отвечает.",
+                ),
+                p.good,
+            ),
+            Outcome::AlreadyPresent => (
+                (
+                    "The expected apps are already present.",
+                    "Ожидаемые приложения уже на ГУ.",
+                ),
+                p.good,
+            ),
+            Outcome::Skipped => (("This step was skipped.", "Этот этап пропущен."), p.muted),
+            Outcome::Unavailable => (
+                (
+                    "A supported firmware installer is required.",
+                    "Нужен поддерживаемый интерфейс установки.",
+                ),
+                p.warning,
+            ),
+            Outcome::Failure => (step.failure, p.bad),
+            Outcome::Denied if adb_step => (step.failure, p.bad),
+            Outcome::Denied => (
+                (
+                    "The firmware blocked this package.",
+                    "Прошивка отклонила пакет.",
+                ),
+                p.bad,
+            ),
+        };
+        let message = self.t(en, ru);
+        let notice = A::new(dx, detail.y + 229., dw, 114.);
+        self.canvas.panel(
+            notice,
+            8.,
+            blend(color, p.panel, 15),
+            Some(blend(color, p.outline, 42)),
+        );
+        let message_lines = wrap_line(message, 40);
+        for (line, text) in message_lines.iter().enumerate() {
+            self.text(
+                A::new(
+                    notice.x + 11.,
+                    notice.y + 9. + line as f32 * 17.,
+                    notice.w - 22.,
+                    18.,
+                ),
+                text,
+                12,
+                true,
+                color,
+                Left,
+            );
+        }
+        let package_details = !demo
+            && matches!(
+                step.kind,
+                StepKind::Inventory | StepKind::AppCheck | StepKind::Summary
+            );
+        let package_counts = package_report.filter(|_| package_details).map(|report| {
+            format!(
+                "{} {} · {} {}\n{} {} · {} {}",
+                self.t("Matching", "Совпало"),
+                report.matched,
+                self.t("missing", "нет на ГУ"),
+                report.missing,
+                self.t("Other version", "Другая версия"),
+                report.different,
+                self.t("unknown", "неизвестно"),
+                report.unknown
+            )
+        });
+        let hint = if package_details {
+            package_counts.as_deref().or_else(|| {
+                if step.kind == StepKind::Summary {
+                    Some(self.t(
+                        "Installed versions have yet to be verified.",
+                        "Сверка версий на ГУ не завершена.",
+                    ))
+                } else {
+                    (outcome == Outcome::Failure)
+                        .then_some(self.t("See the log for details.", "Причина указана в журнале."))
+                }
+            })
+        } else if !demo && selected_current && step.kind.can_check_adb() {
+            if checking {
+                checked_device
+                    .map(|device| self.adb_check_detail(device))
+                    .or(Some(self.t(
+                        "Checking every second for up to 45 seconds.",
+                        "Опрос каждую секунду, до 45 секунд.",
+                    )))
+            } else if outcome == Outcome::Failure {
+                checked_device.map(|device| self.adb_check_detail(device))
+            } else {
+                None
+            }
+        } else {
+            match outcome {
+                Outcome::Denied => Some(self.t(
+                    "Choose a package approved by the manufacturer.",
+                    "Выберите пакет, разрешённый производителем.",
+                )),
+                Outcome::Failure if matches!(step.kind, StepKind::AppCheck | StepKind::Install) => {
+                    Some(self.t(
+                        "Check package compatibility and the message on the head unit.",
+                        "Проверьте совместимость и сообщение на ГУ.",
+                    ))
+                }
+                _ => None,
+            }
+        };
+        if let Some(hint) = hint {
+            for (line, text) in hint
+                .lines()
+                .flat_map(|line| wrap_line(line, 47))
+                .take(3)
+                .enumerate()
+            {
+                self.text(
+                    A::new(
+                        notice.x + 11.,
+                        notice.y + 51. + line as f32 * 17.,
+                        notice.w - 22.,
+                        18.,
+                    ),
+                    &text,
+                    11,
+                    false,
+                    p.muted,
+                    Left,
+                );
+            }
+        }
+
+        let secondary = A::new(x, y + 490., 146., 42.);
+        let primary = A::new(area.right() - 182., y + 490., 160., 42.);
+        if progress.current().is_none() {
+            self.choice(
+                secondary,
+                Action::ProgressReset,
+                self.t("Start over", "Начать заново"),
+                false,
+                13,
+            );
+            self.choice(
+                primary,
+                Action::DialogClose,
+                self.t("Done", "Готово"),
+                true,
+                13,
+            );
+        } else if progress.outcome().succeeded() {
+            self.choice(
+                secondary,
+                Action::DialogClose,
+                self.t("Cancel", "Отмена"),
+                false,
+                13,
+            );
+            let label = if progress.next().is_none() {
+                self.t("Finish", "Завершить")
+            } else {
+                self.t("Next step", "Следующий этап")
+            };
+            self.choice(primary, Action::ProgressNext, label, true, 13);
+        } else {
+            match progress.outcome() {
+                Outcome::Unavailable => {
+                    self.choice(
+                        secondary,
+                        Action::DialogClose,
+                        self.t("Close", "Закрыть"),
+                        false,
+                        13,
+                    );
+                    self.choice(
+                        primary,
+                        Action::ProgressNext,
+                        self.t("Verify versions", "К сверке версий"),
+                        true,
+                        13,
+                    );
+                }
+                Outcome::Pending | Outcome::Failure
+                    if !demo
+                        && matches!(
+                            progress.kind(),
+                            Some(StepKind::Inventory | StepKind::AppCheck)
+                        ) =>
+                {
+                    let cancel = if package_checking {
+                        Action::CancelProgressCheck
+                    } else {
+                        Action::ProgressShowSummary
+                    };
+                    let label = if package_checking {
+                        self.t("Cancel", "Отмена")
+                    } else {
+                        self.t("View report", "К итогу")
+                    };
+                    self.choice(secondary, cancel, label, false, 13);
+                    let retry = progress.outcome() == Outcome::Failure;
+                    self.button(
+                        primary,
+                        if retry {
+                            Action::ProgressRetry
+                        } else {
+                            Action::CheckProgressAdb
+                        },
+                        if package_checking {
+                            self.t("Checking…", "Проверяем…")
+                        } else if retry {
+                            self.t("Repeat version check", "Повторить сверку")
+                        } else {
+                            self.t("Read versions", "Сверить версии")
+                        },
+                        true,
+                        !package_checking,
+                        13,
+                    );
+                }
+                Outcome::Pending if !demo && progress.kind() == Some(StepKind::Vin) => {
+                    self.choice(
+                        primary,
+                        Action::EnterVin,
+                        self.t("Enter VIN", "Ввести VIN"),
+                        true,
+                        13,
+                    );
+                }
+                Outcome::Pending | Outcome::Failure
+                    if !demo && progress.kind() == Some(StepKind::ApkRead) =>
+                {
+                    self.choice(
+                        secondary,
+                        Action::DialogClose,
+                        self.t("Close", "Закрыть"),
+                        false,
+                        13,
+                    );
+                    self.choice(
+                        primary,
+                        Action::OpenApkList,
+                        self.t("Open APK list", "К списку APK"),
+                        true,
+                        13,
+                    );
+                }
+                Outcome::Pending if !demo && progress.kind() == Some(StepKind::Reconnect) => {
+                    self.choice(
+                        secondary,
+                        Action::CancelProgressCheck,
+                        self.t("Cancel", "Отмена"),
+                        false,
+                        13,
+                    );
+                    self.button(
+                        primary,
+                        Action::CheckProgressAdb,
+                        if checking {
+                            self.t("Waiting for the head unit…", "Ждём ГУ…")
+                        } else {
+                            self.t("Restore USB and check", "Проверить USB и API")
+                        },
+                        true,
+                        checking,
+                        13,
+                    );
+                }
+                Outcome::Pending
+                    if !demo && progress.kind().is_some_and(StepKind::is_install_stage) =>
+                {
+                    self.choice(
+                        secondary,
+                        Action::CancelProgressCheck,
+                        self.t("Cancel", "Отмена"),
+                        false,
+                        13,
+                    );
+                    let label = match progress.kind() {
+                        Some(StepKind::InstallerPrepare) => {
+                            self.t("Prepare the installer", "Подготовить установщик")
+                        }
+                        Some(StepKind::InstallerRestart) => {
+                            self.t("Restart the head unit", "Перезагрузить ГУ")
+                        }
+                        Some(StepKind::InstallerVerify) => {
+                            self.t("Verify the installer", "Проверить установщик")
+                        }
+                        Some(StepKind::Admission) => self.t("Check approval", "Проверить допуск"),
+                        Some(StepKind::Transfer) => self.t("Transfer APKs", "Передать APK"),
+                        Some(StepKind::Install) => self.t("Install APKs", "Установить APK"),
+                        _ => self.t("Install", "Установить"),
+                    };
+                    self.button(
+                        primary,
+                        Action::CheckProgressAdb,
+                        label,
+                        true,
+                        !installing,
+                        13,
+                    );
+                }
+                Outcome::Pending if !demo => {
+                    let cancel = if checking {
+                        Action::CancelProgressCheck
+                    } else {
+                        Action::DialogClose
+                    };
+                    self.choice(secondary, cancel, self.t("Cancel", "Отмена"), false, 13);
+                    self.button(
+                        primary,
+                        Action::CheckProgressAdb,
+                        if checking {
+                            self.t("Checking…", "Проверяем…")
+                        } else {
+                            self.t("Check ADB", "Проверить ADB")
+                        },
+                        true,
+                        !checking,
+                        13,
+                    );
+                }
+                Outcome::Pending => {
+                    self.choice(
+                        secondary,
+                        Action::ProgressResult(Outcome::Failure),
+                        self.t("Simulate failure", "Показать сбой"),
+                        false,
+                        13,
+                    );
+                    if progress.kind() == Some(StepKind::Admission) {
+                        self.choice(
+                            A::new(x + 155., y + 490., 164., 42.),
+                            Action::ProgressResult(Outcome::Denied),
+                            self.t("Blocked by firmware", "Отклонено прошивкой"),
+                            false,
+                            12,
+                        );
+                    }
+                    if progress.kind() == Some(StepKind::Inventory) {
+                        self.choice(
+                            A::new(x + 168., y + 490., 154., 42.),
+                            Action::ProgressResult(Outcome::AlreadyPresent),
+                            self.t("Already present", "Уже установлено"),
+                            false,
+                            12,
+                        );
+                    }
+                    let installer = progress.kind() == Some(StepKind::InstallerCheck);
+                    if installer {
+                        self.choice(
+                            A::new(x + 168., y + 490., 154., 42.),
+                            Action::ProgressResult(Outcome::AlreadyPresent),
+                            self.t("API is responding", "API уже отвечает"),
+                            false,
+                            12,
+                        );
+                    }
+                    self.choice(
+                        primary,
+                        Action::ProgressResult(Outcome::Success),
+                        if installer {
+                            self.t("Needs preparation", "Нужна подготовка")
+                        } else {
+                            self.t("Simulate success", "Показать успех")
+                        },
+                        true,
+                        13,
+                    );
+                }
+                Outcome::Failure => {
+                    self.choice(
+                        secondary,
+                        Action::DialogClose,
+                        self.t("Cancel", "Отмена"),
+                        false,
+                        13,
+                    );
+                    let retry = match progress.retry_start() {
+                        Some(USB_DEVICE) => self.t("Retry connection", "Повторить подключение"),
+                        Some(INSTALLER_CHECK) => {
+                            self.t("Recheck installer", "Проверить установщик")
+                        }
+                        Some(RECONNECT) => self.t("Restore USB and check", "Проверить USB и API"),
+                        Some(INVENTORY) => self.t("Recheck apps", "Перепроверить APK"),
+                        _ => self.t("Retry", "Повторить"),
+                    };
+                    self.choice(primary, Action::ProgressRetry, retry, true, 12);
+                }
+                Outcome::Denied => {
+                    self.choice(
+                        secondary,
+                        Action::ProgressReset,
+                        self.t("Review APKs", "К проверке APK"),
+                        false,
+                        13,
+                    );
+                    self.choice(
+                        primary,
+                        Action::DialogClose,
+                        self.t("Close", "Закрыть"),
+                        true,
+                        13,
+                    );
+                }
+                Outcome::Success | Outcome::AlreadyPresent | Outcome::Skipped => {}
+            }
+        }
+    }
+
+    pub(super) fn current_step(&mut self, progress: Progress, demo: bool, motion: &ModalFrame) {
+        let p = self.palette;
+        self.card(CURRENT_CARD);
+        let scene = A::new(CURRENT_CARD.right() - 270., CURRENT_CARD.y + 9., 252., 94.);
+        let text_width = scene.x - 57.;
+        let neighbor_width = (CURRENT_CARD.w - 50.) * 0.5;
+        if let Some(index) = progress.current() {
+            let step = &STEPS[index];
+            let outcome = progress.outcome();
+            let (status, color) = self.step_status(outcome, true);
+            let mode = if demo {
+                self.t("Demo · ", "Демо · ")
+            } else {
+                ""
+            };
+            let meta = format!(
+                "{mode}{} {}/{} · {status}",
+                self.t("Step", "Этап"),
+                index + 1,
+                STEPS.len()
+            );
+            self.text(
+                A::new(42., CURRENT_CARD.y + 7., text_width, 18.),
+                &meta,
+                11,
+                true,
+                color,
+                Left,
+            );
+            self.text(
+                A::new(42., CURRENT_CARD.y + 28., text_width, 25.),
+                self.t(step.name.0, step.name.1),
+                17,
+                true,
+                p.text,
+                Left,
+            );
+            for (line, text) in self.t(step.purpose.0, step.purpose.1).lines().enumerate() {
+                self.text(
+                    A::new(
+                        42.,
+                        CURRENT_CARD.y + 54. + line as f32 * 16.,
+                        text_width,
+                        16.,
+                    ),
+                    text,
+                    12,
+                    false,
+                    p.muted,
+                    Left,
+                );
+            }
+            self.step_scene(scene, step.kind, outcome, motion.scene);
+            self.hit(Action::ReplayScene, scene);
+        } else {
+            self.text(
+                A::new(42., CURRENT_CARD.y + 20., text_width, 26.),
+                self.t("Report ready", "Итог готов"),
+                17,
+                true,
+                p.good,
+                Left,
+            );
+            self.text(
+                A::new(42., CURRENT_CARD.y + 55., text_width, 24.),
+                self.t(
+                    "Open the steps to review the results.",
+                    "Откройте этапы, чтобы посмотреть результаты.",
+                ),
+                12,
+                false,
+                p.muted,
+                Left,
+            );
+            self.step_scene(scene, StepKind::Summary, Outcome::Success, motion.scene);
+        }
+        let divider = CURRENT_CARD.y + 111.;
+        self.progress(A::new(42., divider - 7., text_width, 4.), motion.completion);
+        self.line(
+            (42., divider),
+            (CURRENT_CARD.right() - 18., divider),
+            p.outline,
+            1.,
+        );
+        self.step_neighbor(
+            A::new(42., divider + 6., neighbor_width, 21.),
+            progress.previous(),
+            self.t("Previous", "Предыдущий"),
+            Left,
+        );
+        self.step_neighbor(
+            A::new(
+                CURRENT_CARD.right() - 18. - neighbor_width,
+                divider + 6.,
+                neighbor_width,
+                21.,
+            ),
+            progress.next(),
+            self.t("Next", "Следующий"),
+            Right,
+        );
+    }
+
+    fn step_neighbor(&mut self, area: A, step: Option<usize>, caption: &str, align: Align) {
+        let p = self.palette;
+        if let Some(index) = step {
+            let step = &STEPS[index];
+            let action = Action::ProgressInspect(index);
+            let label = format!("{caption} · {}", self.t(step.name.0, step.name.1));
+            let color = if self.hot == Some(action) {
+                p.accent
+            } else {
+                p.text
+            };
+            self.text(area.inset(3., 0.), &label, 11, false, color, align);
+            self.surround(area, 5., action);
+            self.hit(action, area);
+        } else {
+            self.text(
+                area.inset(3., 0.),
+                &format!("{caption} · —"),
+                11,
+                false,
+                p.muted,
+                align,
+            );
+        }
+    }
+
+    fn step_status(&self, outcome: Outcome, current: bool) -> (&'static str, Color) {
+        let p = self.palette;
+        match outcome {
+            Outcome::Pending if current => (self.t("Current", "Текущий"), p.accent),
+            Outcome::Pending => (self.t("Waiting", "Ожидание"), p.muted),
+            Outcome::Success => (self.t("Completed", "Готово"), p.good),
+            Outcome::AlreadyPresent => (self.t("Already present", "Уже установлено"), p.good),
+            Outcome::Skipped => (self.t("Skipped", "Пропущено"), p.muted),
+            Outcome::Unavailable => (self.t("Unavailable", "Недоступно"), p.warning),
+            Outcome::Failure => (self.t("Failed", "Сбой"), p.bad),
+            Outcome::Denied => (self.t("Blocked", "Отклонено"), p.bad),
+        }
+    }
+
+    fn adb_check_detail(&self, device: &Device) -> &'static str {
+        match device {
+            Device::Ready(_) => self.t("ADB is connected.", "Подключение ADB подтверждено."),
+            Device::Unauthorized => self.t(
+                "ADB status is unauthorized.",
+                "ADB сообщает статус unauthorized.",
+            ),
+            Device::Multiple => self.t(
+                "Disconnect the extra devices and retry.",
+                "Оставьте подключённым одно ГУ и повторите.",
+            ),
+            Device::Unavailable => self.t(
+                "ADB is unavailable. See Log for details.",
+                "ADB недоступен. Подробности в журнале.",
+            ),
+            Device::ScanFailed => self.t(
+                "ADB check failed. See Log for details.",
+                "Ошибка опроса ADB. Подробности в журнале.",
+            ),
+            Device::Offline => self.t(
+                "ADB is offline. Wait for the head unit to reconnect.",
+                "ADB не отвечает. Дождитесь подключения ГУ.",
+            ),
+            _ => self.t(
+                "ADB did not find a device. Check the cable and USB mode.",
+                "ADB не нашёл устройство. Проверьте кабель и режим USB.",
+            ),
+        }
+    }
+}
