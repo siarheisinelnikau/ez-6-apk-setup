@@ -36,7 +36,7 @@ impl StepKind {
         )
     }
 
-    /// Steps performed by the installer itself: helper deployment, injection,
+    /// Steps performed by the installer itself: helper deployment,
     /// transfer, and installation.
     /// Этапы, которые живой поток установки выполняет сам: проверка
     /// окружения, деплой хелпера, передача и установка. Перезапуск ГУ,

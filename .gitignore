@@ -24,7 +24,6 @@
 # Build artifacts and local tooling
 target/
 dist/
-/archive/
 /app/bin/
 /app/Assets/adb/
 *.exe

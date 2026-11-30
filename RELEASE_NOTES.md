@@ -1,7 +1,7 @@
 ## 0.2.0
 
-- Live APK installation: the app deploys InstallHelper to `/data/local/tmp`, lifts the firmware install ban through the privileged shell (restarting the head unit and restoring the USB Device mode when needed), transfers the selected APKs, installs them through a `PackageInstaller` session, and verifies the installed versions.
-- The ADB shell password is stored in preferences and supplied automatically; the installer helper source, the injection payload, and the script ship in `docs/` and `app/Assets/helper/`.
+- Live APK installation: the app deploys InstallHelper to `/data/local/tmp`, transfers the selected APKs, installs them through a `PackageInstaller` session, and verifies the installed versions.
+- The ADB shell password is stored in preferences and supplied automatically; the installer helper source ships in `docs/` and the compiled dex is bundled in `app/Assets/helper/`.
 
 ## Initial release
 
