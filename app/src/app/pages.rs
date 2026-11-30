@@ -102,6 +102,42 @@ impl App {
         self.mark_dirty();
     }
 
+    /// Clicking one of the three codes puts it on the clipboard, so the code
+    /// can be typed into the head unit instead of read off the screen digit by
+    /// digit. Its box stays highlighted while the clipboard holds it.
+    pub(super) fn copy_pin(
+        &mut self,
+        index: usize,
+        write: impl FnOnce(HWND, &str) -> ClipboardWrite,
+    ) {
+        let Some((_, code)) = self.pins.items.get(index) else {
+            return;
+        };
+        let code = code.clone();
+        match write(self.window, &code) {
+            ClipboardWrite::Copied => {
+                self.copied_pin = Some(index);
+                if !self.window.is_null() {
+                    unsafe { SetTimer(self.window, PIN_COPY_TIMER, 2_200, None) };
+                }
+                self.log_text(
+                    "Engineering menu code copied to the clipboard.",
+                    "Код сервисного меню скопирован в буфер обмена.",
+                );
+            }
+            ClipboardWrite::Busy => {
+                self.log_text(
+                    "Could not copy the code: the clipboard is busy.",
+                    "Не удалось скопировать код: буфер обмена занят.",
+                );
+            }
+            ClipboardWrite::Failed => {
+                self.log_text("Could not copy the code.", "Не удалось скопировать код.");
+            }
+        }
+        self.mark_dirty();
+    }
+
     pub(super) fn set_code_length(&mut self, length: CodeLength) {
         if self.settings.code_length != length {
             self.settings.code_length = length;

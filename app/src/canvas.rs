@@ -657,19 +657,8 @@ impl Canvas {
         }
     }
 
-    pub fn text(
-        &mut self,
-        area: Area,
-        text: &str,
-        size: u8,
-        bold: bool,
-        color: Color,
-        align: Align,
-    ) {
-        if text.is_empty() || area.w <= 0. || area.h <= 0. {
-            return;
-        }
-        let font = *self.fonts.entry((size, bold)).or_insert_with(|| {
+    fn font(&mut self, size: u8, bold: bool) -> *mut GpFont {
+        *self.fonts.entry((size, bold)).or_insert_with(|| {
             let mut font = null_mut();
             unsafe {
                 GdipCreateFont(
@@ -685,7 +674,78 @@ impl Canvas {
                 );
             }
             font
-        });
+        })
+    }
+
+    /// How wide `text` is drawn at `size`, so a caller can pick a size that
+    /// fits instead of letting GDI+ cut the string off with an ellipsis.
+    /// Returns zero when the measurement itself fails, which every caller
+    /// treats as "keep the size you had".
+    pub fn text_width(&mut self, text: &str, size: u8, bold: bool) -> f32 {
+        if text.is_empty() {
+            return 0.;
+        }
+        let font = self.font(size, bold);
+        let utf16 = text.encode_utf16().collect::<Vec<_>>();
+        // A layout box far wider than the window: the string stays on one
+        // line, and the box we get back is the string itself.
+        let layout = Area::new(0., 0., 100_000., 1_000.).native();
+        let mut bounds = RectF {
+            X: 0.,
+            Y: 0.,
+            Width: 0.,
+            Height: 0.,
+        };
+        let measured = unsafe {
+            GdipSetStringFormatAlign(self.format, StringAlignmentNear);
+            GdipMeasureString(
+                self.graphics,
+                utf16.as_ptr(),
+                utf16.len() as i32,
+                font,
+                &layout,
+                self.format,
+                &mut bounds,
+                null_mut(),
+                null_mut(),
+            )
+        };
+        // Measuring leaves the rendering settings of the graphics object
+        // changed behind our back, so put them back before anything is drawn.
+        unsafe {
+            GdipSetTextRenderingHint(self.graphics, TextRenderingHintAntiAliasGridFit);
+            GdipSetSmoothingMode(self.graphics, SmoothingModeAntiAlias);
+        }
+        if measured == 0 {
+            bounds.Width
+        } else {
+            0.
+        }
+    }
+
+    /// The largest size in `12..=size` at which `text` fits `width`, so a
+    /// value that grew longer than its box shrinks instead of losing its end.
+    pub fn fitting_size(&mut self, text: &str, size: u8, bold: bool, width: f32) -> u8 {
+        let mut fitting = size;
+        while fitting > 12 && self.text_width(text, fitting, bold) > width {
+            fitting -= 1;
+        }
+        fitting
+    }
+
+    pub fn text(
+        &mut self,
+        area: Area,
+        text: &str,
+        size: u8,
+        bold: bool,
+        color: Color,
+        align: Align,
+    ) {
+        if text.is_empty() || area.w <= 0. || area.h <= 0. {
+            return;
+        }
+        let font = self.font(size, bold);
         let text = text.encode_utf16().collect::<Vec<_>>();
         unsafe {
             GdipSetSolidFillColor(self.brush, color);

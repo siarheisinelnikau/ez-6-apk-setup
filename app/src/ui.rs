@@ -108,6 +108,8 @@ pub enum Action {
     Prefix,
     OpenProgress,
     OpenCode,
+    /// Copy one of the three offered engineering menu codes.
+    CopyPin(usize),
     DialogClose,
     ProgressResult(Outcome),
     ProgressNext,
@@ -316,6 +318,8 @@ pub struct View<'a> {
     pub pins: &'a pin::Pins,
     pub password: &'a str,
     pub prefix: &'a str,
+    /// Which of the three offered codes is on the clipboard right now.
+    pub copied_pin: Option<usize>,
     pub settings_saved: bool,
     pub device: &'a Device,
     pub removal: &'a crate::removal::State,
@@ -704,30 +708,46 @@ impl Draw<'_> {
                 Center,
             );
             let area = A::new(x, PIN_CARD.y + 70., code_width, 42.);
+            let copied = view.copied_pin == Some(index);
+            let hovered = vin_ready && self.hot == Some(Action::CopyPin(index));
             self.canvas.panel(
                 area,
                 7.,
-                if today { p.accent_panel } else { p.window },
-                Some(if today {
+                if copied || today {
+                    p.accent_panel
+                } else {
+                    p.window
+                },
+                Some(if copied {
+                    p.accent
+                } else if today || hovered {
                     blend(p.accent, p.outline, 92)
                 } else {
                     p.outline
                 }),
             );
+            let shown = if vin_ready { value.as_str() } else { "—" };
+            // A twelve character code of a newer firmware is twice as wide as
+            // the eight character one this box was laid out for, so the code
+            // shrinks until it fits instead of losing its end to an ellipsis.
+            let size = self.canvas.fitting_size(shown, 21, true, area.w - 16.);
             self.text(
                 area,
-                if vin_ready { value.as_str() } else { "—" },
-                21,
+                shown,
+                size,
                 true,
                 if !vin_ready {
                     p.muted
-                } else if today {
+                } else if today || copied {
                     p.accent
                 } else {
                     p.text
                 },
                 Center,
             );
+            if vin_ready {
+                self.hit(Action::CopyPin(index), area);
+            }
         }
     }
 

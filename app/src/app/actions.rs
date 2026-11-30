@@ -40,6 +40,7 @@ impl App {
             Action::Close => return self.close(),
             Action::ScrollLogs(delta) => return self.scroll_logs(delta),
             Action::CopyLogs => return self.copy_logs(write_clipboard_text),
+            Action::CopyPin(index) => return self.copy_pin(index, write_clipboard_text),
             Action::ClearLogs => {
                 if !self.logs.is_empty() {
                     self.show_clear_confirmation(true);
