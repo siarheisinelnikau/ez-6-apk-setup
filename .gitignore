@@ -20,12 +20,11 @@
 
 # Bundled installer helper (the dex is built from docs/InstallHelper.java)
 !/app/Assets/helper/InstallHelper.dex
-!/app/Assets/helper/ez6_payload.txt
-!/app/Assets/helper/ez6_unlock.sh
 
 # Build artifacts and local tooling
 target/
 dist/
+/archive/
 /app/bin/
 /app/Assets/adb/
 *.exe
