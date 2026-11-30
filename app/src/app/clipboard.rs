@@ -34,6 +34,10 @@ pub(super) fn write_clipboard_text(window: HWND, text: &str) -> ClipboardWrite {
         return ClipboardWrite::Failed;
     }
     let data = wide(&text.replace('\0', "\u{fffd}"));
+    // SAFETY: the block allocated below is `size_of_val(data)` bytes, so the
+    // copy of `data.len()` UTF-16 units stays inside it. `SetClipboardData`
+    // takes the memory when it succeeds and leaves it ours when it fails,
+    // which is why each failure path frees exactly the handles it still owns.
     unsafe {
         // Keep diagnostic data out of Windows clipboard history and device sync.
         let exclude =
@@ -97,6 +101,8 @@ pub(super) fn clipboard_code(window: HWND, code_length: CodeLength) -> Option<St
             if data.is_null() {
                 return None;
             }
+            // SAFETY: the locked block holds at least `length` units, and the
+            // slice is dropped before GlobalUnlock gives the block back.
             let data = std::slice::from_raw_parts(data, length);
             let text = data
                 .iter()

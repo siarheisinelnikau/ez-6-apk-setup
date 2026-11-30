@@ -155,6 +155,10 @@ fn read_metadata(file: impl Read + Seek) -> Result<Metadata> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #![expect(
+        clippy::unwrap_used,
+        reason = "a test reports a problem by panicking, and unwrap is the shortest way to say which assertion failed"
+    )]
     use super::*;
     use std::io::{Cursor, Write};
     use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};

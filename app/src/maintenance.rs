@@ -459,6 +459,10 @@ impl Progress {
 
 #[cfg(test)]
 mod tests {
+    #![expect(
+        clippy::unwrap_used,
+        reason = "a test reports a problem by panicking, and unwrap is the shortest way to say which assertion failed"
+    )]
     use super::*;
 
     #[test]

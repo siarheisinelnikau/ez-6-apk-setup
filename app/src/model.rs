@@ -180,6 +180,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         fs::rename(&temp, path)
     })();
     if result.is_err() {
+        // Cleaning up after a failed save must not hide the failure itself.
         let _ = fs::remove_file(&temp);
     }
     result
@@ -209,6 +210,10 @@ pub fn format_size(size: u64, language: Language) -> String {
 
 #[cfg(test)]
 mod tests {
+    #![expect(
+        clippy::unwrap_used,
+        reason = "a test reports a problem by panicking, and unwrap is the shortest way to say which assertion failed"
+    )]
     use super::*;
 
     #[test]

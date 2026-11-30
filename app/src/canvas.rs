@@ -1,6 +1,5 @@
 // Drawing primitives on top of GDI+. The mechanics were ported from the
 // Desktop Radio project (GPLv3) and trimmed to what the installer needs.
-#![allow(unsafe_op_in_unsafe_fn)]
 
 use anyhow::{bail, ensure, Result};
 use std::{
@@ -79,6 +78,9 @@ impl GdiPlus {
             GdiplusVersion: 1,
             ..Default::default()
         };
+        // SAFETY: GdiplusStartup needs a version 1 input block and a place for
+        // the token; the token is kept so that Drop can shut GDI+ down only
+        // after every Canvas that drew with it has been dropped.
         ensure!(
             unsafe { GdiplusStartup(&mut token, &options, null_mut()) } == 0,
             "Start GDI+"
@@ -89,6 +91,8 @@ impl GdiPlus {
 
 impl Drop for GdiPlus {
     fn drop(&mut self) {
+        // SAFETY: the token came from a successful GdiplusStartup, and the
+        // guard is held by the window, so nothing draws after this.
         unsafe { GdiplusShutdown(self.0) };
     }
 }
@@ -393,6 +397,9 @@ impl Canvas {
             path: null_mut(),
             scale,
         };
+        // SAFETY: every call below writes a fresh handle into a field that is
+        // still null. Should one of them fail, the handles already created are
+        // closed by Drop as `canvas` unwinds out of the error path.
         unsafe {
             ensure!(
                 GdipCreateFromHDC(dc, &mut canvas.graphics) == 0,
@@ -685,6 +692,8 @@ impl Canvas {
         if text.is_empty() {
             return 0.;
         }
+        // SAFETY: the font is owned by the cache and lives as long as the
+        // canvas does, and the measured string outlives the call.
         let font = self.font(size, bold);
         let utf16 = text.encode_utf16().collect::<Vec<_>>();
         // A layout box far wider than the window: the string stays on one
@@ -772,6 +781,9 @@ impl Canvas {
 
 impl Drop for Canvas {
     fn drop(&mut self) {
+        // SAFETY: GDI+ wants the objects made from a graphics context gone
+        // first, and the fonts reference the family, so they are deleted in
+        // that order and the graphics object goes last.
         unsafe {
             for (_, font) in self.fonts.drain() {
                 if !font.is_null() {

@@ -5,6 +5,8 @@ use super::*;
 impl App {
     pub(super) fn paint(&mut self) {
         let mut presented_splash = false;
+        // SAFETY: BeginPaint and EndPaint are paired on every path that gets a
+        // device context, and nothing draws with it after EndPaint.
         unsafe {
             let mut paint = PAINTSTRUCT::default();
             let dc = BeginPaint(self.window, &mut paint);
@@ -53,6 +55,8 @@ impl App {
             if self.startup_reveal.is_some() {
                 self.stop_motion();
             }
+            // Without a surface there is nothing to draw into; the next paint
+            // asks again, and the window simply waits for one that works.
             self.surface = Surface::new(width, height).ok();
             if self.startup && self.startup_art.is_none() {
                 match StartupArt::load() {

@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "a build script has no caller to hand a missing asset to"
+)]
 const APP_ICON: &str = "Assets/MazdaEZ6Installer-NightProfile.ico";
 
 fn main() {
