@@ -463,7 +463,9 @@ fn run_message_loop(mut app: App) -> Result<()> {
 }
 
 /// One installation stage, executed in a worker thread. Every command and
-/// every head unit response goes into the log.
+/// every head unit response goes into the log. `true` reports that the stage
+/// had nothing left to do because the head unit is already where it should
+/// be — only the installer check is allowed to say so.
 fn install_stage(
     adb: &adb::Adb,
     serial: &str,
@@ -490,6 +492,12 @@ fn install_stage(
             Ok(false)
         }
         TRANSFER => {
+            // The stage would otherwise report success without the head unit
+            // ever seeing a byte, because there was nothing to hand it.
+            ensure!(
+                !work.is_empty(),
+                "The version comparison left no APK to transfer"
+            );
             for (path, package, _) in work {
                 ensure!(
                     !cancelled.load(Ordering::Relaxed),
@@ -500,6 +508,10 @@ fn install_stage(
             Ok(false)
         }
         INSTALL => {
+            ensure!(
+                !work.is_empty(),
+                "The version comparison left no APK to install"
+            );
             for (_, package, version_code) in work {
                 ensure!(
                     !cancelled.load(Ordering::Relaxed),
@@ -518,7 +530,7 @@ fn install_stage(
             }
             Ok(false)
         }
-        _ => Ok(true),
+        other => bail!("Step {other} has no installation stage to run"),
     }
 }
 
@@ -1648,7 +1660,11 @@ impl App {
         if !changed {
             return;
         }
-        self.log_text("Install stage finished.", "Этап установки завершён.");
+        // A failed stage has just been explained by the line above; claiming it
+        // finished as well would only muddy the log.
+        if outcome != Outcome::Failure {
+            self.log_text("Install stage finished.", "Этап установки завершён.");
+        }
         self.maintenance.live.advance();
         self.reset_dialog_hits();
         self.start_motion(Motion::Step { from });
@@ -3841,5 +3857,159 @@ mod tests {
             .iter()
             .any(|hit| hit.action == Action::CheckProgressAdb));
         Ok(())
+    }
+
+    /// Walks the live workflow to `step` the way the finished checks and the
+    /// user clicking "Next step" would.
+    fn advance_live(app: &mut App, step: usize) {
+        while app.maintenance.live.current() != Some(step) {
+            if app.maintenance.live.outcome() == Outcome::Pending {
+                app.maintenance.live.mark(Outcome::Success);
+            }
+            app.maintenance.live.advance();
+        }
+    }
+
+    fn sample_apk() -> (PathBuf, String, Option<u64>) {
+        (
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"),
+            "com.example.sample".to_owned(),
+            Some(7_u64),
+        )
+    }
+
+    #[test]
+    fn the_install_stage_hands_the_apk_to_the_helper_on_the_head_unit() -> Result<()> {
+        let head = adb::fake::Head::answering("session=17\ncommitted=17\n")?;
+        let work = vec![sample_apk()];
+        let mut lines = Vec::new();
+        let already_ready = install_stage(
+            &head.adb(),
+            "SERIAL",
+            "",
+            INSTALL,
+            &work,
+            &AtomicBool::new(false),
+            &mut |entry| lines.push(entry),
+        )?;
+        assert!(
+            !already_ready,
+            "the helper installed the package, it was not already there"
+        );
+        // `cmd.exe` re-quotes arguments holding an `=`, so compare unquoted.
+        let calls = head.calls().replace('"', "");
+        assert!(
+            calls.contains(
+                "app_process /system/bin InstallHelper /data/local/tmp/com.example.sample.apk com.example.sample 7"
+            ),
+            "{calls}"
+        );
+        assert!(
+            calls.contains("rm -f /data/local/tmp/com.example.sample.apk"),
+            "{calls}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "< com.example.sample: committed session 17"),
+            "{lines:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_install_stage_fails_when_the_head_unit_rejects_the_package() -> Result<()> {
+        let head = adb::fake::Head::answering(
+            "session=17\nfailed=com.example.sample 7 is not installed\n",
+        )?;
+        let work = vec![sample_apk()];
+        let error = install_stage(
+            &head.adb(),
+            "SERIAL",
+            "",
+            INSTALL,
+            &work,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .err()
+        .context("a package the firmware rejects must not pass the stage")?;
+        assert!(format!("{error:#}").contains("is not installed"));
+        // The transferred copy stays on the head unit for the next attempt.
+        assert!(!head.calls().contains("rm -f"), "{}", head.calls());
+        Ok(())
+    }
+
+    #[test]
+    fn an_install_stage_with_nothing_to_do_says_so_instead_of_passing() -> Result<()> {
+        let head = adb::fake::Head::answering("")?;
+        for step in [TRANSFER, INSTALL] {
+            let error = install_stage(
+                &head.adb(),
+                "SERIAL",
+                "",
+                step,
+                &[],
+                &AtomicBool::new(false),
+                &mut |_| {},
+            )
+            .err()
+            .context("an empty work list must not look like a finished stage")?;
+            assert!(format!("{error:#}").contains("no APK"), "{error:#}");
+        }
+        // A step the stage does not implement cannot report that the head unit
+        // is already where it should be; that answer belongs to one step only.
+        let error = install_stage(
+            &head.adb(),
+            "SERIAL",
+            "",
+            APP_CHECK,
+            &[],
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .err()
+        .context("a step without a stage must not report a result")?;
+        assert!(
+            format!("{error:#}").contains("no installation stage"),
+            "{error:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_committed_install_moves_the_workflow_to_the_version_check() {
+        let mut app = with_saved_vin();
+        advance_live(&mut app, INSTALL);
+        app.maintenance.install = Some(PackageRequest::new(1, INSTALL));
+        app.apply(Event::InstallStage {
+            request: 1,
+            step: INSTALL,
+            result: Ok(false),
+        });
+        assert_eq!(app.maintenance.live.status(INSTALL), Outcome::Success);
+        assert_eq!(app.maintenance.live.current(), Some(APP_CHECK));
+    }
+
+    #[test]
+    fn a_rejected_install_stops_the_workflow_without_claiming_success() {
+        let mut app = with_saved_vin();
+        advance_live(&mut app, INSTALL);
+        app.maintenance.install = Some(PackageRequest::new(1, INSTALL));
+        app.apply(Event::InstallStage {
+            request: 1,
+            step: INSTALL,
+            result: Err("com.example.sample 7 is not installed".to_owned()),
+        });
+        assert_eq!(app.maintenance.live.status(INSTALL), Outcome::Failure);
+        assert_eq!(app.maintenance.live.current(), Some(INSTALL));
+        assert!(app
+            .logs
+            .iter()
+            .any(|line| line.contains("Install stage failed")));
+        assert!(!app
+            .logs
+            .iter()
+            .any(|line| line.contains("Install stage finished")));
     }
 }
