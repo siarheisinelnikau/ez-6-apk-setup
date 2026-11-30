@@ -1,0 +1,261 @@
+use super::{Action, App, Device, Event, Page};
+use crate::{
+    removal::{self, Notice, Phase, Stage},
+    ui,
+};
+use std::os::windows::ffi::OsStrExt;
+use std::ptr::null;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+
+impl App {
+    pub(super) fn refresh_removal(&mut self) {
+        if !matches!(self.removal.phase, Phase::Idle) || self.scanning || self.demo_only {
+            return;
+        }
+        self.removal.clear_inventory();
+        self.removal.notice = None;
+        self.reset_dialog_hits();
+        let (Some(adb), Device::Ready(serial)) = (self.adb.clone(), &self.device) else {
+            self.refresh_devices();
+            self.mark_dirty();
+            return;
+        };
+        let serial = serial.clone();
+        let sender = self.sender.clone();
+        self.removal.phase = Phase::Loading;
+        self.mark_dirty();
+        std::thread::spawn(move || {
+            let result = removal::inventory(&adb, &serial, &mut |line| sender.log(line))
+                .map_err(|error| format!("{error:#}"));
+            sender.send(Event::RemovalInventory(result));
+        });
+    }
+
+    pub(super) fn receive_removal_inventory(&mut self, result: Result<removal::Inventory, String>) {
+        if !matches!(self.removal.phase, Phase::Loading) {
+            return;
+        }
+        self.removal.phase = Phase::Idle;
+        match result {
+            Ok(data) if matches!(&self.device, Device::Ready(serial) if *serial == data.target.serial) =>
+            {
+                self.log(format!("< {} third-party packages", data.packages.len()));
+                self.removal.inventory = Some(data);
+            }
+            Ok(_) => self.removal.notice = Some(Notice::LoadFailed),
+            Err(error) => {
+                self.removal.notice = Some(Notice::LoadFailed);
+                self.log(format!("< Could not read applications: {error}"));
+            }
+        }
+        self.mark_dirty();
+    }
+
+    pub(super) fn removal_device_scanned(&mut self) {
+        if matches!(self.removal.phase, Phase::Running { .. } | Phase::Loading) {
+            return;
+        }
+        if self.removal.inventory.as_ref().is_some_and(
+            |data| !matches!(&self.device, Device::Ready(serial) if serial == &data.target.serial),
+        ) {
+            self.removal.clear_inventory();
+            self.removal.phase = Phase::Idle;
+            self.reset_dialog_hits();
+        }
+        if self.page == Page::Installed
+            && self.removal.inventory.is_none()
+            && matches!(self.device, Device::Ready(_))
+        {
+            self.refresh_removal();
+        }
+    }
+
+    pub(super) fn removal_action(&mut self, action: Action) {
+        if self.page != Page::Installed {
+            return;
+        }
+        match action {
+            Action::InstalledRefresh => self.refresh_removal(),
+            Action::InstalledSelect(index)
+                if matches!(self.removal.phase, Phase::Idle)
+                    && index < self.removal.packages().len() =>
+            {
+                if !self.removal.selected.remove(&index) {
+                    self.removal.selected.insert(index);
+                }
+                self.mark_dirty();
+            }
+            Action::InstalledBackup if matches!(self.removal.phase, Phase::Idle) => {
+                self.removal.backup = !self.removal.backup;
+                self.mark_dirty();
+            }
+            Action::InstalledRemove if self.can_confirm_removal() => {
+                self.removal.phase = Phase::Confirming;
+                self.reset_dialog_hits();
+                self.focus = Some(Action::InstalledCancel);
+                self.mark_dirty();
+            }
+            Action::InstalledConfirm if matches!(self.removal.phase, Phase::Confirming) => {
+                self.begin_removal();
+            }
+            Action::InstalledCancel if matches!(self.removal.phase, Phase::Confirming) => {
+                self.removal.phase = Phase::Idle;
+                self.reset_dialog_hits();
+                self.focus = Some(Action::InstalledRemove);
+                self.mark_dirty();
+            }
+            Action::InstalledCancel => {
+                self.cancel_removal();
+            }
+            Action::InstalledShowBackups => self.open_backups(),
+            Action::ScrollInstalled(delta) => self.scroll_installed(delta),
+            _ => {}
+        }
+    }
+
+    fn can_confirm_removal(&self) -> bool {
+        matches!(self.removal.phase, Phase::Idle)
+            && self.adb.is_some()
+            && !matches!(self.update, ui::UpdateDisplay::Downloading(_) | ui::UpdateDisplay::Restarting)
+            && self.removal.inventory.as_ref().is_some_and(|data| {
+                matches!(&self.device, Device::Ready(serial) if serial == &data.target.serial)
+            })
+            && !self.scanning
+            && !self.removal.selected.is_empty()
+    }
+
+    fn begin_removal(&mut self) {
+        self.removal.phase = Phase::Idle;
+        if !self.can_confirm_removal() {
+            self.mark_dirty();
+            return;
+        }
+        let (Some(adb), Some(data)) = (self.adb.clone(), &self.removal.inventory) else {
+            return;
+        };
+        let target = data.target.clone();
+        let selected: Vec<_> = self
+            .removal
+            .selected
+            .iter()
+            .filter_map(|&index| data.packages.get(index).cloned())
+            .collect();
+        let backups = self.removal.backup.then(removal::backups_directory);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stage = if backups.is_some() {
+            Stage::BackingUp
+        } else {
+            Stage::Removing
+        };
+        self.removal.phase = Phase::Running {
+            cancel: Arc::clone(&cancel),
+            stage,
+            done: 0,
+            total: selected.len(),
+        };
+        self.removal.notice = None;
+        self.reset_package_steps();
+        self.reset_dialog_hits();
+        self.focus = Some(Action::InstalledCancel);
+        self.log(format!(
+            "> Remove {} packages · Android user {}",
+            selected.len(),
+            target.user
+        ));
+        let sender = self.sender.clone();
+        std::thread::spawn(move || {
+            let result = removal::run_batch(
+                &adb,
+                &target,
+                &selected,
+                backups.as_deref(),
+                &cancel,
+                |stage, done, total| sender.send(Event::RemovalProgress(stage, done, total)),
+                |line| sender.log(line),
+            );
+            sender.send(Event::RemovalDone(result));
+        });
+        self.mark_dirty();
+    }
+
+    pub(super) fn cancel_removal(&mut self) -> bool {
+        if let Phase::Running { cancel, .. } = &self.removal.phase {
+            if !cancel.swap(true, Ordering::Relaxed) {
+                self.log_text(
+                    "> Stop after the current operation",
+                    "> Остановить после текущей операции",
+                );
+                self.mark_dirty();
+            }
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn finish_removal(&mut self, result: removal::Batch) {
+        self.removal.phase = Phase::Idle;
+        self.removal.selected.clear();
+        self.removal.top = 0;
+        self.removal.inventory = result.inventory.filter(
+            |data| matches!(&self.device, Device::Ready(serial) if serial == &data.target.serial),
+        );
+        self.removal.notice = Some(Notice::Finished {
+            removed: result.removed,
+            total: result.total,
+            failed: result.error.is_some(),
+            cancelled: result.cancelled,
+        });
+        if let Some(folder) = result.backup {
+            self.log(format!("< Backup folder: {}", folder.display()));
+        }
+        self.log(format!(
+            "< Removed {} of {} selected packages",
+            result.removed, result.total
+        ));
+        self.reset_dialog_hits();
+        self.mark_dirty();
+    }
+
+    pub(super) fn scroll_installed(&mut self, delta: i32) {
+        let last = self
+            .removal
+            .packages()
+            .len()
+            .saturating_sub(ui::INSTALLED_VISIBLE);
+        let next = self
+            .removal
+            .top
+            .saturating_add_signed(delta as isize)
+            .min(last);
+        if next != self.removal.top {
+            self.removal.top = next;
+            self.mark_dirty();
+        }
+    }
+
+    fn open_backups(&mut self) {
+        let path = removal::backups_directory();
+        let opened = path.is_absolute() && path.is_dir() && {
+            let directory: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+            unsafe {
+                ShellExecuteW(
+                    self.window,
+                    null(),
+                    directory.as_ptr(),
+                    null(),
+                    null(),
+                    SW_SHOWNORMAL,
+                ) as isize
+                    > 32
+            }
+        };
+        if !opened {
+            self.removal.notice = Some(Notice::OpenFolderFailed);
+            self.mark_dirty();
+        }
+    }
+}

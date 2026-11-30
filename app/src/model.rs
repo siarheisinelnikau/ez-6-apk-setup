@@ -1,0 +1,226 @@
+use crate::appearance::{Language, Theme};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Device {
+    Checking,
+    Unavailable,
+    ScanFailed,
+    Disconnected,
+    Multiple,
+    Unauthorized,
+    Offline,
+    Ready(String),
+}
+
+pub enum Event {
+    Log(String),
+    AdbClientChecked(Option<crate::adb::Adb>),
+    DeviceScan(Result<Device, String>),
+    DeviceSettings(Result<(), String>),
+    ApkFiles(Vec<crate::apk::Apk>),
+    PackageVersions {
+        request: u64,
+        result: Result<std::collections::BTreeMap<String, u64>, String>,
+    },
+    RemovalInventory(Result<crate::removal::Inventory, String>),
+    RemovalProgress(crate::removal::Stage, usize, usize),
+    RemovalDone(crate::removal::Batch),
+    InstallStage {
+        request: u64,
+        step: usize,
+        /// `true` when the stage finished and the next one may run; for the
+        /// installer check it also means the installer is already ready and
+        /// the preparation stages can be skipped.
+        result: Result<bool, String>,
+    },
+    UpdateReady(Result<crate::updates::Check, String>),
+    UpdateProgress(u8),
+    UpdateDone(Result<(), String>),
+}
+
+#[derive(Clone, Copy)]
+pub enum DeviceNotice {
+    ConnectOne,
+    SettingsOpened,
+    SettingsFailed,
+}
+
+#[derive(Clone, Copy)]
+pub enum ApkNotice {
+    PickerFailed,
+    Imported { added: usize, skipped: usize },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CodeLength {
+    Six,
+    #[default]
+    Eight,
+    Twelve,
+    Any,
+}
+
+impl CodeLength {
+    pub const MAX: usize = 32;
+
+    pub fn exact(self) -> Option<usize> {
+        match self {
+            Self::Six => Some(6),
+            Self::Eight => Some(8),
+            Self::Twelve => Some(12),
+            Self::Any => None,
+        }
+    }
+}
+
+pub fn data_dir() -> PathBuf {
+    let base = std::env::var("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."));
+    base.join("MazdaEZ6Installer")
+}
+
+// User preferences.
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct Settings {
+    #[serde(default)]
+    pub vin: String,
+    #[serde(default = "default_password")]
+    pub password: String,
+    #[serde(default = "enabled")]
+    pub check_on_startup: bool,
+    #[serde(default = "legacy_language")]
+    pub language: Language,
+    #[serde(default)]
+    pub theme: Theme,
+    #[serde(default)]
+    pub code_length: CodeLength,
+}
+
+fn enabled() -> bool {
+    true
+}
+
+fn default_password() -> String {
+    "*2@#Shell".to_owned()
+}
+
+fn legacy_language() -> Language {
+    Language::Russian
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            vin: String::new(),
+            password: default_password(),
+            check_on_startup: true,
+            language: Language::English,
+            theme: Theme::Graphite,
+            code_length: CodeLength::Eight,
+        }
+    }
+}
+
+pub fn settings_path() -> PathBuf {
+    data_dir().join("settings.json")
+}
+
+pub fn load_settings() -> anyhow::Result<Option<Settings>> {
+    match fs::read(settings_path()) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub fn save_settings(settings: &Settings) -> anyhow::Result<()> {
+    fs::create_dir_all(data_dir())?;
+    let mut bytes = serde_json::to_vec_pretty(settings)?;
+    bytes.push(b'\n');
+    write_atomic(&settings_path(), &bytes)?;
+    Ok(())
+}
+
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_WRITE: AtomicU64 = AtomicU64::new(0);
+    let temp = path.with_file_name(format!(
+        ".mazda-write-{}-{}.tmp",
+        std::process::id(),
+        NEXT_WRITE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temp)?;
+    let result = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+pub fn format_size(size: u64, language: Language) -> String {
+    let size = size as f64;
+    if size >= 1024. * 1024. * 1024. {
+        format!(
+            "{:.1} {}",
+            size / (1024. * 1024. * 1024.),
+            language.text("GB", "ГБ")
+        )
+    } else if size >= 1024. * 1024. {
+        format!(
+            "{:.1} {}",
+            size / (1024. * 1024.),
+            language.text("MB", "МБ")
+        )
+    } else {
+        format!("{:.0} {}", size / 1024., language.text("KB", "КБ"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_settings_use_defaults_for_missing_keys() {
+        let settings: Settings = serde_json::from_str(r#"{"vin":"0050"}"#).unwrap();
+        assert_eq!(settings.vin, "0050");
+        assert!(settings.check_on_startup);
+        assert_eq!(settings.language, Language::Russian);
+        assert_eq!(settings.theme, Theme::Graphite);
+        assert_eq!(settings.code_length, CodeLength::Eight);
+        assert_eq!(Settings::default().language, Language::English);
+
+        let settings: Settings = serde_json::from_str(r#"{"check_on_startup":false}"#).unwrap();
+        assert!(!settings.check_on_startup);
+    }
+
+    #[test]
+    fn appearance_and_code_length_round_trip() {
+        let settings = Settings {
+            language: Language::Russian,
+            theme: Theme::Amber,
+            code_length: CodeLength::Twelve,
+            ..Settings::default()
+        };
+        let stored = serde_json::to_vec(&settings).unwrap();
+        let restored: Settings = serde_json::from_slice(&stored).unwrap();
+        assert_eq!(restored.language, Language::Russian);
+        assert_eq!(restored.theme, Theme::Amber);
+        assert_eq!(restored.code_length.exact(), Some(12));
+    }
+}
