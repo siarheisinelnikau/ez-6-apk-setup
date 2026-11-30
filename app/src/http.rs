@@ -15,6 +15,8 @@ pub fn wide(text: &str) -> Vec<u16> {
 struct Handle(usize);
 
 impl Handle {
+    /// Takes ownership of a WinHTTP handle: from here it is closed once, by
+    /// Drop, and never used afterwards.
     fn new(value: *mut c_void) -> Result<Self> {
         if value.is_null() {
             return Err(io::Error::last_os_error().into());
@@ -29,6 +31,8 @@ impl Handle {
 
 impl Drop for Handle {
     fn drop(&mut self) {
+        // SAFETY: the handle was returned to us by a WinHTTP call and `Handle`
+        // is its only owner, so closing it here cannot close it twice.
         unsafe {
             WinHttpCloseHandle(self.as_ptr());
         }

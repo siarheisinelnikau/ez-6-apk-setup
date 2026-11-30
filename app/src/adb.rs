@@ -172,6 +172,8 @@ impl Adb {
                     std::thread::sleep(Duration::from_millis(30));
                 }
                 result => {
+                    // The command already failed and the timeout is what the
+                    // user is told about; a kill that fails has nothing to add.
                     let _ = child.kill();
                     let _ = child.wait();
                     result?;
@@ -226,6 +228,8 @@ impl Adb {
             .context("Start adb shell")?;
         if let Some(mut stdin) = child.stdin.take() {
             if !password.is_empty() {
+                // A stdin that refuses the password shows up as a shell that
+                // never authenticated, which is reported from the output.
                 let _ = writeln!(stdin, "{password}");
             }
         }
@@ -237,6 +241,8 @@ impl Adb {
                     std::thread::sleep(Duration::from_millis(30));
                 }
                 result => {
+                    // See the timeout above: the shell is already lost, and a
+                    // kill that fails cannot change that.
                     let _ = child.kill();
                     let _ = child.wait();
                     result?;
@@ -468,6 +474,8 @@ impl Adb {
             );
             Ok(())
         })();
+        // The upload result is already in hand; a leftover temporary file is
+        // not worth failing an installation that worked.
         let _ = fs::remove_file(&local);
         result
     }
@@ -810,6 +818,9 @@ pub(crate) mod fake {
 
 #[cfg(test)]
 mod tests {
+    #![expect(clippy::unwrap_used,
+// a test reports a problem by panicking, and unwrap is the shortest way to say which assertion failed
+)]
     use super::*;
 
     #[test]

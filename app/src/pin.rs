@@ -74,6 +74,10 @@ pub fn pins(date: Date, prefix: &str, vin4: u16, length: usize) -> Pins {
 
 #[cfg(test)]
 mod tests {
+    #![expect(
+        clippy::unwrap_used,
+        reason = "a test reports a problem by panicking, and unwrap is the shortest way to say which assertion failed"
+    )]
     use super::*;
     use time::Month::{December, November};
 
@@ -139,19 +143,5 @@ mod tests {
         let day = date(2026, November, 30);
         let long = code_for("C385", 1962, day, 12);
         assert_eq!(code_for("C385", 1962, day, 8), &long[..8]);
-    }
-}
-
-#[test]
-fn zz_print_codes() {
-    use time::Month::{December, November};
-    for (m, d) in [(November, 30u8), (December, 1), (December, 2)] {
-        let day = Date::from_calendar_date(2026, m, d).unwrap();
-        println!(
-            "2026-{:02}-{:02} -> {}",
-            u8::from(m),
-            d,
-            code_for("", 1962, day, 8)
-        );
     }
 }

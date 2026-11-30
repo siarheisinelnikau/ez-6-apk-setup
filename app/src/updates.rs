@@ -298,6 +298,7 @@ pub fn download(release: &Release, progress: impl Fn(u8)) -> Result<()> {
         Ok(())
     })();
     if result.is_err() {
+        // Cleaning up after a failed verification must not hide that failure.
         let _ = fs::remove_file(staged);
         let _ = fs::remove_file(helper);
     }
@@ -367,11 +368,14 @@ pub fn apply(installed: &Path, key: &str, pid: u32, hash: &str) -> Result<()> {
             .arg(key)
             .spawn()
             .context("Start the new version")?;
+        // The new version is running, so the copy of the old one has no
+        // further use and no way to complain about being deleted.
         let _ = fs::remove_file(&backup);
         Ok(())
     })();
     if let Err(error) = result {
         let restore = restore_backup(installed, &backup);
+        // The staged download is not what the user is being told about now.
         let _ = fs::remove_file(staged);
         restore.with_context(|| {
             format!(
@@ -413,6 +417,7 @@ pub fn cleanup(key: &str) {
             if !filename.exists() || fs::remove_file(&filename).is_ok() {
                 if let Some(files) = session_files {
                     for path in files.into_iter().flatten() {
+                        // A detached cleanup thread has nobody to report to.
                         let _ = fs::remove_file(path);
                     }
                 }
@@ -475,6 +480,10 @@ fn replace(original: &Path, pending: &Path, backup: Option<&Path>) -> Result<()>
 
 #[cfg(test)]
 mod tests {
+    #![expect(
+        clippy::unwrap_used,
+        reason = "a test reports a problem by panicking, and unwrap is the shortest way to say which assertion failed"
+    )]
     use super::*;
 
     #[test]
