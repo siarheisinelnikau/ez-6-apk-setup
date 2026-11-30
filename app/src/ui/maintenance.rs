@@ -3,6 +3,10 @@
 
 use super::*;
 
+/// How wide the column of step rows is; the detail panel takes the rest of the
+/// dialog.
+const STEP_LIST_WIDTH: f32 = 224.;
+
 impl Draw<'_> {
     pub(super) fn service_code_overlay(
         &mut self,
@@ -47,20 +51,13 @@ impl Draw<'_> {
         let ProgressView {
             state: progress,
             demo,
-            checking,
-            installing,
-            checked_device,
             inspected_step: inspected,
-            check_cancelled,
-            package_checking,
-            package_report,
             ..
         } = view;
         let p = self.palette;
         let x = area.x + 22.;
         let y = area.y;
         let width = area.w - 44.;
-        let list_width = 224.;
         let title = if demo {
             self.t("Maintenance demo", "Демо обслуживания")
         } else {
@@ -129,7 +126,7 @@ impl Draw<'_> {
             let row = A::new(
                 x,
                 y + 107. + (step_index - start) as f32 * 53.,
-                list_width,
+                STEP_LIST_WIDTH,
                 47.,
             );
             let active = progress.current() == Some(step_index);
@@ -186,7 +183,7 @@ impl Draw<'_> {
                 14,
             );
             self.button(
-                A::new(x + list_width - 36., y + 427., 36., 31.),
+                A::new(x + STEP_LIST_WIDTH - 36., y + 427., 36., 31.),
                 Action::ProgressInspect(forward.min(STEPS.len() - 1)),
                 "→",
                 false,
@@ -194,7 +191,7 @@ impl Draw<'_> {
                 14,
             );
             self.text(
-                A::new(x + 47., y + 427., list_width - 94., 31.),
+                A::new(x + 47., y + 427., STEP_LIST_WIDTH - 94., 31.),
                 &format!(
                     "{} / {}",
                     start / PROGRESS_ROWS + 1,
@@ -207,10 +204,41 @@ impl Draw<'_> {
             );
         }
 
+        // What the selected step is for, how it ended, and what the workflow
+        // knows about the head unit at that moment.
+        self.maintenance_detail(x, y, width, index, view, motion);
+
+        // The buttons under the detail panel: what the workflow can be asked
+        // for next, given how the step that is on screen ended.
+        self.maintenance_buttons(area, x, y, view);
+    }
+
+    /// The panel beside the step list: the selected step, what it is for, how
+    /// it ended, and the details the workflow has about it.
+    fn maintenance_detail(
+        &mut self,
+        x: f32,
+        y: f32,
+        width: f32,
+        index: usize,
+        view: ProgressView<'_>,
+        motion: &ModalFrame,
+    ) {
+        let ProgressView {
+            state: progress,
+            demo,
+            checking,
+            checked_device,
+            check_cancelled,
+            package_checking,
+            package_report,
+            ..
+        } = view;
+        let p = self.palette;
         let detail = A::new(
-            x + list_width + 14.,
+            x + STEP_LIST_WIDTH + 14.,
             y + 107.,
-            width - list_width - 14.,
+            width - STEP_LIST_WIDTH - 14.,
             360.,
         );
         let step = &STEPS[index];
@@ -421,7 +449,19 @@ impl Draw<'_> {
                 );
             }
         }
-
+    }
+    /// The row of buttons at the bottom of the dialog, and the step navigation
+    /// under it. Which buttons exist depends on how the step on screen ended,
+    /// so the whole decision is kept in one place.
+    fn maintenance_buttons(&mut self, area: A, x: f32, y: f32, view: ProgressView<'_>) {
+        let ProgressView {
+            state: progress,
+            demo,
+            checking,
+            installing,
+            package_checking,
+            ..
+        } = view;
         let secondary = A::new(x, y + 490., 146., 42.);
         let primary = A::new(area.right() - 182., y + 490., 160., 42.);
         if progress.current().is_none() {
