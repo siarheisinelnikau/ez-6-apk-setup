@@ -1,7 +1,5 @@
-// Проверка и установка обновлений с GitHub Releases. Механика (проверка
-// контрольной суммы, архитектуры, подмена exe с бэкапом) перенесена из
-// Desktop Radio. Репозиторий задаётся константой ниже.
-use crate::model::data_dir;
+// GitHub Releases updater, based on the Windows updater in Desktop Radio.
+use crate::{http::Response, model::data_dir};
 use anyhow::{bail, ensure, Context, Result};
 use semver::Version;
 use serde::Deserialize;
@@ -27,6 +25,7 @@ const MAX_EXE: u64 = 100 * 1024 * 1024;
 #[derive(Clone)]
 pub struct Release {
     pub version: Version,
+    repository: &'static str,
     pub(crate) executable: Asset,
     pub(crate) checksum: Asset,
 }
@@ -41,9 +40,9 @@ struct ResponseRelease {
 
 #[derive(Clone, Deserialize)]
 pub(crate) struct Asset {
+    id: u64,
     name: String,
     size: u64,
-    browser_download_url: String,
 }
 
 pub enum Check {
@@ -71,15 +70,35 @@ pub fn check() -> Result<Check> {
             .is_some_and(|(owner, name)| valid_part(owner) && valid_part(name)),
         "Invalid MAZDA_EZ6_RELEASE_REPOSITORY (expected owner/repository)"
     );
-    let url = Url::parse(&format!(
-        "https://api.github.com/repos/{repository}/releases/latest"
-    ))?;
-    let response =
-        match crate::http::Response::open(&url, "Accept: application/vnd.github+json\r\n", 7000) {
-            Ok(response) => response,
-            Err(error) if error.to_string() == "HTTP 404" => return Ok(Check::NoRelease),
-            Err(error) => return Err(error),
+    let token = release_token()?;
+    let response = github(
+        repository,
+        "releases/latest",
+        "application/vnd.github+json",
+        token.as_deref(),
+        7_000,
+    )?;
+    if response.status == 404 {
+        let list = github(
+            repository,
+            "releases?per_page=1",
+            "application/vnd.github+json",
+            token.as_deref(),
+            7_000,
+        )?;
+        return match list.status {
+            200 => Ok(Check::NoRelease),
+            404 => bail!(
+                "GitHub release repository is unavailable. For a private repository, set MAZDA_EZ6_RELEASE_TOKEN with read access to Contents."
+            ),
+            status => bail!("GitHub could not list releases (HTTP {status})"),
         };
+    }
+    ensure!(
+        response.status == 200,
+        "GitHub could not check for releases (HTTP {})",
+        response.status
+    );
     let response: ResponseRelease = serde_json::from_slice(&response.collect(1024 * 1024)?)?;
     let version = Version::parse(response.tag_name.trim_start_matches('v'))?;
     if response.draft || response.prerelease || !version.pre.is_empty() {
@@ -107,52 +126,103 @@ pub fn check() -> Result<Check> {
     let Some(checksum) = response.assets.iter().find(|asset| asset.name == name) else {
         return Ok(Check::NoRelease);
     };
-    for asset in [executable, checksum] {
-        let url = Url::parse(&asset.browser_download_url)?;
-        ensure!(
-            url.scheme() == "https"
-                && url.host_str() == Some("github.com")
-                && url.path()
-                    == format!(
-                        "/{repository}/releases/download/{}/{}",
-                        response.tag_name, asset.name
-                    ),
-            "Release asset is outside the official repository"
-        );
-    }
     ensure!(
-        (1..=MAX_EXE).contains(&executable.size) && (64..=1024).contains(&checksum.size),
+        executable.id != 0
+            && checksum.id != 0
+            && (1..=MAX_EXE).contains(&executable.size)
+            && (64..=1024).contains(&checksum.size),
         "Invalid release asset size"
     );
     Ok(Check::New(Release {
         version,
+        repository,
         executable: executable.clone(),
         checksum: checksum.clone(),
     }))
 }
 
-fn open(asset: &Asset) -> Result<crate::http::Response> {
-    let url = Url::parse(&asset.browser_download_url)?;
-    let response = crate::http::Response::open(&url, "", 12_000)?;
-    let actual = response.effective_url(&url);
+fn release_token() -> Result<Option<String>> {
+    match std::env::var("MAZDA_EZ6_RELEASE_TOKEN") {
+        Ok(token) if token.is_empty() => Ok(None),
+        Ok(token)
+            if token
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') =>
+        {
+            Ok(Some(token))
+        }
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        _ => bail!("Invalid MAZDA_EZ6_RELEASE_TOKEN"),
+    }
+}
+
+fn github(
+    repository: &str,
+    path: &str,
+    accept: &str,
+    token: Option<&str>,
+    timeout_ms: i32,
+) -> Result<Response> {
+    let url = Url::parse(&format!("https://api.github.com/repos/{repository}/{path}"))?;
+    let mut headers = format!("Accept: {accept}\r\n");
+    if let Some(token) = token {
+        headers.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
+    let response = Response::open(&url, &headers, timeout_ms)?;
     ensure!(
-        actual.scheme() == "https"
-            && matches!(
-                actual.host_str(),
-                Some(
-                    "github.com"
-                        | "release-assets.githubusercontent.com"
-                        | "objects.githubusercontent.com"
-                )
-            ),
-        "Release asset redirected outside GitHub"
+        response.status != 401,
+        "GitHub rejected the update token. Check MAZDA_EZ6_RELEASE_TOKEN."
     );
+    Ok(response)
+}
+
+fn validate_asset_redirect(url: &Url) -> Result<()> {
+    ensure!(
+        url.scheme() == "https"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.port().is_none()
+            && matches!(
+                url.host_str(),
+                Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com")
+            ),
+        "Release asset redirected outside GitHub's download hosts"
+    );
+    Ok(())
+}
+
+fn open(repository: &str, asset: &Asset, token: Option<&str>) -> Result<Response> {
+    let mut response = github(
+        repository,
+        &format!("releases/assets/{}", asset.id),
+        "application/octet-stream",
+        token,
+        12_000,
+    )?;
+    for _ in 0..3 {
+        if response.status == 200 {
+            return Ok(response);
+        }
+        ensure!(
+            matches!(response.status, 301 | 302 | 303 | 307 | 308),
+            "GitHub could not download the release asset (HTTP {})",
+            response.status
+        );
+        // The signed CDN URL carries its own authorization.
+        let url = Url::parse(&response.redirect_location()?)
+            .map_err(|_| anyhow::anyhow!("Invalid release asset redirect"))?;
+        validate_asset_redirect(&url)?;
+        response = Response::open(&url, "", 12_000)?;
+    }
+    ensure!(response.status == 200, "Too many release asset redirects");
     Ok(response)
 }
 
 pub fn download(release: &Release, progress: impl Fn(u8)) -> Result<()> {
     let executable = std::env::current_exe()?;
-    let checksum_bytes = open(&release.checksum)?.collect(1024)?;
+    let token = release_token()?;
+    let checksum_bytes =
+        open(release.repository, &release.checksum, token.as_deref())?.collect(1024)?;
     let checksum = std::str::from_utf8(&checksum_bytes)?
         .split_whitespace()
         .next()
@@ -171,7 +241,7 @@ pub fn download(release: &Release, progress: impl Fn(u8)) -> Result<()> {
     let staged = sibling(&executable, &key, "pending")?;
     fs::create_dir_all(helper.parent().context("Invalid update helper path")?)?;
     let result = (|| -> Result<()> {
-        let mut input = open(&release.executable)?;
+        let mut input = open(release.repository, &release.executable, token.as_deref())?;
         let mut output = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -263,7 +333,6 @@ pub fn apply(installed: &Path, key: &str, pid: u32, hash: &str) -> Result<()> {
     );
     let staged = sibling(installed, key, "pending")?;
     let backup = sibling(installed, key, "backup")?;
-    let mut replaced = false;
     let result = (|| -> Result<()> {
         let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
         if !process.is_null() {
@@ -274,26 +343,43 @@ pub fn apply(installed: &Path, key: &str, pid: u32, hash: &str) -> Result<()> {
             ensure!(wait == WAIT_OBJECT_0, "Installer did not exit");
         }
         verify(&staged, hash)?;
-        replace(installed, &staged, Some(&backup))?;
-        replaced = true;
+        replace(installed, &staged, Some(&backup)).context("Replace the installed executable")?;
         Command::new(installed)
             .arg("--cleanup-update")
             .arg(key)
-            .spawn()?;
+            .spawn()
+            .context("Start the new version")?;
         let _ = fs::remove_file(&backup);
         Ok(())
     })();
-    if result.is_err() {
-        if replaced {
-            replace(installed, &backup, None)?;
-        }
+    if let Err(error) = result {
+        let restore = restore_backup(installed, &backup);
         let _ = fs::remove_file(staged);
-        let _ = Command::new(installed)
+        restore.with_context(|| {
+            format!(
+                "The update failed ({error:#}). Recover the previous executable at {}",
+                backup.display()
+            )
+        })?;
+        Command::new(installed)
             .arg("--update-failed")
             .arg(key)
-            .spawn();
+            .arg(format!("{error:#}"))
+            .spawn()
+            .with_context(|| format!("The update failed ({error:#}). Reopen the application."))?;
     }
-    result
+    Ok(())
+}
+
+fn restore_backup(installed: &Path, backup: &Path) -> Result<()> {
+    if backup.try_exists()? {
+        if installed.try_exists()? {
+            replace(installed, backup, None)?;
+        } else {
+            fs::rename(backup, installed)?;
+        }
+    }
+    Ok(())
 }
 
 pub fn cleanup(key: &str) {
@@ -359,4 +445,54 @@ fn replace(original: &Path, pending: &Path, backup: Option<&Path>) -> Result<()>
         bail!(std::io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn asset_download_redirects_are_limited_to_https_github_hosts() -> Result<()> {
+        for address in [
+            "https://release-assets.githubusercontent.com/asset?signature=fixture",
+            "https://objects.githubusercontent.com/asset",
+        ] {
+            validate_asset_redirect(&Url::parse(address)?)?;
+        }
+        for address in [
+            "http://objects.githubusercontent.com/asset",
+            "https://objects.githubusercontent.com.example.com/asset",
+            "https://objects.githubusercontent.com:8443/asset",
+            "https://someone@objects.githubusercontent.com/asset",
+            "https://api.github.com/asset",
+        ] {
+            assert!(validate_asset_redirect(&Url::parse(address)?).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rollback_restores_the_original_even_if_windows_moved_it_aside() -> Result<()> {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "ez6-update-rollback-{}-{stamp}",
+            std::process::id()
+        ));
+        fs::create_dir(&directory)?;
+        let installed = directory.join("installed.exe");
+        let backup = directory.join("backup.exe");
+        let result = (|| -> Result<()> {
+            fs::write(&backup, b"previous")?;
+            restore_backup(&installed, &backup)?;
+            assert_eq!(fs::read(&installed)?, b"previous");
+            fs::write(&installed, b"replacement")?;
+            fs::write(&backup, b"previous")?;
+            restore_backup(&installed, &backup)?;
+            assert_eq!(fs::read(&installed)?, b"previous");
+            assert!(!backup.exists());
+            Ok(())
+        })();
+        let cleanup = fs::remove_dir_all(&directory);
+        result.and(cleanup.map_err(Into::into))
+    }
 }

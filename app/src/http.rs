@@ -36,6 +36,7 @@ impl Drop for Handle {
 }
 
 pub struct Response {
+    pub status: u32,
     request: Handle,
     _connect: Handle,
     _session: Handle,
@@ -95,6 +96,15 @@ impl Response {
                 },
             )
         })?;
+        let redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        check(unsafe {
+            WinHttpSetOption(
+                request.as_ptr(),
+                WINHTTP_OPTION_REDIRECT_POLICY,
+                (&redirect_policy as *const u32).cast(),
+                size_of_val(&redirect_policy) as u32,
+            )
+        })?;
         let headers = wide(headers);
         check(unsafe {
             WinHttpSendRequest(
@@ -108,16 +118,11 @@ impl Response {
             )
         })?;
         check(unsafe { WinHttpReceiveResponse(request.as_ptr(), null_mut()) })?;
-        let response = Self {
-            request,
-            _connect: connect,
-            _session: session,
-        };
         let mut status = 0_u32;
         let mut bytes = 4;
         check(unsafe {
             WinHttpQueryHeaders(
-                response.request.as_ptr(),
+                request.as_ptr(),
                 WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                 null(),
                 (&mut status as *mut u32).cast(),
@@ -125,31 +130,31 @@ impl Response {
                 null_mut(),
             )
         })?;
-        if !(200..300).contains(&status) {
-            bail!("HTTP {status}");
-        }
-        Ok(response)
+        Ok(Self {
+            status,
+            request,
+            _connect: connect,
+            _session: session,
+        })
     }
 
-    pub fn effective_url(&self, fallback: &Url) -> Url {
+    pub fn redirect_location(&self) -> Result<String> {
         let mut value = [0_u16; 4096];
         let mut bytes = size_of_val(&value) as u32;
-        let result = unsafe {
-            WinHttpQueryOption(
+        check(unsafe {
+            WinHttpQueryHeaders(
                 self.request.as_ptr(),
-                WINHTTP_OPTION_URL,
+                WINHTTP_QUERY_LOCATION,
+                null(),
                 value.as_mut_ptr().cast(),
                 &mut bytes,
+                null_mut(),
             )
-        };
-        if result != 0 {
-            if let Ok(url) = Url::parse(
-                String::from_utf16_lossy(&value[..bytes as usize / 2]).trim_end_matches('\0'),
-            ) {
-                return url;
-            }
-        }
-        fallback.clone()
+        })
+        .context("Read the release asset redirect")?;
+        Ok(String::from_utf16_lossy(&value[..bytes as usize / 2])
+            .trim_end_matches('\0')
+            .to_owned())
     }
 
     pub fn collect(self, limit: u64) -> Result<Vec<u8>> {

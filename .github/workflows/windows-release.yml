@@ -15,6 +15,7 @@ jobs:
     timeout-minutes: 15
     env:
       CARGO_TARGET_DIR: app/target
+      MAZDA_EZ6_RELEASE_REPOSITORY: ${{ vars.MAZDA_EZ6_RELEASE_REPOSITORY || github.repository }}
     outputs:
       filename: ${{ steps.package.outputs.filename }}
     steps:

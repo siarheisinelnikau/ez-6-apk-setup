@@ -200,6 +200,7 @@ pub enum UpdateDisplay {
     Downloading(u8),
     Restarting,
     InstallFailed,
+    RestartFailed,
 }
 
 #[derive(Clone, Copy)]
@@ -1352,7 +1353,7 @@ impl Draw<'_> {
                 p.text,
             ),
             UpdateDisplay::Restarting => (self.t("Restarting…", "Перезапуск…").to_owned(), p.text),
-            UpdateDisplay::InstallFailed => (
+            UpdateDisplay::InstallFailed | UpdateDisplay::RestartFailed => (
                 self.t(
                     "Could not install the update. See Log for details.",
                     "Ошибка установки. Подробности в журнале.",
