@@ -306,19 +306,30 @@ pub fn run() -> Result<()> {
                     .context("Invalid Unicode argument")?
                     .to_owned())
             };
-            let installed = PathBuf::from(encode(&arguments[0])?);
+            let installed = PathBuf::from(&arguments[0]);
             let key = encode(&arguments[1])?;
             let pid: u32 = encode(&arguments[2])?.parse()?;
             let hash = encode(&arguments[3])?;
-            updates::apply(&installed, &key, pid, &hash)
+            let outcome = updates::apply(&installed, &key, pid, &hash);
+            if let Err(error) = &outcome {
+                unsafe {
+                    MessageBoxW(
+                        null_mut(),
+                        wide(&format!("{error:#}")).as_ptr(),
+                        wide("EZ-6 APK Setup Update").as_ptr(),
+                        MB_OK | MB_ICONERROR,
+                    )
+                };
+            }
+            outcome
         }
         "--cleanup-update" => {
             updates::cleanup(&string_arg(&mut arguments));
-            Ok(())
+            run_window(None)
         }
         "--update-failed" => {
             updates::cleanup(&string_arg(&mut arguments));
-            Ok(())
+            run_window(Some(string_arg(&mut arguments)))
         }
         "--screenshot" => {
             let path = arguments
@@ -349,7 +360,7 @@ pub fn run() -> Result<()> {
                 .context("Expected a diagnostics output path")?;
             run_diagnostics(path.into())
         }
-        "" => run_window(),
+        "" => run_window(None),
         _ => bail!("Unknown arguments"),
     }
 }
@@ -377,7 +388,7 @@ fn parse_appearance(
     Ok((language, theme))
 }
 
-fn run_window() -> Result<()> {
+fn run_window(update_failure: Option<String>) -> Result<()> {
     let _gdi = GdiPlus::start()?;
     let window = create_window()?;
     let mut app = App::new(window, Settings::default());
@@ -394,7 +405,16 @@ fn run_window() -> Result<()> {
     }
     app.log_text("> Start Mazda EZ-6", "> Запуск Mazda EZ-6");
     app.refresh_devices();
-    if app.settings.check_on_startup {
+    if let Some(error) = update_failure {
+        app.update = UpdateDisplay::RestartFailed;
+        app.log_text(
+            "< Update failed. The previous version was reopened.",
+            "< Обновление не удалось. Открыта предыдущая версия.",
+        );
+        if !error.is_empty() {
+            app.log(format!("< Update: {error}"));
+        }
+    } else if app.settings.check_on_startup {
         app.check_update();
     }
     app.place(null());

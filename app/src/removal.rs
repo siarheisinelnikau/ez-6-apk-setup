@@ -1,7 +1,9 @@
 use crate::{adb::Adb, apk::Apk, model::Device};
 use anyhow::{ensure, Context, Result};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -320,12 +322,40 @@ fn backup_package(
             &["-s", &target.serial, "pull", remote, local],
             PULL_TIMEOUT,
             log,
-        )?;
-        fs::OpenOptions::new()
+        )
+        .with_context(|| format!("Copy {remote}"))?;
+        if cancelled.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let response = adb
+            .checked_command(
+                &["-s", &target.serial, "shell", "sha256sum", remote],
+                PULL_TIMEOUT,
+                log,
+            )
+            .with_context(|| format!("Read the source checksum for {remote}"))?;
+        let mut fields = response.split_ascii_whitespace();
+        let expected = fields.next().context("Missing source checksum")?;
+        ensure!(
+            expected.len() == 64
+                && expected.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && fields.next() == Some(*remote)
+                && fields.next().is_none(),
+            "Invalid source checksum output"
+        );
+        let mut copied = fs::OpenOptions::new()
+            .read(true)
             .write(true)
-            .open(&path)?
-            .sync_all()
-            .context("Flush copied APK to disk")?;
+            .open(&path)
+            .context("Open the copied APK")?;
+        let mut digest = Sha256::new();
+        io::copy(&mut copied, &mut digest).context("Read the copied APK")?;
+        ensure!(
+            expected.eq_ignore_ascii_case(&format!("{:x}", digest.finalize())),
+            "Copied APK checksum does not match the device"
+        );
+        copied.sync_all().context("Flush copied APK to disk")?;
+        drop(copied);
         let apk = Apk::from_path(path);
         let metadata = apk
             .metadata
@@ -365,6 +395,7 @@ pub fn run_batch(
         error: None,
         inventory: None,
     };
+    let mut incomplete_backup = None;
     let result = (|| -> Result<()> {
         let initial = inventory(adb, &target.serial, &mut log)?;
         ensure!(
@@ -382,6 +413,7 @@ pub fn run_batch(
             let name = format!("{stamp}-{}-user-{}", std::process::id(), target.user);
             let pending = root.join(format!("{name}.partial"));
             fs::create_dir(&pending).context("Create the backup batch directory")?;
+            incomplete_backup = Some(pending.clone());
             for (index, package) in selected.iter().enumerate() {
                 if cancelled.load(Ordering::Relaxed) {
                     return Ok(());
@@ -395,6 +427,7 @@ pub fn run_batch(
             }
             let completed = root.join(name);
             fs::rename(&pending, &completed).context("Finalize the APK backup")?;
+            incomplete_backup = None;
             log(format!("< APK backups verified: {}", completed.display()));
             batch.backup = Some(completed);
         }
@@ -466,6 +499,18 @@ pub fn run_batch(
         log(format!("< Removal stopped: {error:#}"));
         batch.error = Some(format!("{error:#}"));
     }
+    if let Some(pending) = incomplete_backup {
+        if let Err(error) = fs::remove_dir_all(&pending) {
+            if error.kind() != io::ErrorKind::NotFound {
+                let message = format!("Could not clean up incomplete APK backup: {error}");
+                log(format!("< {message} ({})", pending.display()));
+                match &mut batch.error {
+                    Some(previous) => previous.push_str(&format!("\n{message}")),
+                    None => batch.error = Some(message),
+                }
+            }
+        }
+    }
     batch.cancelled = cancelled.load(Ordering::Relaxed) && batch.removed < total;
     match inventory(adb, &target.serial, &mut log) {
         Ok(current) if &current.target == target => batch.inventory = Some(current),
@@ -484,6 +529,7 @@ mod tests {
         removed: Cell<bool>,
         pulls: Cell<usize>,
         deny_backup: bool,
+        wrong_checksum: bool,
     }
 
     impl PackageDevice for TestDevice {
@@ -495,7 +541,7 @@ mod tests {
             &self,
             args: &[&str],
             _: Duration,
-            _: &mut impl FnMut(String),
+            log: &mut impl FnMut(String),
         ) -> Result<String> {
             match args {
                 ["-s", "fixture", "shell", "am", "get-current-user"] => Ok("10".to_owned()),
@@ -516,7 +562,16 @@ mod tests {
                     self.pulls.set(self.pulls.get() + 1);
                     ensure!(!self.deny_backup, "Backup denied");
                     fs::write(path, crate::apk::tests::sample_apk())?;
+                    log("Fixture APK copied".to_owned());
                     Ok(String::new())
+                }
+                ["-s", "fixture", "shell", "sha256sum", remote] => {
+                    let hash = if self.wrong_checksum {
+                        [0; 32].into()
+                    } else {
+                        Sha256::digest(crate::apk::tests::sample_apk())
+                    };
+                    Ok(format!("{hash:x}  {remote}\n"))
                 }
                 ["-s", "fixture", "shell", "pm", "uninstall", "--user", "10", "--versionCode", "123", "com.example.sample"] =>
                 {
@@ -550,6 +605,7 @@ mod tests {
             removed: Cell::new(false),
             pulls: Cell::new(0),
             deny_backup: true,
+            wrong_checksum: false,
         };
         let data = inventory(&device, "fixture", &mut |_| {}).unwrap();
         let root = test_backup_root("failure");
@@ -567,9 +623,7 @@ mod tests {
         assert!(!device.removed.get());
         assert_eq!(failed.removed, 0);
         assert!(failed.error.unwrap().contains("Backup denied"));
-        let pending = fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
-        fs::remove_dir(pending.join("apk-com.example.sample-123")).unwrap();
-        fs::remove_dir(pending).unwrap();
+        assert!(fs::read_dir(&root).unwrap().next().is_none());
         fs::remove_dir(root).unwrap();
 
         let removed = run_batch(
@@ -592,6 +646,7 @@ mod tests {
             removed: Cell::new(false),
             pulls: Cell::new(0),
             deny_backup: false,
+            wrong_checksum: false,
         };
         let data = inventory(&device, "fixture", &mut |_| {}).unwrap();
         let root = test_backup_root("success");
@@ -616,6 +671,62 @@ mod tests {
         }
         fs::remove_dir(folder).unwrap();
         fs::remove_dir(completed).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn a_valid_apk_with_the_wrong_checksum_blocks_removal_and_cleans_the_batch() {
+        let device = TestDevice {
+            removed: Cell::new(false),
+            pulls: Cell::new(0),
+            deny_backup: false,
+            wrong_checksum: true,
+        };
+        let data = inventory(&device, "fixture", &mut |_| {}).unwrap();
+        let root = test_backup_root("wrong-checksum");
+        let batch = run_batch(
+            &device,
+            &data.target,
+            &data.packages,
+            Some(&root),
+            &AtomicBool::new(false),
+            |_, _, _| {},
+            |_| {},
+        );
+        assert!(batch.error.unwrap().contains("checksum does not match"));
+        assert!(!device.removed.get());
+        assert!(fs::read_dir(&root).unwrap().next().is_none());
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn cancelling_after_a_copy_cleans_the_batch_without_removing_the_app() {
+        let device = TestDevice {
+            removed: Cell::new(false),
+            pulls: Cell::new(0),
+            deny_backup: false,
+            wrong_checksum: false,
+        };
+        let data = inventory(&device, "fixture", &mut |_| {}).unwrap();
+        let root = test_backup_root("cancelled");
+        let cancel = AtomicBool::new(false);
+        let batch = run_batch(
+            &device,
+            &data.target,
+            &data.packages,
+            Some(&root),
+            &cancel,
+            |_, _, _| {},
+            |_| {
+                if device.pulls.get() > 0 {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            },
+        );
+        assert!(batch.cancelled);
+        assert!(batch.error.is_none());
+        assert!(!device.removed.get());
+        assert!(fs::read_dir(&root).unwrap().next().is_none());
         fs::remove_dir(root).unwrap();
     }
 
