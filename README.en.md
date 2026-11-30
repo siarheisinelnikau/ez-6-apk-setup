@@ -12,7 +12,7 @@
 
 ## What the app does
 
-The main use for this Windows utility is installing third-party APKs on the Mazda EZ‑6 head unit. The workflow was tested on firmware `V1.2.18.58`. The app inspects the APKs and the installed versions, deploys the installer helper to the head unit, lifts the firmware install ban through a privileged shell, transfers the selected APKs, and installs them. It also checks the USB connection and opens Android Settings on the car's screen. The command log on the right shows the commands and the head unit's responses; the animated demo walks through the same stages with sample data.
+The main use for this Windows utility is installing third-party APKs on the Mazda EZ‑6 head unit. The workflow was tested on firmware `V1.2.18.58`. The app inspects the APKs and the installed versions, deploys the installer helper to the head unit, transfers the selected APKs, and installs them. It also checks the USB connection and opens Android Settings on the car's screen. The command log on the right shows the commands and the head unit's responses; the animated demo walks through the same stages with sample data.
 
 **Language and time zone.** Select **Language, time zone** in the app, then choose the language and time zone in the head unit's built-in Android Settings. An authorized ADB connection is enough. Changing these settings requires no firmware flashing, APK transfer, or restart.
 
@@ -31,7 +31,7 @@ Run the standalone EXE. It includes `adb.exe`, `AdbWinApi.dll`, and `AdbWinUsbAp
 1. Enter the last four VIN digits. A saved VIN completes this step.
 2. Connect the PC using the diagnostic cable and switch USB from **Host** to **Device** in the head unit's service menu, entering the PIN from the **Legacy PIN calculation** card. The app starts its bundled ADB and waits for one device with the `device` status. You can cancel the wait and retry. The ADB shell password is stored in preferences (the default is `*2@#Shell`) and is supplied by the app for head unit commands; if a command still answers `Please enter password` after a reboot, enter the password manually once — the authorization holds until the next reboot.
 3. Select **Language, time zone** and make your changes on the head unit screen.
-4. To compare versions, choose **Add APKs…** and open **Maintenance steps**. The app reads APK manifests on the PC, confirms the same head unit is connected, and compares package names and version codes. Matching versions are marked as already installed. When something needs to be installed or updated, press **Install**: the app verifies the installer component, restarts the head unit to lift the firmware install ban when needed, transfers the APKs, installs them, and compares the versions again.
+4. To compare versions, choose **Add APKs…** and open **Maintenance steps**. The app reads APK manifests on the PC, confirms the same head unit is connected, and compares package names and version codes. Matching versions are marked as already installed. When something needs to be installed or updated, press **Install**: the app verifies the installer component, transfers the APKs, installs them, and compares the versions again.
 
 ## Manual steps without EZ‑6 APK Setup
 
@@ -81,8 +81,7 @@ Failure [INSTALL_FAILED_INTERNAL_ERROR]
 The install service reads three settings at every start:
 
 - the whitelist of packages allowed to install over ADB — the `ro.config.adb_install_package` sysprop;
-- the list of allowed installers — the `ro.config.default_app_installer` sysprop;
-- the install ban — the `sys.config.app_install_disabled` sysprop, which is set back to `true` after every head unit boot.
+- the list of allowed installers — the `ro.config.default_app_installer` sysprop.
 
 `adb install` and `pm install` always mark the session with the `INSTALL_FROM_ADB` flag, so the installation is rejected. The built-in installers are disabled in the head unit UI, and `ro.*` properties cannot be changed from the shell.
 
@@ -147,7 +146,7 @@ The package whitelist and the allowed installers are baked into the firmware (th
 Installation through `InstallHelper` does not restart the head unit and does not change any settings — it works at any point in a session:
 
 - **updating an already installed app** always works;
-- **the first installation of a new package** can be declined by the firmware policy (`not support adb install <package>`) — the head unit's answer is visible in the log. The reason is the active ban: `sys.config.app_install_disabled` is set again at every head unit boot, and the restart is needed so the install service re-reads the ban state. Retry the installation after the ban is lifted.
+- **the first installation of a new package** can be declined by the firmware policy (`not support adb install <package>`) — the head unit's answer is visible in the log; retry the installation later.
 
 The shell password after a head unit reboot is entered by the app automatically (stored in preferences, **ADB shell password**); change it there if needed.
 

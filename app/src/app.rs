@@ -1472,7 +1472,7 @@ impl App {
     }
 
     /// Starts one installation stage in a worker thread: helper deployment,
-    /// injection, transfer, and installation run with full command logging.
+    /// transfer, and installation run with full command logging.
     fn start_install_stage(&mut self, step: usize) {
         if self.maintenance.install.is_some() || self.maintenance.package_request.is_some() {
             return;
@@ -1579,7 +1579,7 @@ impl App {
         let from = self.maintenance.live.fraction();
         let outcome = match result {
             // The installer check also reports whether everything is already
-            // ready — then preparation and the reboot are skipped.
+            // ready — then preparation and the restart stage are skipped.
             Ok(true) => Outcome::AlreadyPresent,
             Ok(false) => Outcome::Success,
             Err(error) => {
