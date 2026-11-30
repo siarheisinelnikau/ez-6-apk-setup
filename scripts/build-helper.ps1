@@ -48,8 +48,10 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'javac failed' }
 
     # Every generated class belongs on the command line, including the
-    # anonymous inner classes javac names Outer$1.class.
-    $inputs = Get-ChildItem -LiteralPath $classes -Filter '*.class' -File | Select-Object -ExpandProperty FullName
+    # anonymous inner classes javac names Outer$1.class. The array cast
+    # matters: splatting a single path as a string passes it letter by letter.
+    $inputs = @(Get-ChildItem -LiteralPath $classes -Filter '*.class' -File |
+        Select-Object -ExpandProperty FullName)
     & cmd.exe /c $d8 --release --lib $jar --min-api 29 --output $dex @inputs
     if ($LASTEXITCODE -ne 0) { throw 'd8 failed' }
 

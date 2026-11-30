@@ -469,7 +469,7 @@ fn install_stage(
     serial: &str,
     password: &str,
     step: usize,
-    work: &[(PathBuf, String)],
+    work: &[(PathBuf, String, Option<u64>)],
     cancelled: &AtomicBool,
     log: &mut impl FnMut(String),
 ) -> anyhow::Result<bool> {
@@ -490,7 +490,7 @@ fn install_stage(
             Ok(false)
         }
         TRANSFER => {
-            for (path, package) in work {
+            for (path, package, _) in work {
                 ensure!(
                     !cancelled.load(Ordering::Relaxed),
                     "The transfer was cancelled"
@@ -500,12 +500,17 @@ fn install_stage(
             Ok(false)
         }
         INSTALL => {
-            for (_, package) in work {
+            for (_, package, version_code) in work {
                 ensure!(
                     !cancelled.load(Ordering::Relaxed),
                     "The installation was cancelled"
                 );
-                let committed = adb.install_apk(serial, password, package, log)?;
+                // Without a versionCode there is nothing to wait for, so the
+                // helper could not tell an installed package from a rejected.
+                let Some(version_code) = version_code else {
+                    bail!("{package} has no versionCode — its installation cannot be verified");
+                };
+                let committed = adb.install_apk(serial, password, package, *version_code, log)?;
                 log(format!("< {package}: committed session {committed}"));
                 // The installer session reads the APK from /data/local/tmp
                 // only while it commits, so the copy can go now.
@@ -1571,7 +1576,7 @@ impl App {
             self.mark_dirty();
             return;
         };
-        let work: Vec<(PathBuf, String)> = self
+        let work: Vec<(PathBuf, String, Option<u64>)> = self
             .apks
             .iter()
             .filter(|file| {
@@ -1586,10 +1591,12 @@ impl App {
                     })
             })
             .filter_map(|file| {
-                file.metadata
-                    .as_ref()
-                    .ok()
-                    .map(|metadata| (file.path.clone(), metadata.package.clone()))
+                let metadata = file.metadata.as_ref().ok()?;
+                Some((
+                    file.path.clone(),
+                    metadata.package.clone(),
+                    metadata.version_code,
+                ))
             })
             .collect();
         let password = self.settings.password.clone();

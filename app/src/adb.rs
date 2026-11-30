@@ -474,16 +474,18 @@ impl Adb {
 
     /// Installs one APK with the helper: the session commits without the
     /// `INSTALL_FROM_ADB` flag, and the commit id is returned. The helper
-    /// waits for the installer to answer, so a failure means the package was
-    /// not installed.
+    /// waits until the package manager reports `version_code`, so a failure
+    /// means the package really is not installed.
     pub fn install_apk(
         &self,
         serial: &str,
         password: &str,
         package: &str,
+        version_code: u64,
         log: &mut impl FnMut(String),
     ) -> Result<u64> {
         let remote = remote_apk(package);
+        let version = version_code.to_string();
         let output = self.shell(
             serial,
             &[
@@ -492,20 +494,47 @@ impl Adb {
                 "/system/bin",
                 "InstallHelper",
                 &remote,
+                package,
+                &version,
             ],
             password,
             INSTALL_TIMEOUT,
             log,
         )?;
         let message = text(&output);
-        // A rejected package comes back as exit code 1 plus a
-        // `failed=<status> <reason>` line; that line explains the outcome far
-        // better than the exit code does, so it is reported first.
-        if let Some(reason) = parse_rejection(&message) {
-            bail!("Install {package}: the head unit rejected the installation: {reason}");
+        // The helper states the outcome in its output; what `adb shell` makes
+        // of the process exit code varies with the firmware and is not worth
+        // trusting on top of an explicit answer.
+        if let Some(reason) = parse_failure(&message) {
+            let reason = match self.install_failure_reason(serial, password, package, log) {
+                Some(complaint) => format!("{reason}; the head unit log says: {complaint}"),
+                None => reason,
+            };
+            bail!("Install {package}: {reason}");
         }
-        ensure!(output.status.success(), "InstallHelper: {message}");
         parse_committed_session(&message).with_context(|| format!("Install {package}"))
+    }
+
+    /// The installer's own complaint about a rejected package, taken from the
+    /// tail of the head unit log. Best effort: the log is shared, so the line
+    /// may already have scrolled away.
+    fn install_failure_reason(
+        &self,
+        serial: &str,
+        password: &str,
+        package: &str,
+        log: &mut impl FnMut(String),
+    ) -> Option<String> {
+        let output = self
+            .shell(
+                serial,
+                &["logcat", "-d", "-t", "400"],
+                password,
+                SHELL_TIMEOUT,
+                log,
+            )
+            .ok()?;
+        installer_complaint(&text(&output), package)
     }
 
     /// Uploads one APK to `/data/local/tmp/<package>.apk` — the only folder
@@ -628,14 +657,28 @@ fn parse_committed_session(output: &str) -> Result<u64> {
     }
 }
 
-/// The installer's reason for rejecting a package, reported as
-/// `failed=<status> <text>` instead of `committed=`.
-fn parse_rejection(output: &str) -> Option<String> {
+/// The installer's reason for leaving a package uninstalled, reported as
+/// `failed=<text>` instead of `committed=`.
+fn parse_failure(output: &str) -> Option<String> {
     output
         .lines()
         .map(str::trim)
         .find_map(|line| line.strip_prefix("failed="))
         .map(|reason| reason.trim().to_owned())
+}
+
+/// The last log line blaming the installer for this package.
+fn installer_complaint(log: &str, package: &str) -> Option<String> {
+    log.lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| {
+            line.contains(package)
+                && (line.contains("INSTALL_FAILED")
+                    || line.contains("INSTALL_PARSE_FAILED")
+                    || line.contains("not support"))
+        })
+        .map(str::to_owned)
 }
 
 /// A private, uniquely named path in the shared temporary folder.
@@ -721,15 +764,25 @@ mod tests {
     }
 
     #[test]
-    fn installer_rejections_are_reported() {
+    fn installer_failures_are_reported_with_their_reason() {
         assert_eq!(
-            parse_rejection(
-                "session=17\nfailed=3 INSTALL_FAILED_ABORTED: User rejected permissions"
+            parse_failure("session=17\nfailed=com.x 12 is not installed (package absent)")
+                .as_deref(),
+            Some("com.x 12 is not installed (package absent)")
+        );
+        assert_eq!(parse_failure("session=17\ncommitted=17"), None);
+        assert_eq!(
+            installer_complaint(
+                "W/PackageManager: not support adb install com.x\nI/ActivityManager: idle\nE/PackageManager: INSTALL_FAILED_VERSION_DOWNGRADE for com.x",
+                "com.x"
             )
             .as_deref(),
-            Some("3 INSTALL_FAILED_ABORTED: User rejected permissions")
+            Some("E/PackageManager: INSTALL_FAILED_VERSION_DOWNGRADE for com.x")
         );
-        assert_eq!(parse_rejection("session=17\ncommitted=17"), None);
+        assert_eq!(
+            installer_complaint("I/ActivityManager: idle", "com.x"),
+            None
+        );
     }
 
     #[test]
