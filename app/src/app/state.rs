@@ -55,6 +55,9 @@ pub(super) struct Maintenance {
     pub(super) adb: Option<AdbCheck>,
     pub(super) target_serial: Option<String>,
     pub(super) package_request: Option<PackageRequest>,
+    /// A check was asked for while a cancelled one was still letting go of
+    /// the head unit; it starts once that one has answered.
+    pub(super) package_recheck: bool,
     pub(super) package_report: Option<PackageReport>,
     pub(super) install: Option<PackageRequest>,
 }
@@ -66,6 +69,7 @@ impl Default for Maintenance {
             adb: None,
             target_serial: None,
             package_request: None,
+            package_recheck: false,
             package_report: None,
             install: None,
         }

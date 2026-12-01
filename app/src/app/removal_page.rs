@@ -26,6 +26,22 @@ impl App {
         self.removal.clear_inventory();
         self.removal.notice = None;
         self.reset_dialog_hits();
+        // Reading the list enters the shell password after a reboot, which
+        // must not race a check or an installation doing the same.
+        if self.maintenance.install.is_some()
+            || self.maintenance.package_request.is_some()
+            || self.opening_settings
+        {
+            if !self.removal_deferred {
+                self.removal_deferred = true;
+                self.log_text(
+                    "< The applications are read once the head unit finishes the current operation.",
+                    "< Список приложений прочитаем, когда ГУ завершит текущую операцию.",
+                );
+            }
+            self.mark_dirty();
+            return;
+        }
         let (Some(adb), Device::Ready(serial)) = (self.adb.clone(), &self.device) else {
             self.refresh_devices();
             self.mark_dirty();
@@ -144,6 +160,7 @@ impl App {
             // A package check, cancelled or not, may still be entering the
             // shell password; a removal would race it on the head unit.
             && self.maintenance.package_request.is_none()
+            && !self.opening_settings
             && self.adb.is_some()
             && !matches!(self.update, ui::UpdateDisplay::Downloading(_) | ui::UpdateDisplay::Restarting)
             && self.removal.inventory.as_ref().is_some_and(|data| {

@@ -124,6 +124,9 @@ struct App {
     device_notice: Option<DeviceNotice>,
     apks: Vec<Apk>,
     reading_apks: bool,
+    /// The installed apps list was asked for while the head unit was busy;
+    /// it is read once the head unit is free.
+    removal_deferred: bool,
     next_package_request: u64,
     next_install_request: u64,
     /// The operator asked to close while the head unit was still answering.
@@ -265,6 +268,7 @@ impl App {
             device_notice: None,
             apks: Vec::new(),
             reading_apks: false,
+            removal_deferred: false,
             next_package_request: 0,
             next_install_request: 0,
             close_requested: false,
@@ -555,6 +559,17 @@ impl App {
                     self.log(format!("Update: {error}"));
                 }
             },
+        }
+        self.resume_deferred();
+    }
+
+    /// Starts what waited for the head unit to be free.
+    fn resume_deferred(&mut self) {
+        if self.removal_deferred && !self.head_unit_busy() {
+            self.removal_deferred = false;
+            if self.page == Page::Installed {
+                self.refresh_removal();
+            }
         }
     }
 
