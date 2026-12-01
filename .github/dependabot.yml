@@ -1,0 +1,11 @@
+# The workflow's actions are pinned to commit SHAs, which never move on their
+# own; this proposes the upgrades as pull requests that can be read first.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ['*']

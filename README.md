@@ -217,7 +217,7 @@ adb logcat -d -v time | Select-String -Pattern 'Integrity check passed|PACKAGE_A
 
 ## Сборка и релизы
 
-Для сборки нужны Rust 1.88 или новее, PowerShell 7 и инструментальная цепочка Windows MSVC. Первый шаг скачивает закреплённую версию ADB, проверяет SHA‑256 архива и готовит файлы для встраивания в EXE.
+Для сборки нужны Rust 1.88 или новее, PowerShell 7 и инструментальная цепочка Windows MSVC; `rust-toolchain.toml` закрепляет версию, с которой CI собирает и проверяет код, а `rustup toolchain install` её устанавливает. Первый шаг скачивает закреплённую версию ADB, проверяет SHA‑256 архива и готовит файлы для встраивания в EXE.
 
 ```powershell
 ./scripts/prepare-adb.ps1
