@@ -230,10 +230,10 @@ impl App {
         self.reset_package_steps();
         self.sync_apk_step();
         self.mark_dirty();
-        // A file that brought the reader down is left out of the list; the
-        // log says why, and the list stops waiting for it.
+        // A file that brings the reader down is listed as unreadable, and the
+        // rest of the selection is read as usual.
         self.sender.spawn(
-            move |_| Event::ApkFiles(files.into_iter().map(Apk::from_path).collect()),
+            move |_| Event::ApkFiles(files.into_iter().map(read_apk_safely).collect()),
             |_| Event::ApkFiles(Vec::new()),
         );
     }
@@ -326,4 +326,21 @@ impl App {
             |error| Event::UpdateDone(Err(error)),
         );
     }
+}
+
+/// Reads one selected file; a manifest that makes the reader panic is
+/// reported as that file's error instead of ending the whole selection.
+fn read_apk_safely(path: PathBuf) -> Apk {
+    let fallback = path.clone();
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Apk::from_path(path))).unwrap_or_else(
+        |_| Apk {
+            name: fallback
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            size: std::fs::metadata(&fallback).map_or(0, |file| file.len()),
+            metadata: Err("This file could not be read".to_owned()),
+            path: fallback,
+        },
+    )
 }

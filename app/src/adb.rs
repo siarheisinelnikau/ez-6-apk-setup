@@ -331,7 +331,15 @@ impl Adb {
     pub fn device(&self, log: &mut impl FnMut(String)) -> Result<Device> {
         let output = self.run_with_timeout(&["devices", "-l"], Duration::from_secs(10), log)?;
         ensure!(output.status.success(), "adb devices: {}", text(&output));
-        select_device(&String::from_utf8_lossy(&output.stdout))
+        let listing = String::from_utf8_lossy(&output.stdout);
+        let skipped = network_serials(&listing);
+        if !skipped.is_empty() {
+            log(format!(
+                "< Not on the cable, so not the head unit: {}",
+                skipped.join(", ")
+            ));
+        }
+        select_device(&listing)
     }
 
     pub fn installed_versions(
@@ -769,7 +777,9 @@ fn parse_installed_versions(output: &str) -> Result<BTreeMap<String, u64>> {
 
 /// The shell is authorized when `id` reports the shell user.
 fn shell_authorized(output: &str) -> bool {
-    output.contains("uid=2000(shell)")
+    // A build whose adbd runs as root answers as root, which is no less
+    // authorized than the shell user.
+    output.contains("uid=2000(shell)") || output.contains("uid=0(root)")
 }
 
 /// The firmware answers `PASSWORD IS RIGHT` and exits with code 1 — the exit
@@ -792,8 +802,8 @@ fn password_argument(password: &str) -> String {
     format!("'{}'", password.replace('\'', "'\\''"))
 }
 
-/// A password shorter than this is masked only where it stands as a word of
-/// its own: replacing every `1` of a one-character password would turn
+/// A password shorter than this is masked only where nothing alphanumeric
+/// touches it: replacing every `1` of a one-character password would turn
 /// exit codes, uids and version codes in the log into nonsense.
 const SHORT_PASSWORD: usize = 4;
 
@@ -807,17 +817,29 @@ fn redact_password(output: &str, password: &str) -> String {
             .replace(&argument, "*****")
             .replace(password, "*****");
     }
-    output
-        .split_inclusive(char::is_whitespace)
-        .map(|piece| {
-            let word = piece.trim_end_matches(char::is_whitespace);
-            if word == password || word == argument {
-                format!("*****{}", &piece[word.len()..])
-            } else {
-                piece.to_owned()
-            }
-        })
-        .collect()
+    mask_bounded(&mask_bounded(output, &argument), password)
+}
+
+/// Replaces each occurrence of `needle` that no letter or digit touches on
+/// either side, so `password=12`, `(12)` and `sh: 12: not found` are masked
+/// while the `12` inside `versionCode:123` is left alone.
+fn mask_bounded(text: &str, needle: &str) -> String {
+    let mut masked = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(needle) {
+        let before = rest[..at]
+            .chars()
+            .next_back()
+            .or_else(|| masked.chars().next_back());
+        let after = rest[at + needle.len()..].chars().next();
+        masked.push_str(&rest[..at]);
+        let touched =
+            before.is_some_and(char::is_alphanumeric) || after.is_some_and(char::is_alphanumeric);
+        masked.push_str(if touched { needle } else { "*****" });
+        rest = &rest[at + needle.len()..];
+    }
+    masked.push_str(rest);
+    masked
 }
 
 fn describe_timeout(timeout: Duration) -> String {
@@ -975,6 +997,18 @@ fn capture_file() -> Result<fs::File> {
 /// helper and the APKs, or make the one plugged in look ambiguous.
 fn reached_over_network(serial: &str) -> bool {
     serial.contains(':') || serial.contains("._adb") || serial.starts_with("emulator-")
+}
+
+/// The listed devices the scan leaves alone because they are reached over the
+/// network, so the log can say why a device in `adb devices` was not used.
+fn network_serials(output: &str) -> Vec<&str> {
+    output
+        .lines()
+        .skip_while(|line| line.trim() != "List of devices attached")
+        .skip(1)
+        .filter_map(|line| line.split_whitespace().next())
+        .filter(|serial| !serial.ends_with(':') && reached_over_network(serial))
+        .collect()
 }
 
 fn select_device(output: &str) -> Result<Device> {
@@ -1153,6 +1187,7 @@ mod tests {
     #[test]
     fn shell_authorization_is_detected() {
         assert!(shell_authorized("uid=2000(shell) uid=2000 gid=2000"));
+        assert!(shell_authorized("uid=0(root) gid=0(root)"));
         assert!(!shell_authorized(
             "Please enter password, use \"adb shell password\""
         ));
@@ -1275,6 +1310,12 @@ mod tests {
             Device::Ready("ez6".to_owned())
         );
         assert_eq!(scan("[::1]:5555 device"), Device::Disconnected);
+        assert_eq!(
+            network_serials(&format!(
+                "{header}192.168.1.20:5555 device\nemulator-5554 device\nez6 device\nadb: warning"
+            )),
+            ["192.168.1.20:5555", "emulator-5554"]
+        );
         assert!(select_device("error: could not start server").is_err());
     }
 
@@ -1454,6 +1495,11 @@ mod tests {
             "versionCode:12 uid=2000 password *****"
         );
         assert_eq!(redact_password("1\n2 1", "1"), "*****\n2 *****");
+        assert_eq!(
+            redact_password("sh: 12: not found (12) password=12 versionCode:123", "12"),
+            "sh: *****: not found (*****) password=***** versionCode:123"
+        );
+        assert_eq!(redact_password("echo a b", "a b"), "echo *****");
         assert_eq!(
             redact_password("sh: x2@#Shell2: not found", "2@#Shell"),
             "sh: x*****2: not found"
