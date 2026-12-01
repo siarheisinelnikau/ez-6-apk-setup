@@ -219,7 +219,7 @@ To walk the real installation steps without a head unit, start the installer aga
 
 ## Build and release
 
-Use Rust 1.88 or newer, PowerShell 7, and the Windows MSVC toolchain. The first step downloads a pinned ADB version, verifies the archive's SHA‑256 checksum, and prepares the files to embed in the EXE.
+Use Rust 1.88 or newer, PowerShell 7, and the Windows MSVC toolchain; `rust-toolchain.toml` pins the version CI builds and lints with, and rustup installs it with `rustup toolchain install`. The first step downloads a pinned ADB version, verifies the archive's SHA‑256 checksum, and prepares the files to embed in the EXE.
 
 ```powershell
 ./scripts/prepare-adb.ps1
