@@ -31,12 +31,51 @@ const BUNDLED_ADB_VERSION: &str = env!("BUNDLED_ADB_VERSION");
 /// Shell commands time out faster than the connection checks: a lost head
 /// unit should be reported instead of blocking the stage.
 const SHELL_TIMEOUT: Duration = Duration::from_secs(15);
-/// Installing a large APK over a diagnostic cable takes time.
+/// What an installation is given before its size is counted: the helper
+/// copies the APK into the session, Android optimizes it, and the helper then
+/// waits for the version to show up (`docs/InstallHelper.java`).
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(180);
+/// The slowest the head unit is expected to copy and optimize an APK, in
+/// bytes per second: two seconds per MiB on top of `INSTALL_TIMEOUT`, which
+/// leaves room for the helper's own wait of one second per MiB.
+const INSTALL_RATE: u64 = 512 * 1024;
 
 pub const HELPER_DEX: &str = "/data/local/tmp/InstallHelper.dex";
 const REMOTE_APK_DIR: &str = "/data/local/tmp";
+/// What a transfer is given before its size is counted.
 const PUSH_TIMEOUT: Duration = Duration::from_secs(120);
+/// The slowest a diagnostic cable is expected to carry a transfer, in bytes
+/// per second. A fixed timeout cut a large APK off mid-transfer and reported
+/// the same "timed out" as a head unit that had stopped answering.
+const PUSH_RATE: u64 = 1024 * 1024;
+
+/// `base`, plus the time `size` bytes take at `bytes_per_second`.
+fn sized_timeout(base: Duration, size: u64, bytes_per_second: u64) -> Duration {
+    base + Duration::from_secs(size.div_ceil(bytes_per_second))
+}
+
+/// A command that outlived its timeout, with what it had written by then:
+/// an installer that printed its verdict and then failed to exit has still
+/// answered, and that answer must not be thrown away with the process.
+#[derive(Debug)]
+pub(crate) struct TimedOut {
+    what: &'static str,
+    timeout: Duration,
+    pub(crate) output: Output,
+}
+
+impl std::fmt::Display for TimedOut {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{} timed out after {}",
+            self.what,
+            describe_timeout(self.timeout)
+        )
+    }
+}
+
+impl std::error::Error for TimedOut {}
 
 fn helper_dex() -> &'static [u8] {
     include_bytes!("../Assets/helper/InstallHelper.dex")
@@ -175,7 +214,7 @@ impl Adb {
         args: &[&str],
         input: Option<&str>,
         timeout: Duration,
-        what: &str,
+        what: &'static str,
     ) -> Result<Output> {
         let input = input.filter(|input| !input.is_empty());
         let mut stdout = capture_file()?;
@@ -199,20 +238,30 @@ impl Adb {
             let _ = writeln!(stdin, "{input}");
         }
         let deadline = Instant::now() + timeout;
-        let status = loop {
+        let finished = loop {
             match child.try_wait() {
-                Ok(Some(status)) => break status,
+                Ok(Some(status)) => break Some(status),
                 Ok(None) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(30));
                 }
-                result => {
-                    // The command already failed and the timeout is what the
-                    // user is told about; a kill that fails has nothing to add.
+                Ok(None) => break None,
+                Err(error) => {
+                    // Waiting already failed and that is what the user is
+                    // told about; a kill that fails has nothing to add.
                     let _ = child.kill();
                     let _ = child.wait();
-                    result?;
-                    bail!("{what} timed out after {}", describe_timeout(timeout));
+                    return Err(error.into());
                 }
+            }
+        };
+        let timed_out = finished.is_none();
+        let status = match finished {
+            Some(status) => status,
+            None => {
+                // The timeout is what the user is told about; a kill that
+                // fails has nothing to add, and the wait still reaps it.
+                let _ = child.kill();
+                child.wait()?
             }
         };
         let read = |file: &mut fs::File| -> Result<Vec<u8>> {
@@ -225,11 +274,20 @@ impl Adb {
             );
             Ok(bytes)
         };
-        Ok(Output {
+        let output = Output {
             status,
             stdout: read(&mut stdout)?,
             stderr: read(&mut stderr)?,
-        })
+        };
+        if timed_out {
+            return Err(TimedOut {
+                what,
+                timeout,
+                output,
+            }
+            .into());
+        }
+        Ok(output)
     }
 
     /// Shell command with the password piped into stdin, a timeout, and full
@@ -391,7 +449,7 @@ impl Adb {
     }
 
     /// Uploads one local file with `adb push` (the transfer does not need the
-    /// shell password) and logs the sizes on both ends.
+    /// shell password), allowing it time for its size.
     pub fn push_file(
         &self,
         serial: &str,
@@ -400,9 +458,12 @@ impl Adb {
         log: &mut impl FnMut(String),
     ) -> Result<()> {
         let local_name = local.to_string_lossy().into_owned();
+        let size = fs::metadata(local)
+            .with_context(|| format!("Read {}", local.display()))?
+            .len();
         let output = self.run_with_timeout(
             &["-s", serial, "push", &local_name, remote],
-            PUSH_TIMEOUT,
+            sized_timeout(PUSH_TIMEOUT, size, PUSH_RATE),
             log,
         )?;
         ensure!(output.status.success(), "adb push: {}", text(&output));
@@ -496,12 +557,14 @@ impl Adb {
 
     /// Returns the confirmed session for one APK. Loss of the helper's
     /// verdict does not establish whether Android finished the install.
+    /// `apk_size` decides how long the installation is given.
     pub fn install_apk(
         &self,
         serial: &str,
         password: &str,
         package: &str,
         version_code: u64,
+        apk_size: u64,
         log: &mut impl FnMut(String),
     ) -> Result<u64> {
         let user = self.shell(
@@ -524,23 +587,22 @@ impl Adb {
         );
         let remote = remote_apk(package);
         let version = version_code.to_string();
-        let output = self
-            .shell(
-                serial,
-                &[
-                    &format!("CLASSPATH={HELPER_DEX}"),
-                    "app_process",
-                    "/system/bin",
-                    "InstallHelper",
-                    &remote,
-                    package,
-                    &version,
-                ],
-                password,
-                INSTALL_TIMEOUT,
-                log,
-            )
-            .with_context(|| format!("Install {package}: the outcome is unconfirmed"))?;
+        let answer = self.shell(
+            serial,
+            &[
+                &format!("CLASSPATH={HELPER_DEX}"),
+                "app_process",
+                "/system/bin",
+                "InstallHelper",
+                &remote,
+                package,
+                &version,
+            ],
+            password,
+            sized_timeout(INSTALL_TIMEOUT, apk_size, INSTALL_RATE),
+            log,
+        );
+        let output = installation_answer(answer, package, log)?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         // The helper states the outcome in its output; what `adb shell` makes
         // of the process exit code varies with the firmware and is not worth
@@ -618,12 +680,10 @@ impl Adb {
         log: &mut impl FnMut(String),
     ) -> Result<()> {
         let remote = remote_apk(package);
-        log(format!(
-            "> Transferring {package} — {} bytes",
-            std::fs::metadata(local)
-                .map(|metadata| metadata.len())
-                .unwrap_or(0)
-        ));
+        let size = fs::metadata(local)
+            .with_context(|| format!("Read {}", local.display()))?
+            .len();
+        log(format!("> Transferring {package} — {size} bytes"));
         self.push_file(serial, local, &remote, log)
     }
 
@@ -820,6 +880,43 @@ fn parse_committed_session(output: &str) -> Result<u64> {
     }
 }
 
+/// The helper's answer to one installation. A helper that printed its verdict
+/// and then failed to exit has still answered: the verdict is the answer and
+/// the timeout only its epilogue. Without a verdict the outcome is unknown.
+fn installation_answer(
+    answer: Result<Output>,
+    package: &str,
+    log: &mut impl FnMut(String),
+) -> Result<Output> {
+    let error = match answer {
+        Ok(output) => return Ok(output),
+        Err(error) => error,
+    };
+    match error.downcast::<TimedOut>() {
+        Ok(timed_out) if helper_verdict(&timed_out.output.stdout) => {
+            log(format!(
+                "< {package}: the helper gave its verdict before the shell timed out"
+            ));
+            Ok(timed_out.output)
+        }
+        Ok(timed_out) => Err(anyhow::Error::new(timed_out)),
+        Err(error) => Err(error),
+    }
+    .with_context(|| format!("Install {package}: the outcome is unconfirmed"))
+}
+
+/// Whether the helper's output already holds a verdict on the session.
+fn helper_verdict(stdout: &[u8]) -> bool {
+    String::from_utf8_lossy(stdout)
+        .lines()
+        .map(str::trim)
+        .any(|line| {
+            [HELPER_COMMITTED, HELPER_FAILED, HELPER_UNCONFIRMED]
+                .iter()
+                .any(|word| line.starts_with(word))
+        })
+}
+
 /// The installer's reason for leaving a package uninstalled, reported as
 /// `failed=<text>` instead of `committed=`.
 fn parse_failure(output: &str) -> Option<String> {
@@ -973,9 +1070,9 @@ mod tests {
     fn the_install_command_reaches_the_helper_on_the_head_unit() -> Result<()> {
         let head = emulator::Head::answering("session=17\ncommitted=17\n")?;
         let mut log = |_| {};
-        let committed = head
-            .adb()
-            .install_apk("SERIAL", "", "com.example.sample", 7, &mut log)?;
+        let committed =
+            head.adb()
+                .install_apk("SERIAL", "", "com.example.sample", 7, 0, &mut log)?;
         assert_eq!(committed, 17);
         // `cmd.exe` re-quotes arguments holding an `=`, so compare unquoted.
         let calls = head.calls().replace('"', "");
@@ -993,7 +1090,7 @@ mod tests {
         let mut log = |_| {};
         let error = head
             .adb()
-            .install_apk("SERIAL", "", "com.example.sample", 7, &mut log)
+            .install_apk("SERIAL", "", "com.example.sample", 7, 0, &mut log)
             .err()
             .context("a rejected package must not install cleanly")?;
         let message = format!("{error:#}");
@@ -1012,7 +1109,7 @@ mod tests {
             "{:#}",
             silent
                 .adb()
-                .install_apk("SERIAL", "", "com.example.sample", 7, &mut log)
+                .install_apk("SERIAL", "", "com.example.sample", 7, 0, &mut log)
                 .err()
                 .context("a silent helper must not install cleanly")?
         );
@@ -1023,7 +1120,7 @@ mod tests {
             "{:#}",
             session
                 .adb()
-                .install_apk("SERIAL", "", "com.example.sample", 7, &mut log)
+                .install_apk("SERIAL", "", "com.example.sample", 7, 0, &mut log)
                 .err()
                 .context("an uncommitted session must not install cleanly")?
         );
@@ -1082,7 +1179,7 @@ mod tests {
         let head = emulator::Head::scripted("echo 10")?;
         let error = head
             .adb()
-            .install_apk("SERIAL", "", "com.example.sample", 7, &mut |_| {})
+            .install_apk("SERIAL", "", "com.example.sample", 7, 0, &mut |_| {})
             .unwrap_err();
         assert!(error.to_string().contains("Android user 10 is active"));
         assert!(!head.calls().contains("app_process"));
@@ -1179,6 +1276,75 @@ mod tests {
         );
         assert_eq!(scan("[::1]:5555 device"), Device::Disconnected);
         assert!(select_device("error: could not start server").is_err());
+    }
+
+    #[test]
+    fn a_large_apk_is_given_time_for_its_size() {
+        let mib = 1024 * 1024;
+        assert_eq!(
+            sized_timeout(PUSH_TIMEOUT, 0, PUSH_RATE),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            sized_timeout(PUSH_TIMEOUT, 150 * mib, PUSH_RATE),
+            Duration::from_secs(270)
+        );
+        assert_eq!(
+            sized_timeout(INSTALL_TIMEOUT, 150 * mib, INSTALL_RATE),
+            Duration::from_secs(480)
+        );
+        // A part of a second still counts as a second.
+        assert_eq!(
+            sized_timeout(PUSH_TIMEOUT, 1, PUSH_RATE),
+            Duration::from_secs(121)
+        );
+    }
+
+    /// A command that times out still hands over what it printed, and an
+    /// installation whose helper printed its verdict before hanging is decided
+    /// by that verdict rather than reported as unconfirmed.
+    #[test]
+    fn a_verdict_printed_before_a_timeout_still_counts() -> Result<()> {
+        let head = emulator::Head::scripted(&format!(
+            "echo session=17\necho committed=17\n{LATE_ANSWER}"
+        ))?;
+        let answer = head.adb().shell(
+            "SERIAL",
+            &["app_process"],
+            "",
+            Duration::from_millis(500),
+            &mut |_| {},
+        );
+        let mut lines = Vec::new();
+        let output =
+            installation_answer(answer, "com.example.sample", &mut |line| lines.push(line))?;
+        assert_eq!(
+            parse_committed_session(&String::from_utf8_lossy(&output.stdout))?,
+            17
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("before the shell timed out")),
+            "{lines:?}"
+        );
+
+        let silent = emulator::Head::scripted(&format!("echo session=17\n{LATE_ANSWER}"))?;
+        let answer = silent.adb().shell(
+            "SERIAL",
+            &["app_process"],
+            "",
+            Duration::from_millis(500),
+            &mut |_| {},
+        );
+        let error = installation_answer(answer, "com.example.sample", &mut |_| {})
+            .err()
+            .context("a helper with no verdict must not count as installed")?;
+        assert!(
+            format!("{error:#}").contains("outcome is unconfirmed"),
+            "{error:#}"
+        );
+        Ok(())
     }
 
     #[test]

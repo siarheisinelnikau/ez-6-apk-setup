@@ -55,7 +55,7 @@ pub(super) fn install_stage(
                 !work.is_empty(),
                 "The version comparison left no APK to install"
             );
-            for (_, package, version_code) in work {
+            for (path, package, version_code) in work {
                 if cancelled.load(Ordering::Relaxed) {
                     return Ok(Cancelled);
                 }
@@ -64,7 +64,12 @@ pub(super) fn install_stage(
                 let Some(version_code) = version_code else {
                     bail!("{package} has no versionCode — its installation cannot be verified");
                 };
-                let committed = adb.install_apk(serial, password, package, *version_code, log)?;
+                // The copy on the head unit is this file, so its size is what
+                // the installation is timed by; a file gone since the
+                // transfer is given the base time.
+                let size = std::fs::metadata(path).map_or(0, |metadata| metadata.len());
+                let committed =
+                    adb.install_apk(serial, password, package, *version_code, size, log)?;
                 log(format!("< {package}: committed session {committed}"));
                 // The installer session reads the APK from /data/local/tmp
                 // only while it commits, so the copy can go now.
