@@ -116,6 +116,27 @@ pub(super) fn preview(
                 app.apply(Event::DeviceScan(Ok(Device::Unauthorized)));
             }
         }
+        "progress-live-downgrade" => {
+            app.dialog = Some(Dialog::Progress);
+            while app
+                .maintenance
+                .steps()
+                .current()
+                .is_some_and(|step| step < INVENTORY)
+            {
+                app.maintenance.steps_mut().mark(Outcome::Success);
+                app.maintenance.steps_mut().advance();
+            }
+            app.apks
+                .push(example_apk("Offline Maps.apk", "com.example.maps"));
+            app.apks
+                .push(example_apk("Music Player.apk", "com.example.music"));
+            app.maintenance.package_report = Some(PackageReport::compare(
+                &app.apks,
+                BTreeMap::from([("com.example.maps".to_owned(), 9_999)]),
+            ));
+            app.maintenance.steps_mut().mark(Outcome::Failure);
+        }
         "progress-live-inventory" | "progress-live-unavailable" | "progress-live-report" => {
             app.dialog = Some(Dialog::Progress);
             let target = if screen == "progress-live-inventory" {

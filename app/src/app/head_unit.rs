@@ -493,13 +493,36 @@ impl App {
                 let report = PackageReport::compare(&self.apks, versions);
                 let outcome = match (step, report.all_match()) {
                     (INVENTORY, true) => Outcome::AlreadyPresent,
+                    // Android refuses an older version over a newer one, so
+                    // transferring it would only end in a generic failure
+                    // minutes later; the reason is known now.
+                    (INVENTORY, false) if report.newer > 0 => Outcome::Failure,
                     (APP_CHECK, false) => Outcome::Failure,
                     _ => Outcome::Success,
                 };
                 self.log(format!(
-                    "Package comparison: {} matching, {} missing, {} other version, {} unknown",
-                    report.matched, report.missing, report.different, report.unknown
+                    "Package comparison: {} matching, {} missing, {} older on the head unit, {} newer on the head unit, {} unknown",
+                    report.matched, report.missing, report.different, report.newer, report.unknown
                 ));
+                let english = self.settings.language == Language::English;
+                let downgrades: Vec<String> = report
+                    .downgrades(&self.apks)
+                    .into_iter()
+                    .map(|(file, package, version, installed)| if english {
+                        format!(
+                            "< {}: the head unit has {package} {installed}, newer than {version} in this file. Android does not install an older version over a newer one — choose a newer APK, or remove the app on the Installed page first.",
+                            escape_log_field(file)
+                        )
+                    } else {
+                        format!(
+                            "< {}: на ГУ установлен {package} {installed}, новее версии {version} в этом файле. Android не ставит старую версию поверх новой — выберите APK новее или сначала удалите приложение на странице «Приложения на ГУ».",
+                            escape_log_field(file)
+                        )
+                    })
+                    .collect();
+                for line in downgrades {
+                    self.log(line);
+                }
                 self.maintenance.package_report = Some(report);
                 outcome
             }
