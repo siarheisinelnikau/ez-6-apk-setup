@@ -9,6 +9,7 @@ import android.os.HandlerThread;
 import android.os.Looper;
 import android.os.SystemClock;
 
+import java.io.File;
 import java.io.FileInputStream;
 import java.io.OutputStream;
 
@@ -29,8 +30,12 @@ import java.io.OutputStream;
  *   unconfirmed=<text> Android did not confirm the requested installation
  */
 public class InstallHelper {
-    /** The commit is asynchronous; how long to wait for the package. */
+    /** The commit is asynchronous; how long to wait for the package before
+     *  the size of the APK is counted. */
     private static final long INSTALL_TIMEOUT_MS = 60_000L;
+    /** A larger package takes longer to optimize: one more second per MiB.
+     *  The Windows app allows two per MiB for the copy and this wait. */
+    private static final long INSTALL_MS_PER_MIB = 1_000L;
     private static final long POLL_INTERVAL_MS = 500L;
 
     public static void main(String[] args) {
@@ -42,6 +47,11 @@ public class InstallHelper {
             System.out.println("failed=" + t);
             t.printStackTrace();
         }
+        // ActivityThread.systemMain() can leave non-daemon threads behind,
+        // which would keep app_process — and the adb shell the Windows app is
+        // waiting on — running after the verdict has been printed.
+        System.out.flush();
+        System.exit(0);
     }
 
     static void run(String[] args) throws Throwable {
@@ -120,7 +130,8 @@ public class InstallHelper {
 
             // Version polling independently checks the installed state. It
             // cannot prove that this particular session succeeded.
-            long deadline = SystemClock.elapsedRealtime() + INSTALL_TIMEOUT_MS;
+            long deadline = SystemClock.elapsedRealtime() + INSTALL_TIMEOUT_MS
+                    + new File(apkPath).length() / (1024 * 1024) * INSTALL_MS_PER_MIB;
             long installed;
             for (;;) {
                 if (Boolean.FALSE.equals(result.success)) {

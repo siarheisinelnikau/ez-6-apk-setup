@@ -1,5 +1,6 @@
 ## Unreleased
 
+- A large APK is given time for its size: the transfer gets two minutes plus a second per MiB, the installation three minutes plus two seconds per MiB, and InstallHelper waits a minute plus a second per MiB for the version to appear. A verdict the helper printed before the shell timed out is no longer thrown away with the process, and the helper exits once it has given one.
 - Only a head unit on the cable is used. Devices the shared adb server reaches over the network — `adb connect` targets, wireless debugging, Android emulators on the PC — are left alone instead of being sent the shell password, the helper and the APKs, and no longer make the connected head unit look like one of several.
 - Updates are signed: a release is offered only when it carries an ECDSA P-256 signature over its version, file name and SHA-256 that verifies against the public key built into the EXE (`MAZDA_EZ6_UPDATE_KEY`). Before, anyone able to publish a release could publish a matching checksum with it. `scripts/new-update-key.ps1` creates the key pair and the release workflow signs tag builds with `scripts/sign-update.ps1`.
 - **Language, time zone** and the installed apps page enter the stored shell password themselves after a head unit reboot, as the installation already did; before, they failed with `Please enter password` until a version check had run.
