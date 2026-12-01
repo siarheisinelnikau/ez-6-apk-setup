@@ -205,7 +205,10 @@ impl Adb {
     }
 
     /// Shell command with the password piped into stdin, a timeout, and full
-    /// logging. The password is masked in the log.
+    /// logging. The password is masked in the log, and a shell that never
+    /// answered is written there as the failure it is: a `>` line never stands
+    /// without its `<`, because the operator cannot tell a head unit that
+    /// stayed quiet from a program that forgot to write down the answer.
     fn shell(
         &self,
         serial: &str,
@@ -220,6 +223,28 @@ impl Adb {
             args.join(" ")
         };
         log(format!("> adb -s {serial} shell {command}"));
+        let result = self.run_shell(serial, args, password, timeout);
+        match &result {
+            Ok(output) => log(format!(
+                "< [exit {}] {}",
+                output.status.code().unwrap_or(-1),
+                redact_password(&text(output), password)
+            )),
+            Err(error) => log(format!(
+                "< {}",
+                redact_password(&format!("{error:#}"), password)
+            )),
+        }
+        result
+    }
+
+    fn run_shell(
+        &self,
+        serial: &str,
+        args: &[&str],
+        password: &str,
+        timeout: Duration,
+    ) -> Result<Output> {
         let mut stdout = capture_file()?;
         let mut stderr = capture_file()?;
         let mut child = Command::new(&self.path)
@@ -265,17 +290,11 @@ impl Adb {
             );
             Ok(bytes)
         };
-        let output = Output {
+        Ok(Output {
             status,
             stdout: read(&mut stdout)?,
             stderr: read(&mut stderr)?,
-        };
-        log(format!(
-            "< [exit {}] {}",
-            output.status.code().unwrap_or(-1),
-            redact_password(&text(&output), password)
-        ));
-        Ok(output)
+        })
     }
 
     pub fn device(&self, log: &mut impl FnMut(String)) -> Result<Device> {
@@ -728,6 +747,15 @@ fn redact_password(output: &str, password: &str) -> String {
         .replace(password, "*****")
 }
 
+/// The words the installer helper prints to say how a package ended up. They
+/// are a protocol with one end in `docs/InstallHelper.java` and the other in
+/// the parser below, and a rename on either side is silent until somebody
+/// installs something, so a test reads the helper source against this list.
+const HELPER_SESSION: &str = "session=";
+const HELPER_COMMITTED: &str = "committed=";
+const HELPER_FAILED: &str = "failed=";
+const HELPER_UNCONFIRMED: &str = "unconfirmed=";
+
 /// The helper prints `session=<id>` when it has created the installer session
 /// and `committed=<id>` after Android confirms that same session and version.
 fn parse_committed_session(output: &str) -> Result<u64> {
@@ -735,7 +763,7 @@ fn parse_committed_session(output: &str) -> Result<u64> {
         bail!("{reason}");
     }
     for line in output.lines().map(str::trim) {
-        if let Some(reason) = line.strip_prefix("unconfirmed=") {
+        if let Some(reason) = line.strip_prefix(HELPER_UNCONFIRMED) {
             bail!("The outcome is unconfirmed: {reason}");
         }
     }
@@ -749,13 +777,13 @@ fn parse_committed_session(output: &str) -> Result<u64> {
             .context("InstallHelper printed an invalid session ID")
     };
     for line in output.lines().map(str::trim) {
-        if let Some(id) = line.strip_prefix("session=") {
+        if let Some(id) = line.strip_prefix(HELPER_SESSION) {
             ensure!(
                 session.is_none(),
                 "InstallHelper printed multiple session IDs"
             );
             session = Some(session_id(id)?);
-        } else if let Some(id) = line.strip_prefix("committed=") {
+        } else if let Some(id) = line.strip_prefix(HELPER_COMMITTED) {
             let id = session_id(id)?;
             ensure!(
                 session == Some(id) && committed.is_none(),
@@ -777,7 +805,7 @@ fn parse_failure(output: &str) -> Option<String> {
     output
         .lines()
         .map(str::trim)
-        .find_map(|line| line.strip_prefix("failed="))
+        .find_map(|line| line.strip_prefix(HELPER_FAILED))
         .map(|reason| reason.trim().to_owned())
 }
 
@@ -910,6 +938,12 @@ pub(crate) mod fake {
             }
         }
 
+        /// Puts a file where a scripted answer can reach it, for answers too
+        /// large to write inside a command line.
+        pub fn write(&self, name: &str, contents: &[u8]) -> io::Result<()> {
+            fs::write(self.dir.join(name), contents)
+        }
+
         /// Every command line the head unit was handed, one per call.
         pub fn calls(&self) -> String {
             fs::read_to_string(&self.calls).unwrap_or_default()
@@ -942,6 +976,26 @@ mod tests {
         assert!(parse_committed_session("session=41\ncommitted=42").is_err());
         assert!(parse_committed_session("session=42\ncommitted=42\nfailed=rejected").is_err());
         assert!(parse_committed_session("session=42\ncommitted=42\nunconfirmed=timeout").is_err());
+    }
+
+    /// The parser above understands words, and the head unit only says them
+    /// because `InstallHelper.java` prints them. The helper is rebuilt from
+    /// that source by a script, so the source is read here: a rename on the
+    /// Java side fails a test instead of a car.
+    #[test]
+    fn the_helper_source_still_prints_what_the_parser_reads() {
+        let java = include_str!("../../docs/InstallHelper.java");
+        for printed in [
+            HELPER_SESSION,
+            HELPER_COMMITTED,
+            HELPER_FAILED,
+            HELPER_UNCONFIRMED,
+        ] {
+            assert!(
+                java.contains(&format!("println(\"{printed}")),
+                "InstallHelper.java no longer prints {printed}"
+            );
+        }
     }
 
     #[test]
@@ -1153,5 +1207,78 @@ mod tests {
         assert_eq!(versions.get("com.example.two"), Some(&4294967297));
         assert!(parse_installed_versions("Error: a permission is required.").is_err());
         assert!(parse_installed_versions("package:com.example.one").is_err());
+    }
+
+    /// Every timeout in this file exists for one situation: a head unit that
+    /// has stopped answering. Measured against a head unit that answers late,
+    /// because the real ones are minutes long.
+    #[test]
+    fn a_command_that_outlives_its_timeout_is_reported_as_a_timeout() -> Result<()> {
+        let head = fake::Head::scripted("ping -n 10 127.0.0.1 >nul")?;
+        let mut messages = Vec::new();
+        let started = Instant::now();
+        let error = head
+            .adb()
+            .run_with_timeout(&["shell", "id"], Duration::from_millis(200), &mut |entry| {
+                messages.push(entry)
+            })
+            .unwrap_err(); // a head unit that is still thinking has not answered
+        let elapsed = started.elapsed();
+        assert!(
+            Duration::from_millis(150) < elapsed && elapsed < Duration::from_secs(9),
+            "{elapsed:?}"
+        );
+        let reason = format!("{error:#}");
+        assert!(reason.contains("timed out after 0 seconds"), "{reason}");
+        assert!(
+            messages
+                .last()
+                .is_some_and(|entry| entry.contains("timed out")),
+            "the operator only reads the log: {messages:?}"
+        );
+        Ok(())
+    }
+
+    /// The shell is the one command that is handed a password on stdin, so it
+    /// is waited for separately and has to give up on its own.
+    #[test]
+    fn a_shell_that_never_answers_is_reported_as_a_timeout() -> Result<()> {
+        let head = fake::Head::scripted("ping -n 10 127.0.0.1 >nul")?;
+        let mut messages = Vec::new();
+        let error = head
+            .adb()
+            .shell(
+                "SERIAL",
+                &["id"],
+                "secret",
+                Duration::from_millis(200),
+                &mut |entry| messages.push(entry),
+            )
+            .unwrap_err(); // a shell that never prints is not an authorized one
+        assert!(
+            format!("{error:#}").contains("adb shell timed out after 0 seconds"),
+            "{error:#}"
+        );
+        assert!(
+            messages
+                .last()
+                .is_some_and(|entry| entry.contains("timed out")),
+            "the operator only reads the log: {messages:?}"
+        );
+        Ok(())
+    }
+
+    /// `logcat` answers with whatever the head unit feels like saying. More
+    /// than the limit is refused rather than appended to the log without end.
+    #[test]
+    fn an_answer_beyond_the_read_limit_is_refused() -> Result<()> {
+        let head = fake::Head::scripted("type flood.txt")?;
+        head.write("flood.txt", &vec![b'x'; OUTPUT_LIMIT as usize + 1])?;
+        let error = head
+            .adb()
+            .run_with_timeout(&["logcat", "-d"], Duration::from_secs(10), &mut |_| {})
+            .unwrap_err(); // a flood of output is what the limit is for
+        assert!(format!("{error:#}").contains("read limit"), "{error:#}");
+        Ok(())
     }
 }
