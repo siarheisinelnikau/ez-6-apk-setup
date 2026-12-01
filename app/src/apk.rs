@@ -40,7 +40,11 @@ pub struct Metadata {
 pub enum Installed {
     Match,
     Missing,
+    /// An older version is installed; this file updates it.
     Different(u64),
+    /// A newer version is installed. Android refuses to install an older
+    /// version over it, so this file cannot be installed as it is.
+    Newer(u64),
     Unknown,
 }
 
@@ -49,6 +53,7 @@ pub struct PackageReport {
     pub matched: usize,
     pub missing: usize,
     pub different: usize,
+    pub newer: usize,
     pub unknown: usize,
 }
 
@@ -69,6 +74,7 @@ impl PackageReport {
             matched: 0,
             missing: 0,
             different: 0,
+            newer: 0,
             unknown: 0,
         };
         for file in files {
@@ -76,6 +82,7 @@ impl PackageReport {
                 Installed::Match => report.matched += 1,
                 Installed::Missing => report.missing += 1,
                 Installed::Different(_) => report.different += 1,
+                Installed::Newer(_) => report.newer += 1,
                 Installed::Unknown => report.unknown += 1,
             }
         }
@@ -89,13 +96,40 @@ impl PackageReport {
         match (self.versions.get(&metadata.package), metadata.version_code) {
             (None, _) => Installed::Missing,
             (Some(&installed), Some(expected)) if installed == expected => Installed::Match,
+            (Some(&installed), Some(expected)) if installed > expected => {
+                Installed::Newer(installed)
+            }
             (Some(&installed), Some(_)) => Installed::Different(installed),
             (Some(_), None) => Installed::Unknown,
         }
     }
 
     pub fn all_match(&self) -> bool {
-        self.matched > 0 && self.missing == 0 && self.different == 0 && self.unknown == 0
+        self.matched > 0
+            && self.missing == 0
+            && self.different == 0
+            && self.newer == 0
+            && self.unknown == 0
+    }
+
+    /// The selected files the head unit already has a newer version of, as
+    /// `(file name, package, file version, installed version)`.
+    pub fn downgrades<'a>(&self, files: &'a [Apk]) -> Vec<(&'a str, &'a str, u64, u64)> {
+        files
+            .iter()
+            .filter_map(|file| {
+                let metadata = file.metadata.as_ref().ok()?;
+                match (self.status(file), metadata.version_code) {
+                    (Installed::Newer(installed), Some(version)) => Some((
+                        file.name.as_str(),
+                        metadata.package.as_str(),
+                        version,
+                        installed,
+                    )),
+                    _ => None,
+                }
+            })
+            .collect()
     }
 }
 
@@ -282,6 +316,7 @@ pub(crate) mod tests {
             file("com.example.missing", Some(2)),
             file("com.example.different", Some(33)),
             file("com.example.unknown", None),
+            file("com.example.newer", Some(5)),
         ];
         let report = PackageReport::compare(
             &files,
@@ -289,20 +324,27 @@ pub(crate) mod tests {
                 ("com.example.match".to_owned(), 9),
                 ("com.example.different".to_owned(), 22),
                 ("com.example.unknown".to_owned(), 3),
+                ("com.example.newer".to_owned(), 6),
                 ("com.example.unrelated".to_owned(), 4),
             ]),
         );
         assert_eq!(report.status(&files[2]), Installed::Different(22));
+        assert_eq!(report.status(&files[4]), Installed::Newer(6));
         assert_eq!(
             (
                 report.matched,
                 report.missing,
                 report.different,
+                report.newer,
                 report.unknown
             ),
-            (1, 1, 1, 1)
+            (1, 1, 1, 1, 1)
         );
         assert!(!report.all_match());
         assert!(!report.versions.contains_key("com.example.unrelated"));
+        assert_eq!(
+            report.downgrades(&files),
+            vec![("com.example.newer", "com.example.newer", 5, 6)]
+        );
     }
 }

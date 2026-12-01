@@ -410,6 +410,13 @@ impl Draw<'_> {
                                 format!("{} {version}", self.t("On head unit:", "На ГУ:")),
                                 p.warning,
                             ),
+                            apk::Installed::Newer(version) => (
+                                format!(
+                                    "{} {version}",
+                                    self.t("Newer on head unit:", "На ГУ новее:")
+                                ),
+                                p.bad,
+                            ),
                             apk::Installed::Unknown => (
                                 self.t("Version unconfirmed", "Версия не подтверждена")
                                     .to_owned(),

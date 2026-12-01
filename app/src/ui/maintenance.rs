@@ -383,17 +383,26 @@ impl Draw<'_> {
                 StepKind::Inventory | StepKind::AppCheck | StepKind::Summary
             );
         let package_counts = package_report.filter(|_| package_details).map(|report| {
-            format!(
+            let mut counts = format!(
                 "{} {} · {} {}\n{} {} · {} {}",
                 self.t("Matching", "Совпало"),
                 report.matched,
                 self.t("missing", "нет на ГУ"),
                 report.missing,
                 self.t("Other version", "Другая версия"),
-                report.different,
+                report.different + report.newer,
                 self.t("unknown", "неизвестно"),
                 report.unknown
-            )
+            );
+            // The one count that stops the run gets a line of its own.
+            if report.newer > 0 {
+                counts.push_str(&format!(
+                    "\n{} {}",
+                    self.t("Newer on head unit:", "На ГУ новее:"),
+                    report.newer
+                ));
+            }
+            counts
         });
         let hint = if package_details {
             package_counts.as_deref().or_else(|| {

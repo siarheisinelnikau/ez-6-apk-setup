@@ -787,6 +787,38 @@ fn an_update_is_not_started_while_the_head_unit_is_busy() {
     );
 }
 
+/// An APK older than what the head unit has would be transferred only to be
+/// refused by Android; the version check says so and stops there.
+#[test]
+fn an_older_apk_than_the_installed_one_stops_the_version_check() {
+    let mut app = with_saved_vin();
+    advance_live(&mut app, INVENTORY);
+    app.dialog = Some(Dialog::Progress);
+    app.apks
+        .push(example_apk("Sample.apk", "com.example.sample"));
+    let file_version = app.apks[0].metadata.as_ref().unwrap().version_code.unwrap();
+    app.maintenance.package_request = Some(PackageRequest::new(1, INVENTORY));
+
+    app.apply(Event::PackageVersions {
+        request: 1,
+        result: Ok(BTreeMap::from([(
+            "com.example.sample".to_owned(),
+            file_version + 1,
+        )])),
+    });
+
+    assert_eq!(app.maintenance.steps().current(), Some(INVENTORY));
+    assert_eq!(app.maintenance.steps().outcome(), Outcome::Failure);
+    assert_eq!(app.maintenance.package_report.as_ref().unwrap().newer, 1);
+    assert!(
+        app.logs
+            .iter()
+            .any(|line| line.contains("newer than") || line.contains("Android does not")),
+        "{:?}",
+        app.logs
+    );
+}
+
 /// A worker that panics still answers: the window's busy state is cleared
 /// only by that answer, and a stage nobody answers for would keep the window
 /// from closing for good.
