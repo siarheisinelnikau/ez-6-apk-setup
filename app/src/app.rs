@@ -116,6 +116,7 @@ struct App {
     reading_apks: bool,
     next_package_request: u64,
     next_install_request: u64,
+    close_after_install: bool,
     settings: Settings,
     settings_saved: bool,
     save_pending: bool,
@@ -254,6 +255,7 @@ impl App {
             reading_apks: false,
             next_package_request: 0,
             next_install_request: 0,
+            close_after_install: false,
             settings,
             settings_saved: true,
             save_pending: false,
@@ -340,6 +342,7 @@ impl App {
         if self.maintenance.mode.sync_vin(ready) {
             self.cancel_adb_check();
             self.cancel_package_check();
+            self.cancel_install_stage();
             self.maintenance.package_report = None;
             self.maintenance.adb = None;
             self.maintenance.target_serial = None;
@@ -377,9 +380,11 @@ impl App {
                 if let Some(adb) = &adb {
                     self.log(format!("ADB: {}", adb.path.display()));
                 }
-                self.maintenance
-                    .steps_mut()
-                    .record_adb_client(adb.is_some());
+                if self.maintenance.mode.is_live() {
+                    self.maintenance
+                        .steps_mut()
+                        .record_adb_client(adb.is_some());
+                }
                 if adb.is_none() {
                     self.log_text(
                         "< No working ADB client found.",
@@ -441,24 +446,24 @@ impl App {
                 }
                 // One head unit package can only be installed from one file,
                 // so a repeated package replaces the file already listed.
-                let incoming = files
-                    .iter()
-                    .filter_map(|file| file.metadata.as_ref().ok())
-                    .map(|metadata| metadata.package.as_str())
-                    .collect::<Vec<_>>();
-                let repeated = |apk: &Apk| {
-                    apk.metadata
-                        .as_ref()
-                        .is_ok_and(|metadata| incoming.contains(&metadata.package.as_str()))
-                };
-                let replaced = self.apks.iter().filter(|apk| repeated(apk)).count();
+                let mut replaced = 0;
+                for file in files {
+                    if let Ok(incoming) = &file.metadata {
+                        let before = self.apks.len();
+                        self.apks.retain(|apk| {
+                            !apk.metadata
+                                .as_ref()
+                                .is_ok_and(|metadata| metadata.package == incoming.package)
+                        });
+                        replaced += before - self.apks.len();
+                    }
+                    self.apks.push(file);
+                }
                 if replaced > 0 {
-                    self.apks.retain(|apk| !repeated(apk));
                     self.log(format!(
                         "< Replaced {replaced} APK(s) already listed for the same package"
                     ));
                 }
-                self.apks.extend(files);
                 self.apps_top = self
                     .apps_top
                     .min(self.apks.len().saturating_sub(ui::APPS_VISIBLE));
@@ -471,7 +476,12 @@ impl App {
                 request,
                 step,
                 result,
-            } => self.finish_install_stage(request, step, result),
+            } => {
+                self.finish_install_stage(request, step, result);
+                if self.close_after_install && self.maintenance.install.is_none() {
+                    self.close();
+                }
+            }
             Event::RemovalInventory(result) => self.receive_removal_inventory(result),
             Event::RemovalProgress(stage, done, total) => {
                 if let Phase::Running { cancel, .. } = &self.removal.phase {

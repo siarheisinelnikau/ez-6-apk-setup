@@ -89,7 +89,7 @@ The install service reads three settings at every start:
 
 ### The InstallHelper utility: where to get it and where to upload it
 
-The workaround is to install APKs directly through the `PackageInstaller` API, without the `INSTALL_FROM_ADB` flag. A small Java utility, `InstallHelper`, does this: it obtains the system context, creates a `MODE_FULL_INSTALL` session, streams the APK into the session as `base.apk`, and commits it through a `PendingIntent` on behalf of `com.android.shell`. The commit is asynchronous, so the utility then polls the package manager itself — which is where the package name and `versionCode` in the command line come from. It installs no service, registers no receiver and asks for no rights beyond the ordinary shell account.
+The bundled `InstallHelper` uses Android's `PackageInstaller` API. It checks the transferred APK's package name and numeric version, writes the APK to a session, and requests a commit. Android's session callback reports the result, and a package manager query verifies the installed version. The Windows app checks that Android user 0 is active before launching the helper. Installation still depends on the head unit's firmware and policy.
 
 The utility is already on the head unit. Check it:
 
@@ -97,12 +97,12 @@ The utility is already on the head unit. Check it:
 adb shell ls -l /data/local/tmp/InstallHelper.dex
 ```
 
-The file is about 5 KB. If it is missing, build the utility from the `docs/InstallHelper.java` source in this repository — with `scripts/build-helper.ps1` (needs a JDK and an Android SDK with Build-Tools) or by hand: compile the class against `android.jar`, convert it to DEX with `d8` from the Android SDK Build-Tools, and upload it to the head unit. The script is the safer route: `d8` has to be given every compiled class, and a hand-written command is where that gets forgotten:
+To rebuild the bundled file, run `scripts/build-helper.ps1` with a JDK and an Android SDK with Build-Tools. The build passes every compiled class to `d8`, including the session callback:
 
 ```powershell
 .\scripts\build-helper.ps1
 javac --release 8 -cp android.jar -d classes docs\InstallHelper.java
-d8 --release --lib android.jar --min-api 29 --output dex classes\InstallHelper.class
+d8 --release --lib android.jar --min-api 29 --output dex classes\InstallHelper.class 'classes\InstallHelper$SessionResult.class'
 adb push dex\classes.dex /data/local/tmp/InstallHelper.dex
 adb shell chmod 644 /data/local/tmp/InstallHelper.dex
 ```
@@ -132,7 +132,7 @@ Upload both the utility and the APKs to `/data/local/tmp` on the head unit only.
 adb shell 'CLASSPATH=/data/local/tmp/InstallHelper.dex app_process /system/bin InstallHelper /data/local/tmp/app.apk <package> <versionCode>'
 ```
 
-Success prints two lines with the session number: `session=…` and `committed=…`. After committing, the utility polls the package manager, so `committed=…` only appears once the requested version is really installed; verifying it is still worth the trouble:
+Success prints `session=…` and `committed=…` with the same session ID. Android must confirm that session and the package manager must report the requested version. To verify the installed package independently:
 
 ```powershell
 adb shell 'pm list packages -3'
@@ -146,10 +146,10 @@ The app must appear among third-party packages (`pm list packages -3`) with the 
 
 The package whitelist and the allowed installers are baked into the firmware (the `ro.config.adb_install_package` and `ro.config.default_app_installer` sysprops) — we never populate or change them, and a reboot does not touch them either.
 
-Installation through `InstallHelper` does not restart the head unit and does not change any settings — it works at any point in a session:
+The helper can attempt first-time installs and updates during an authorized ADB session. The firmware makes the admission decision for each installation:
 
-- **updating an already installed app** always works;
-- **the first installation of a new package** can be declined by the firmware policy (`not support adb install <package>`) — the head unit's answer is visible in the log; retry the installation later.
+- **Updates** can be rejected for reasons such as a signature mismatch or a downgrade.
+- **First-time installs** can be declined by the firmware policy (`not support adb install <package>`). The Windows log shows the session outcome and any available package diagnostics.
 
 The shell password after a head unit reboot is entered by the app automatically (stored in preferences, **ADB shell password**); change it there if needed.
 
@@ -193,7 +193,8 @@ Notes:
 | `System server has no access to read file … fuse` | The APK is in `/sdcard` | Move it to `/data/local/tmp` |
 | `INSTALL_FAILED_VERSION_DOWNGRADE` | The APK is older than the installed version | Uninstall the app, then install again |
 | `session=…` printed but no package | The package name or `versionCode` passed to the utility is wrong — that is what it waits for | Re-check the values from `aapt dump badging`, retry |
-| `failed=… is not installed` | The firmware rejected the session; the head unit log has the reason | `adb logcat -d`, then uninstall the app or install a newer version |
+| `failed=…` | The helper could not stage the APK or Android reported a failed session | Read the helper response and the head unit log |
+| `unconfirmed=…` | The final session result or the expected version could not be verified | Check installed versions before retrying |
 | Service PIN rejected | The code is tied to the head unit's date | Enter the code for the current date |
 
 The shell password is stored as plain text in `%LOCALAPPDATA%\MazdaEZ6Installer\settings.json`.

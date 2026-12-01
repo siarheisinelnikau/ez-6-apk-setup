@@ -75,6 +75,7 @@ impl Mode {
     /// Debug builds let the operator switch the dialog to the other list. The
     /// run that comes back is a fresh one: the demo answers for a head unit
     /// that was never asked, so its answers are not carried over.
+    #[cfg(debug_assertions)]
     pub(super) fn toggled(&self, vin_ready: bool, adb_available: bool) -> Self {
         if self.is_live() {
             Self::demo()
@@ -185,6 +186,7 @@ impl Launch {
     }
 
     /// Debug builds offer to switch a real run over to the demo.
+    #[cfg(debug_assertions)]
     pub(super) fn offers_the_demo_toggle(self) -> bool {
         self == Self::HeadUnit
     }

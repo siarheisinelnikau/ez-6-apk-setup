@@ -89,7 +89,7 @@ Failure [INSTALL_FAILED_INTERNAL_ERROR]
 
 ### Утилита InstallHelper: где взять и куда загрузить
 
-Обходное решение — ставить APK напрямую через `PackageInstaller` API, без флага `INSTALL_FROM_ADB`. Для этого служит небольшая Java-утилита `InstallHelper`: она получает системный контекст, создаёт сессию `MODE_FULL_INSTALL`, пишет APK в сессию как `base.apk` и коммитит её через `PendingIntent` от имени `com.android.shell`. Коммит асинхронен, поэтому утилита затем сама опрашивает менеджер пакетов — откуда и берутся имя пакета и `versionCode` в командной строке. Никаких служб, приёмников событий и прав, кроме обычных прав шелла, на ГУ не требуется.
+Встроенный `InstallHelper` использует Android PackageInstaller. Он сверяет имя пакета и числовой код версии переданного APK, записывает APK в сессию и запрашивает установку. Android сообщает результат сессии, после чего помощник сверяет установленную версию. Перед запуском помощника Windows-утилита проверяет, что в Android активен пользователь 0. Возможность установки зависит от прошивки и её политики.
 
 Утилита уже лежит на ГУ. Проверьте:
 
@@ -97,12 +97,12 @@ Failure [INSTALL_FAILED_INTERNAL_ERROR]
 adb shell ls -l /data/local/tmp/InstallHelper.dex
 ```
 
-Файл весит около 5 КБ. Если его нет, соберите утилиту из исходника `docs/InstallHelper.java` в этом репозитории — скриптом `scripts/build-helper.ps1` (нужны JDK и Android SDK с Build-Tools) или вручную: скомпилируйте класс против `android.jar`, превратите в DEX утилитой `d8` из Android SDK Build-Tools и загрузите на ГУ. Скрипт надёжнее — `d8` нужно передать все скомпилированные классы, и при ручной сборке об этом легко забыть:
+Чтобы пересобрать встроенный файл, запустите `scripts/build-helper.ps1` с JDK и Android SDK с Build-Tools. Для ручной сборки передайте `d8` все классы, включая обработчик результата сессии:
 
 ```powershell
 .\scripts\build-helper.ps1
 javac --release 8 -cp android.jar -d classes docs\InstallHelper.java
-d8 --release --lib android.jar --min-api 29 --output dex classes\InstallHelper.class
+d8 --release --lib android.jar --min-api 29 --output dex classes\InstallHelper.class 'classes\InstallHelper$SessionResult.class'
 adb push dex\classes.dex /data/local/tmp/InstallHelper.dex
 adb shell chmod 644 /data/local/tmp/InstallHelper.dex
 ```
@@ -132,7 +132,7 @@ adb shell chmod 644 /data/local/tmp/InstallHelper.dex
 adb shell 'CLASSPATH=/data/local/tmp/InstallHelper.dex app_process /system/bin InstallHelper /data/local/tmp/app.apk <пакет> <versionCode>'
 ```
 
-Успех — две строки с номером сессии: `session=…` и `committed=…`. После коммита утилита опрашивает менеджер пакетов, так что `committed=…` появляется, только когда указанная версия действительно установлена; сверить результат всё равно стоит:
+При успехе `session=…` и `committed=…` содержат один и тот же номер сессии. Android должен подтвердить успех этой сессии, а менеджер пакетов — запрошенную версию. Установленный пакет можно сверить отдельно:
 
 ```powershell
 adb shell 'pm list packages -3'
@@ -146,10 +146,10 @@ adb logcat -d -v time | Select-String -Pattern 'Integrity check passed|PACKAGE_A
 
 Белый список пакетов и разрешённых установщиков зашит в прошивку (sysprop'ы `ro.config.adb_install_package` и `ro.config.default_app_installer`) — мы его не заполняем и не меняем; ребут его тоже не трогает.
 
-Установка через `InstallHelper` не перезагружает ГУ и не меняет настроек — она работает в любой момент сессии:
+Помощник запускает установку новых приложений и обновлений в авторизованной ADB-сессии. Решение о допуске принимает прошивка:
 
-- **обновление уже установленного приложения** проходит всегда;
-- **первая установка нового пакета** может отклоняться политикой прошивки (`not support adb install <пакет>`) — ответ ГУ виден в журнале; повторите установку позже.
+- **Обновление** может быть отклонено, например, при несовпадении подписи или понижении версии.
+- **Первая установка** может быть отклонена политикой прошивки (`not support adb install <пакет>`). Журнал Windows показывает итог сессии и доступную диагностику пакета.
 
 Пароль оболочки после перезагрузки ГУ приложение вводит само (хранится в параметрах, «Пароль ADB shell»); при необходимости измените его там же.
 
@@ -193,7 +193,8 @@ adb logcat -d -v time | Select-String -Pattern 'Integrity check passed|PACKAGE_A
 | `System server has no access to read file … fuse` | APK лежит в `/sdcard` | Перенести в `/data/local/tmp` |
 | `INSTALL_FAILED_VERSION_DOWNGRADE` | APK старее установленной версии | Удалить приложение, поставить заново |
 | `session=…` есть, пакета нет | Неверно указаны имя пакета или `versionCode` — утилита ждёт именно их | Сверить данные из `aapt dump badging`, повторить установку |
-| `failed=… is not installed` | Прошивка отклонила сессию; причину пишет лог ГУ | `adb logcat -d`, затем удалить приложение или поставить версию свежее |
+| `failed=…` | Помощник не смог подготовить APK или Android сообщил о сбое сессии | Посмотрите ответ помощника и журнал ГУ |
+| `unconfirmed=…` | Не удалось подтвердить результат сессии или ожидаемую версию | Сверьте установленные версии перед повтором |
 | Сервисный код не принят | Код привязан к дате на экране ГУ | Ввести код для текущей даты |
 
 Пароль оболочки хранится в открытом виде в `%LOCALAPPDATA%\MazdaEZ6Installer\settings.json`.

@@ -8,6 +8,11 @@ impl App {
         if self.cancel_removal() {
             return;
         }
+        if self.maintenance.install.is_some() {
+            self.close_after_install = true;
+            self.cancel_install_stage();
+            return;
+        }
         self.stop_motion();
         self.cancel_adb_check();
         self.cancel_package_check();
@@ -168,6 +173,7 @@ impl App {
             Dialog::Progress => {
                 self.cancel_adb_check();
                 self.cancel_package_check();
+                self.cancel_install_stage();
                 self.focus = Some(Action::OpenProgress);
                 self.start_motion(Motion::Step {
                     from: self.maintenance.steps().fraction(),
@@ -217,6 +223,7 @@ impl App {
             Action::ProgressMode if self.launch.offers_the_demo_toggle() => {
                 self.cancel_adb_check();
                 self.cancel_package_check();
+                self.cancel_install_stage();
                 let vin_ready = self.vin_ready();
                 let adb_available = self.adb.is_some();
                 self.maintenance.mode = self.maintenance.mode.toggled(vin_ready, adb_available);
@@ -289,8 +296,11 @@ impl App {
 
     pub(super) fn request_progress_check(&mut self) {
         if self.window.is_null()
+            || self.dialog != Some(Dialog::Progress)
             || !self.maintenance.mode.polls_the_head_unit()
             || self.opening_settings
+            || self.maintenance.install.is_some()
+            || matches!(self.removal.phase, Phase::Running { .. })
             || self.maintenance.steps().outcome() != Outcome::Pending
         {
             return;
@@ -307,7 +317,12 @@ impl App {
             self.request_package_check(step);
             return;
         }
-        if (INSTALLER_CHECK..=INSTALL).contains(&step) {
+        if self
+            .maintenance
+            .steps()
+            .kind()
+            .is_some_and(StepKind::is_install_stage)
+        {
             // A live installation runs the environment check, the helper
             // deployment, the transfer, and the installation. The head unit
             // restart, the reconnection, and the approval check stay marked
