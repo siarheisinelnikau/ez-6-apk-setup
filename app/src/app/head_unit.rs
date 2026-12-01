@@ -219,6 +219,7 @@ impl App {
     /// entering the shell password, and two password exchanges then raced on
     /// the head unit.
     pub(super) fn cancel_package_check(&mut self) {
+        self.maintenance.package_recheck = false;
         if let Some(request) = self.maintenance.package_request.as_ref() {
             if !request.cancelled.swap(true, Ordering::Relaxed) {
                 self.mark_dirty();
@@ -409,7 +410,20 @@ impl App {
     }
 
     pub(super) fn request_package_check(&mut self, step: usize) {
-        if self.maintenance.package_request.is_some() || self.reading_apks {
+        if let Some(active) = &self.maintenance.package_request {
+            // A cancelled check still holds the head unit until its worker
+            // answers; the new one is started then instead of being lost.
+            if active.cancelled.load(Ordering::Relaxed) && !self.maintenance.package_recheck {
+                self.maintenance.package_recheck = true;
+                self.log_text(
+                    "< The previous check is still stopping; the new one starts as soon as it has.",
+                    "< Предыдущая проверка ещё останавливается; новая начнётся сразу после неё.",
+                );
+                self.mark_dirty();
+            }
+            return;
+        }
+        if self.reading_apks {
             return;
         }
         let (Some(adb), Some(serial)) =
@@ -480,8 +494,15 @@ impl App {
         self.maintenance.package_request = None;
         self.mark_dirty();
         // A cancelled check is only reporting that it has let go of the head
-        // unit; whatever it read is no longer what anyone asked for.
-        if cancelled || self.maintenance.steps().current() != Some(step) {
+        // unit; whatever it read is no longer what anyone asked for, but a
+        // check asked for meanwhile can start now.
+        if cancelled {
+            if std::mem::take(&mut self.maintenance.package_recheck) {
+                self.request_progress_check();
+            }
+            return;
+        }
+        if self.maintenance.steps().current() != Some(step) {
             return;
         }
         if !self.maintenance.mode.accepts_head_unit_results() {

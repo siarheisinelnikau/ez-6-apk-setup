@@ -308,7 +308,7 @@ impl App {
             || !self.maintenance.mode.polls_the_head_unit()
             || self.opening_settings
             || self.maintenance.install.is_some()
-            || matches!(self.removal.phase, Phase::Running { .. })
+            || matches!(self.removal.phase, Phase::Running { .. } | Phase::Loading)
             || self.update_in_progress()
             || self.maintenance.steps().outcome() != Outcome::Pending
         {

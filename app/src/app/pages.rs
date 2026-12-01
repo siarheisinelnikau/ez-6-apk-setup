@@ -151,6 +151,16 @@ impl App {
         if self.scanning || self.opening_settings {
             return;
         }
+        // Opening Settings enters the shell password after a reboot; two
+        // password exchanges at once would race on the head unit.
+        if self.head_unit_busy() {
+            self.log_text(
+                "< Wait for the head unit to finish the current operation, then open Settings.",
+                "< Дождитесь, пока ГУ завершит текущую операцию, затем откройте настройки.",
+            );
+            self.mark_dirty();
+            return;
+        }
         let (Some(adb), Device::Ready(serial)) = (self.adb.clone(), &self.device) else {
             self.log_text(
                 "< Connect one head unit first.",

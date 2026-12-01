@@ -897,6 +897,62 @@ fn a_different_head_unit_drops_the_list_and_refuses_removal() {
     ));
 }
 
+fn app_with_unstarted_adb() -> App {
+    let mut app = with_saved_vin();
+    app.window = std::ptr::dangling_mut::<std::ffi::c_void>();
+    app.adb = Some(adb::Adb {
+        path: PathBuf::from("adb-that-is-never-started.exe"),
+    });
+    app.device = Device::Ready("head-unit".to_owned());
+    app.maintenance.target_serial = Some("head-unit".to_owned());
+    app
+}
+
+/// A check asked for while a cancelled one is still letting go of the head
+/// unit is not lost: it starts as soon as the cancelled one has answered.
+#[test]
+fn a_check_asked_for_while_a_cancelled_one_stops_starts_after_it() {
+    let mut app = app_with_unstarted_adb();
+    advance_live(&mut app, INVENTORY);
+    app.dialog = Some(Dialog::Progress);
+    app.next_package_request = 1;
+    app.maintenance.package_request = Some(PackageRequest::new(1, INVENTORY));
+    app.perform(Action::CancelProgressCheck);
+
+    app.perform(Action::CheckProgressAdb);
+    assert_eq!(app.maintenance.package_request.as_ref().unwrap().id, 1);
+
+    app.apply(Event::PackageVersions {
+        request: 1,
+        result: Err("The package check was cancelled".to_owned()),
+    });
+    let restarted = app.maintenance.package_request.as_ref().unwrap();
+    assert_eq!(restarted.id, 2);
+    assert!(!restarted.cancelled.load(Ordering::Relaxed));
+}
+
+/// Opening Settings and reading the installed apps both enter the shell
+/// password after a reboot, so neither runs beside another head unit job.
+#[test]
+fn head_unit_jobs_wait_for_one_another() {
+    let mut app = app_with_unstarted_adb();
+    app.maintenance.install = Some(PackageRequest::new(1, INSTALL));
+    app.perform(Action::DeviceSettings);
+    assert!(!app.opening_settings);
+
+    let mut app = app_with_unstarted_adb();
+    advance_live(&mut app, INVENTORY);
+    app.maintenance.package_request = Some(PackageRequest::new(1, INVENTORY));
+    app.perform(Action::OpenInstalled);
+    assert!(matches!(app.removal.phase, Phase::Idle));
+    // Once the check has answered, the list is read.
+    app.apply(Event::PackageVersions {
+        request: 1,
+        result: Err("unavailable".to_owned()),
+    });
+    assert!(matches!(app.removal.phase, Phase::Loading));
+}
+
 #[test]
 fn closing_during_a_removal_closes_once_the_batch_has_reported() {
     let mut app = with_saved_vin();
