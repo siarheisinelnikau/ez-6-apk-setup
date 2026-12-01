@@ -38,6 +38,16 @@ fn main() {
         .expect("read ADB package version");
     println!("cargo:rustc-env=BUNDLED_ADB_VERSION={version}");
 
+    // A key that cannot be read would only show up as every update being
+    // refused, long after the build that carried it was shipped.
+    println!("cargo:rerun-if-env-changed=MAZDA_EZ6_UPDATE_KEY");
+    if let Ok(key) = std::env::var("MAZDA_EZ6_UPDATE_KEY") {
+        assert!(
+            key.is_empty() || (key.len() == 128 && key.bytes().all(|byte| byte.is_ascii_hexdigit())),
+            "MAZDA_EZ6_UPDATE_KEY must be the 128 hexadecimal characters scripts/new-update-key.ps1 prints"
+        );
+    }
+
     let helper = std::path::Path::new("Assets/helper/InstallHelper.dex");
     println!("cargo:rerun-if-changed={}", helper.display());
     assert!(

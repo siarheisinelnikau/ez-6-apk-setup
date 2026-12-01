@@ -26,6 +26,8 @@ jobs:
     env:
       CARGO_TARGET_DIR: app/target
       MAZDA_EZ6_RELEASE_REPOSITORY: ${{ vars.MAZDA_EZ6_RELEASE_REPOSITORY || github.repository }}
+      # The public key updates are checked against (scripts/new-update-key.ps1).
+      MAZDA_EZ6_UPDATE_KEY: ${{ vars.MAZDA_EZ6_UPDATE_KEY }}
     outputs:
       filename: ${{ steps.package.outputs.filename }}
     steps:
@@ -42,9 +44,12 @@ jobs:
         run: cargo test --manifest-path app/Cargo.toml --locked
       - name: Build
         run: cargo build --manifest-path app/Cargo.toml --release --locked
-      - name: Package executable and checksum
+      - name: Package executable, checksum and signature
         id: package
         shell: pwsh
+        env:
+          # Only this step sees the signing key, and only a tag build uses it.
+          MAZDA_EZ6_UPDATE_SIGNING_KEY: ${{ github.ref_type == 'tag' && secrets.MAZDA_EZ6_UPDATE_SIGNING_KEY || '' }}
         run: |
           $version = (cargo metadata --manifest-path app/Cargo.toml --locked --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
           if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
@@ -55,6 +60,14 @@ jobs:
           Copy-Item app/target/release/EZ6APKSetup.exe "dist/$file"
           $hash = (Get-FileHash -Algorithm SHA256 "dist/$file").Hash.ToLowerInvariant()
           "$hash  $file" | Set-Content "dist/$file.sha256" -Encoding ascii
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            # A release the updater cannot verify would never be offered, so a
+            # tag without the key pair fails here instead of in the field.
+            if (-not $env:MAZDA_EZ6_UPDATE_KEY -or -not $env:MAZDA_EZ6_UPDATE_SIGNING_KEY) {
+              throw 'Set the MAZDA_EZ6_UPDATE_KEY variable and the MAZDA_EZ6_UPDATE_SIGNING_KEY secret (scripts/new-update-key.ps1)'
+            }
+            ./scripts/sign-update.ps1 -Executable "dist/$file" -Version $version
+          }
           "filename=$file" >> $env:GITHUB_OUTPUT
       - uses: actions/upload-artifact@v4
         with:
@@ -85,5 +98,5 @@ jobs:
           set -euo pipefail
           cd dist
           sha256sum --check "$RELEASE_FILE.sha256"
-          gh release create "$GITHUB_REF_NAME" "$RELEASE_FILE" "$RELEASE_FILE.sha256" \
+          gh release create "$GITHUB_REF_NAME" "$RELEASE_FILE" "$RELEASE_FILE.sha256" "$RELEASE_FILE.sig" \
             --verify-tag --draft --title "EZ-6 APK Setup $GITHUB_REF_NAME" --notes-file ../RELEASE_NOTES.md

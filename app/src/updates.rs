@@ -1,7 +1,10 @@
 //! GitHub Releases updater, based on the Windows updater in Desktop Radio.
-//! The new executable is downloaded, hashed and verified beside the running
-//! one, and only a small copy of the running one is left behind to move it
-//! into place once the process has exited.
+//! A release is only offered when it carries the publisher's signature (see
+//! `signature`). The new executable is downloaded, hashed and verified beside
+//! the running one, and only a small copy of the running one is left behind
+//! to move it into place once the process has exited.
+
+mod signature;
 
 use crate::{http::Response, model::data_dir};
 use anyhow::{bail, ensure, Context, Result};
@@ -32,6 +35,8 @@ pub struct Release {
     repository: &'static str,
     pub(crate) executable: Asset,
     pub(crate) checksum: Asset,
+    pub(crate) signature: Asset,
+    key: &'static str,
 }
 
 #[derive(Deserialize)]
@@ -57,7 +62,9 @@ pub enum Check {
 }
 
 pub fn check() -> Result<Check> {
-    let Some(repository) = REPOSITORY else {
+    // Without a key there is nothing to tell the publisher's release from
+    // anyone else's, so no release is offered.
+    let (Some(repository), Some(key)) = (REPOSITORY, signature::update_key()) else {
         return Ok(Check::Unconfigured);
     };
     let valid_part = |part: &str| {
@@ -120,11 +127,20 @@ pub fn check() -> Result<Check> {
     let Some(checksum) = response.assets.iter().find(|asset| asset.name == name) else {
         return Ok(Check::NoRelease);
     };
+    let name = format!("{}.sig", executable.name);
+    let Some(signature) = response.assets.iter().find(|asset| asset.name == name) else {
+        bail!(
+            "Release {} has no signature ({name}); it was not published by the release workflow",
+            response.tag_name
+        );
+    };
     ensure!(
         executable.id != 0
             && checksum.id != 0
+            && signature.id != 0
             && (1..=MAX_EXE).contains(&executable.size)
-            && (64..=1024).contains(&checksum.size),
+            && (64..=1024).contains(&checksum.size)
+            && (128..=256).contains(&signature.size),
         "Invalid release asset size"
     );
     Ok(Check::New(Release {
@@ -132,6 +148,8 @@ pub fn check() -> Result<Check> {
         repository,
         executable: executable.clone(),
         checksum: checksum.clone(),
+        signature: signature.clone(),
+        key,
     }))
 }
 
@@ -248,6 +266,15 @@ pub fn download(release: &Release, progress: impl Fn(u8)) -> Result<()> {
         checksum.len() == 64 && checksum.bytes().all(|byte| byte.is_ascii_hexdigit()),
         "Invalid SHA-256 checksum"
     );
+    // The signature vouches for this checksum, so it is checked before a byte
+    // of the executable is fetched; the download is then held to the checksum.
+    let signature_bytes =
+        open(release.repository, &release.signature, token.as_deref())?.collect(256)?;
+    signature::verify(
+        release.key,
+        &signature::statement(&release.version, &release.executable.name, &checksum),
+        std::str::from_utf8(&signature_bytes).context("Invalid update signature file")?,
+    )?;
     let key = format!(
         "{:x}-{:x}",
         std::process::id(),
