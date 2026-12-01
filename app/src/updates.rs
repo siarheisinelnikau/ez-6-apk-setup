@@ -1,4 +1,8 @@
-// GitHub Releases updater, based on the Windows updater in Desktop Radio.
+//! GitHub Releases updater, based on the Windows updater in Desktop Radio.
+//! The new executable is downloaded, hashed and verified beside the running
+//! one, and only a small copy of the running one is left behind to move it
+//! into place once the process has exited.
+
 use crate::{http::Response, model::data_dir};
 use anyhow::{bail, ensure, Context, Result};
 use semver::Version;

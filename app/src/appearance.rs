@@ -1,3 +1,7 @@
+//! What the window can be made to look like, and the language it speaks.
+//! Both are preferences the operator picks, so they are serializable and
+//! carry no drawing code: the palette lives with the drawing.
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Language {
     #[default]

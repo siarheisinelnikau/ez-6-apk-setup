@@ -1,3 +1,6 @@
+//! The startup artwork: the night scene the splash draws, and the two
+//! surfaces the dissolve out of it needs.
+
 use super::{Center, Draw, A, HEIGHT, WIDTH};
 use crate::canvas::{rgb, with_opacity, Canvas, RasterImage};
 use anyhow::Result;

@@ -1,10 +1,11 @@
-// The window, hit testing, and on-demand drawing follow Desktop Radio (GPLv3).
-//
-// `App` is the window: the Win32 handle, the timers, the state below, and
-// nothing car-specific. What the window does lives beside it in this
-// directory — `head_unit` runs the ADB commands, `actions` decides what a
-// click means, `render` draws, and `view_model` says what is drawn.
-#![allow(unsafe_op_in_unsafe_fn)]
+//! The window and everything the operator does to it.
+//!
+//! `App` is the window: the Win32 handle, the timers, the state below, and
+//! nothing car-specific. What the window does lives beside it in this
+//! directory — `head_unit` runs the ADB commands, `actions` decides what a
+//! click means, `render` draws, and `view_model` says what is drawn.
+//!
+//! The window, hit testing, and on-demand drawing follow Desktop Radio (GPLv3).
 
 use std::{
     collections::BTreeMap,

@@ -1,3 +1,8 @@
+//! The maintenance workflow as data: the steps it shows, the outcome each
+//! one can reach, and the rules for moving between them. Nothing here knows
+//! about the head unit, the window, or the demo — it is the state machine
+//! both of those drive, which is why the two can never disagree.
+
 pub struct Step {
     pub kind: StepKind,
     pub name: (&'static str, &'static str),
@@ -45,6 +50,49 @@ impl StepKind {
             self,
             Self::InstallerCheck | Self::InstallerPrepare | Self::Transfer | Self::Install
         )
+    }
+
+    /// What a live run says this step does. The step table describes the
+    /// firmware installer API that the demo rehearses; a live run drives the
+    /// installer helper this program uploads, and names the work it can
+    /// actually point at. `None` keeps the step's own wording for both.
+    pub fn live_purpose(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::InstallerCheck => Some((
+                "Authorize ADB shell and verify the installer helper.",
+                "Авторизуем ADB shell и проверяем компонент установки.",
+            )),
+            Self::InstallerPrepare => Some((
+                "Upload the installer helper and verify its checksum.",
+                "Передаём компонент установки и сверяем контрольную сумму.",
+            )),
+            Self::Transfer => Some((
+                "Send the APKs that need installing to the head unit.",
+                "Передаём на ГУ APK, которые нужно установить.",
+            )),
+            Self::Summary => Some((
+                "Review matches, missing apps, other versions\nand packages that could not be verified.",
+                "Посмотрите, какие версии совпали, чего нет\nна ГУ и какие пакеты не удалось сверить.",
+            )),
+            _ => None,
+        }
+    }
+
+    /// What a live run reports for an outcome the step table only words for
+    /// the firmware installer API: the helper it checked, not the API it
+    /// could not reach.
+    pub fn live_outcome(self, outcome: Outcome) -> Option<(&'static str, &'static str)> {
+        match (self, outcome) {
+            (Self::InstallerPrepare, Outcome::Success) => Some((
+                "The installer helper is ready.",
+                "Компонент установки готов.",
+            )),
+            (Self::InstallerCheck, Outcome::AlreadyPresent) => Some((
+                "The installer helper is verified.",
+                "Компонент установки проверен.",
+            )),
+            _ => None,
+        }
     }
 }
 

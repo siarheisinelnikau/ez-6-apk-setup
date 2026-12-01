@@ -1,3 +1,6 @@
+//! The binary `AndroidManifest.xml` inside an APK, read for the two values
+//! the workflow needs: the package name and the version code.
+
 use super::Metadata;
 use anyhow::{bail, ensure, Context, Result};
 

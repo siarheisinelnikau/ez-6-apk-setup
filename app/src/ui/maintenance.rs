@@ -263,25 +263,12 @@ impl Draw<'_> {
             false,
             11,
         );
-        let purpose = match (demo, step.kind) {
-            (false, StepKind::InstallerCheck) => self.t(
-                "Authorize ADB shell and verify the installer helper.",
-                "Авторизуем ADB shell и проверяем компонент установки.",
-            ),
-            (false, StepKind::InstallerPrepare) => self.t(
-                "Upload the installer helper and verify its checksum.",
-                "Передаём компонент установки и сверяем контрольную сумму.",
-            ),
-            (false, StepKind::Transfer) => self.t(
-                "Send the APKs that need installing to the head unit.",
-                "Передаём на ГУ APK, которые нужно установить.",
-            ),
-            (false, StepKind::Summary) => self.t(
-                "Review matches, missing apps, other versions\nand packages that could not be verified.",
-                "Посмотрите, какие версии совпали, чего нет\nна ГУ и какие пакеты не удалось сверить.",
-            ),
-            _ => self.t(step.purpose.0, step.purpose.1),
+        let purpose = if demo {
+            step.purpose
+        } else {
+            step.kind.live_purpose().unwrap_or(step.purpose)
         };
+        let purpose = self.t(purpose.0, purpose.1);
         for (line, text) in purpose
             .lines()
             .flat_map(|line| wrap_line(line, 47))
@@ -305,6 +292,11 @@ impl Draw<'_> {
         );
 
         let adb_step = !demo && step.kind.can_check_adb();
+        let live = if demo {
+            None
+        } else {
+            step.kind.live_outcome(outcome)
+        };
         let ((en, ru), color) = match outcome {
             Outcome::Pending if adb_step && selected_current && check_cancelled => {
                 (("Check cancelled.", "Проверка отменена."), p.muted)
@@ -324,22 +316,11 @@ impl Draw<'_> {
             ),
             Outcome::Pending if selected_current && installing => (step.pending, p.accent),
             Outcome::Pending => (step.pending, p.muted),
-            Outcome::Success if !demo && step.kind == StepKind::InstallerPrepare => (
-                (
-                    "The installer helper is ready.",
-                    "Компонент установки готов.",
-                ),
-                p.good,
-            ),
+            Outcome::Success | Outcome::AlreadyPresent if live.is_some() => {
+                (live.unwrap_or(step.success), p.good)
+            }
             Outcome::Success => (step.success, p.good),
             Outcome::AlreadyPresent if adb_step => (step.success, p.good),
-            Outcome::AlreadyPresent if !demo && step.kind == StepKind::InstallerCheck => (
-                (
-                    "The installer helper is verified.",
-                    "Компонент установки проверен.",
-                ),
-                p.good,
-            ),
             Outcome::AlreadyPresent if step.kind == StepKind::InstallerCheck => (
                 (
                     "The installer API is already responding.",

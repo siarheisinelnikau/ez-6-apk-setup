@@ -1,3 +1,9 @@
+//! The `adb` client: unpacking the bundled binary and every command the
+//! head unit answers. Each command is bounded by a timeout and a size limit,
+//! because a head unit that has gone quiet has to be reported rather than
+//! waited on. The shell password never leaves the process, and never reaches
+//! a log line.
+
 use crate::model::{data_dir, write_atomic, Device, DEFAULT_PASSWORD};
 use anyhow::{bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};

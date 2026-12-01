@@ -1,6 +1,8 @@
+//! The applications on the head unit: the list, the selection, and the
+//! progress of a removal that is running.
+
 use super::*;
 use crate::removal::{Notice, Phase, Stage};
-use std::sync::atomic::Ordering;
 
 pub const INSTALLED_VISIBLE: usize = 8;
 const ROW_HEIGHT: f32 = 39.;
@@ -36,12 +38,9 @@ impl Draw<'_> {
                 p.muted,
             ),
             Phase::Running {
-                cancel,
-                stage,
-                done,
-                total,
+                stage, done, total, ..
             } => {
-                let label = if cancel.load(Ordering::Relaxed) {
+                let label = if state.phase.cancelling() {
                     self.t(
                         "Stopping after the current operation",
                         "Остановка после текущей операции",
@@ -261,12 +260,7 @@ impl Draw<'_> {
                     13,
                 );
             }
-            Phase::Running {
-                cancel,
-                done,
-                total,
-                ..
-            } => {
+            Phase::Running { done, total, .. } => {
                 self.progress(
                     A::new(44., 467., 608., 5.),
                     *done as f32 / (*total).max(1) as f32,
@@ -276,7 +270,7 @@ impl Draw<'_> {
                     Action::InstalledCancel,
                     self.t("Stop after current operation", "Остановить после текущей"),
                     false,
-                    !cancel.load(Ordering::Relaxed),
+                    !state.phase.cancelling(),
                     12,
                 );
             }

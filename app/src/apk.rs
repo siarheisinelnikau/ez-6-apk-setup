@@ -1,3 +1,6 @@
+//! The APK files the operator selected on the PC: what each one is for, and
+//! whether the head unit already has that version.
+
 use anyhow::{ensure, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
