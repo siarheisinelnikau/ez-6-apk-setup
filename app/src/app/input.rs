@@ -235,13 +235,6 @@ impl App {
     }
 
     pub(super) fn key(&mut self, key: u16) -> bool {
-        if self.dialog == Some(Dialog::Code)
-            && key == u16::from(b'V')
-            && unsafe { GetKeyState(VK_CONTROL as i32) } < 0
-        {
-            self.paste_code();
-            return true;
-        }
         match key {
             VK_ESCAPE => {
                 if self.confirm_clear_logs {
@@ -293,11 +286,6 @@ impl App {
                     Some(Action::Prefix) => {
                         self.settings.prefix.pop();
                         self.after_prefix_edit();
-                    }
-                    Some(Action::ServiceCode) if self.dialog == Some(Dialog::Code) => {
-                        self.service_code.pop();
-                        self.paste_failed = false;
-                        self.mark_dirty();
                     }
                     _ => return false,
                 }
@@ -361,15 +349,6 @@ impl App {
             {
                 self.settings.prefix.push(ch);
                 self.after_prefix_edit();
-            }
-            Some(Action::ServiceCode)
-                if self.dialog == Some(Dialog::Code)
-                    && ch.is_ascii_alphanumeric()
-                    && self.service_code.len() < self.settings.code_length.limit() =>
-            {
-                self.service_code.push(ch);
-                self.paste_failed = false;
-                self.mark_dirty();
             }
             _ => return false,
         }

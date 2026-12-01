@@ -44,11 +44,6 @@ impl App {
                     .then_some(self.maintenance.package_report.as_ref())
                     .flatten(),
             }),
-            Dialog::Code => DialogView::ServiceCode {
-                length: self.settings.code_length,
-                code: &self.service_code,
-                paste_failed: self.paste_failed,
-            },
         });
         View {
             page: self.page,

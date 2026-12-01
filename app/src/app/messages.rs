@@ -156,10 +156,6 @@ impl App {
             }
             WM_KEYDOWN => self.key(w as u16),
             WM_CHAR => self.utf16_char(w as u16),
-            WM_PASTE if self.dialog == Some(Dialog::Code) => {
-                self.paste_code();
-                true
-            }
             _ => false,
         };
         handled.then_some(0)

@@ -15,7 +15,6 @@ use crate::maintenance::{
 use crate::model::{format_size, ApkNotice, CodeLength, Device, DeviceNotice};
 use crate::pin;
 
-mod code_dialog;
 mod home;
 mod installed;
 mod logs;
@@ -120,7 +119,6 @@ pub enum Action {
     /// The prefix the engineering menu code is calculated with.
     Prefix,
     OpenProgress,
-    OpenCode,
     /// Copy one of the three offered engineering menu codes.
     CopyPin(usize),
     DialogClose,
@@ -138,9 +136,6 @@ pub enum Action {
     CheckProgressAdb,
     CancelProgressCheck,
     CodeLength(CodeLength),
-    ServiceCode,
-    CodePaste,
-    CodeClear,
     ScrollApps(i32),
     ScrollThumbApps,
     ScrollInstalled(i32),
@@ -151,10 +146,7 @@ pub enum Action {
 
 impl Action {
     pub fn is_text_input(self) -> bool {
-        matches!(
-            self,
-            Self::Vin(_) | Self::ServiceCode | Self::Password | Self::Prefix
-        )
+        matches!(self, Self::Vin(_) | Self::Password | Self::Prefix)
     }
 
     pub fn tabbable(self) -> bool {
@@ -247,11 +239,6 @@ pub struct ProgressView<'a> {
 
 pub enum DialogView<'a> {
     Progress(ProgressView<'a>),
-    ServiceCode {
-        length: CodeLength,
-        code: &'a str,
-        paste_failed: bool,
-    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -332,28 +319,17 @@ pub fn render(canvas: &mut Canvas, view: &View<'_>) -> Vec<Hit> {
                     );
                 }
             }
-            dialog => {
+            None => {
                 match view.page {
                     Page::Home => draw.home(view),
                     Page::Settings => draw.settings(view),
                     Page::Installed => draw.installed(view),
                 }
                 draw.footer(view);
-                if let Some(DialogView::ServiceCode {
-                    length,
-                    code,
-                    paste_failed,
-                }) = dialog
-                {
-                    draw.hits.clear();
-                    draw.service_code_overlay(*length, code, *paste_failed, &view.motion);
-                }
                 draw.card(LOGS_CARD);
             }
         }
-        if view.motion.entrance < 1.
-            && !matches!(&view.dialog, Some(DialogView::ServiceCode { .. }))
-        {
+        if view.motion.entrance < 1. {
             draw.canvas.panel(
                 A::new(24., LOGS_CARD.y, LEFT_WIDTH, LOGS_CARD.h),
                 16.,

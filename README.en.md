@@ -24,7 +24,7 @@ The main use for this Windows utility is installing third-party APKs on the Mazd
 
 - A Windows x64 PC or laptop.
 - A USB‑A to USB‑A diagnostic data cable.
-- The service code issued for your head unit. Use **Head unit setup** → **Service code** to enter or paste it. From the last four VIN digits the app also shows a calculated code for yesterday, today, and tomorrow on the head unit's clock (UTC+8). Set the prefix and the code length of your firmware in **Preferences**: an empty prefix and 8 characters for the EZ-6 before OS 3.0, `C385` or `C385_MCA` and 12 characters for OS 3.1 and newer. The formula and worked examples are in the Russian setup guide. See [USB Device mode](docs/DEVICE_MODE.md).
+- The service code issued for your head unit, which you enter in the head unit's service menu. From the last four VIN digits the app shows a calculated code for yesterday, today, and tomorrow on the head unit's clock (UTC+8); clicking a code copies it. Set the prefix and the code length of your firmware in **Preferences**: an empty prefix and 8 characters for the EZ-6 before OS 3.0, `C385` or `C385_MCA` and 12 characters for OS 3.1 and newer. The formula and worked examples are in the Russian setup guide. See [USB Device mode](docs/DEVICE_MODE.md).
 
 Run the standalone EXE. It includes `adb.exe`, `AdbWinApi.dll`, and `AdbWinUsbApi.dll`. The app extracts them to its directory under `%LOCALAPPDATA%` when it first needs ADB.
 

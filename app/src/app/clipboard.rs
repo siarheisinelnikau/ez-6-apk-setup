@@ -81,42 +81,6 @@ pub(super) fn write_clipboard_text(window: HWND, text: &str) -> ClipboardWrite {
     }
 }
 
-pub(super) fn clipboard_code(window: HWND, code_length: CodeLength) -> Option<String> {
-    use windows_sys::Win32::System::{
-        DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard},
-        Memory::{GlobalLock, GlobalSize, GlobalUnlock},
-    };
-
-    unsafe {
-        if OpenClipboard(window) == 0 {
-            return None;
-        }
-        let result = (|| {
-            let handle = GetClipboardData(UNICODE_CLIPBOARD_TEXT);
-            if handle.is_null() {
-                return None;
-            }
-            let length = (GlobalSize(handle) / size_of::<u16>()).min(256);
-            let data = GlobalLock(handle).cast::<u16>();
-            if data.is_null() {
-                return None;
-            }
-            // SAFETY: the locked block holds at least `length` units, and the
-            // slice is dropped before GlobalUnlock gives the block back.
-            let data = std::slice::from_raw_parts(data, length);
-            let text = data
-                .iter()
-                .position(|&unit| unit == 0)
-                .and_then(|end| String::from_utf16(&data[..end]).ok());
-            GlobalUnlock(handle);
-            let text = text.as_deref()?.trim();
-            code_length.accepts(text).then(|| text.to_owned())
-        })();
-        CloseClipboard();
-        result
-    }
-}
-
 pub(super) fn stamp() -> String {
     let mut time = SYSTEMTIME::default();
     unsafe { GetLocalTime(&mut time) };

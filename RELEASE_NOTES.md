@@ -1,5 +1,6 @@
 ## Unreleased
 
+- The **Enter code** dialog is gone: the code typed or pasted into it was only drawn back and cleared when the dialog closed. The calculated codes on the home card, which a click copies, are what the engineering menu needs; the code length stays in Preferences.
 - An APK older than the version already on the head unit is recognised at the version check: the check fails, the APK list shows "Newer on head unit", and the log names the file and both versions and says what to do. Before, the APK was transferred and installed only for Android to refuse the downgrade with a generic failure.
 - A worker thread that fails unexpectedly still ends the operation it was running and says so in the log, instead of leaving a scan, an installation stage or a removal marked busy — which also kept the window from closing. A cancelled version check keeps the head unit to itself until it has let go, so a new check, a stage or a removal can no longer race it.
 - A large APK is given time for its size: the transfer gets two minutes plus a second per MiB, the installation three minutes plus two seconds per MiB, and InstallHelper waits a minute plus a second per MiB for the version to appear. A verdict the helper printed before the shell timed out is no longer thrown away with the process, and the helper exits once it has given one.

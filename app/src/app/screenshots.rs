@@ -66,11 +66,6 @@ pub(super) fn preview(
                 app.removal.phase = Phase::Confirming;
             }
         }
-        "code" => {
-            app.dialog = Some(Dialog::Code);
-            app.settings.code_length = CodeLength::Twelve;
-            app.service_code = "EXAMPLE12345".to_owned();
-        }
         "progress-live-connected" | "progress-live-offline" => {
             app.dialog = Some(Dialog::Progress);
             while app

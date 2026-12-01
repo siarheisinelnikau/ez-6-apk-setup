@@ -85,7 +85,6 @@ impl App {
             match (dialog, action) {
                 (_, Action::DialogClose) => self.close_dialog(),
                 (Dialog::Progress, action) => self.progress_action(action),
-                (Dialog::Code, action) => self.code_action(action),
             }
             return;
         }
@@ -113,7 +112,6 @@ impl App {
                 self.open_dialog(Dialog::Progress);
                 self.inspected_step = Some(step);
             }
-            Action::OpenCode => self.open_dialog(Dialog::Code),
             Action::CodeLength(length) => self.set_code_length(length),
             Action::ReplayScene => self.start_motion(Motion::Step {
                 from: self.motion_frame().completion,
@@ -160,9 +158,6 @@ impl App {
         self.dialog = Some(dialog);
         self.inspected_step = None;
         self.reset_dialog_hits();
-        if dialog == Dialog::Code {
-            self.focus = Some(Action::ServiceCode);
-        }
         self.start_motion(Motion::Entrance);
         // A pending installation stage on an opened dialog is one the operator
         // stopped by closing it: looking at the steps again must not install
@@ -197,12 +192,6 @@ impl App {
                 self.start_motion(Motion::Step {
                     from: self.maintenance.steps().fraction(),
                 });
-            }
-            Dialog::Code => {
-                self.service_code = String::new();
-                self.paste_failed = false;
-                self.focus = Some(Action::OpenCode);
-                self.mark_dirty();
             }
         }
     }

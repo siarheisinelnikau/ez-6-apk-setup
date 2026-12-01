@@ -6,7 +6,6 @@ use super::*;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Dialog {
     Progress,
-    Code,
 }
 
 pub(super) enum Motion {
