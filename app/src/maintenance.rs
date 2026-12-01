@@ -323,13 +323,17 @@ impl Progress {
         (self.index < STEPS.len()).then_some(self.index)
     }
 
+    /// The shown step before the current one.
     pub fn previous(self) -> Option<usize> {
-        self.index.checked_sub(1)
+        self.shown()
+            .into_iter()
+            .take_while(|&step| step < self.index)
+            .last()
     }
 
+    /// The shown step after the current one.
     pub fn next(self) -> Option<usize> {
-        let next = self.index + 1;
-        (next < STEPS.len()).then_some(next)
+        self.shown().into_iter().find(|&step| step > self.index)
     }
 
     pub fn status(self, step: usize) -> Outcome {
@@ -503,7 +507,13 @@ impl Progress {
         }
         match outcome {
             Outcome::AlreadyPresent if self.index == INVENTORY => {
-                self.outcomes[INSTALLER_CHECK..=APP_CHECK].fill(Outcome::Skipped);
+                // The firmware stages a live run never performs stay what
+                // they are: marking them skipped would list them again.
+                for outcome in &mut self.outcomes[INSTALLER_CHECK..=APP_CHECK] {
+                    if *outcome != Outcome::Unavailable {
+                        *outcome = Outcome::Skipped;
+                    }
+                }
                 self.index = SUMMARY;
             }
             // Live: the helper is already on the head unit, so only its
@@ -662,6 +672,46 @@ mod tests {
         assert!(progress.retry());
         assert_eq!(progress.current(), Some(INVENTORY));
         assert_eq!(progress.status(APK_READ), Outcome::Success);
+    }
+
+    fn walk_live_to(step: usize) -> Progress {
+        let mut progress = Progress::live();
+        while progress.current() != Some(step) {
+            if progress.outcome() == Outcome::Pending {
+                progress.mark(Outcome::Success);
+            }
+            assert!(progress.advance());
+        }
+        progress
+    }
+
+    /// The firmware stages a live run never performs stay out of its list
+    /// even when everything is already installed and the run jumps ahead.
+    #[test]
+    fn a_live_run_keeps_its_hidden_steps_hidden_when_everything_is_present() {
+        let mut progress = walk_live_to(INVENTORY);
+        assert!(progress.mark(Outcome::AlreadyPresent));
+        assert!(progress.advance());
+        assert_eq!(progress.current(), Some(SUMMARY));
+        assert_eq!(progress.shown().len(), STEPS.len() - 4);
+        assert_eq!(progress.number(SUMMARY), STEPS.len() - 4);
+        assert_eq!(progress.status(RECONNECT), Outcome::Unavailable);
+        assert_eq!(progress.status(TRANSFER), Outcome::Skipped);
+    }
+
+    /// The neighbours a step names are the ones listed beside it.
+    #[test]
+    fn the_neighbours_of_a_live_step_are_shown_steps() {
+        let progress = walk_live_to(INSTALLER_PREPARE);
+        assert_eq!(progress.previous(), Some(INSTALLER_CHECK));
+        assert_eq!(progress.next(), Some(TRANSFER));
+        let progress = walk_live_to(TRANSFER);
+        assert_eq!(progress.previous(), Some(INSTALLER_PREPARE));
+        assert_eq!(progress.number(TRANSFER), INSTALLER_PREPARE + 2);
+        // The demo lists every step, so its neighbours are adjacent.
+        let demo = Progress::default();
+        assert_eq!(demo.previous(), None);
+        assert_eq!(demo.next(), Some(USB_DEVICE));
     }
 
     #[test]
