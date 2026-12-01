@@ -34,6 +34,7 @@ pub fn run() -> Result<()> {
             updates::cleanup(&string_arg(&mut arguments));
             run_window(Some(string_arg(&mut arguments)))
         }
+        #[cfg(feature = "dev-tools")]
         "--screenshot" => {
             let path = arguments
                 .next()
@@ -57,6 +58,7 @@ pub fn run() -> Result<()> {
             app.place(null());
             run_message_loop(app)
         }
+        #[cfg(feature = "dev-tools")]
         "--render-diagnostics" => {
             let path = arguments
                 .next()
@@ -174,6 +176,7 @@ pub(super) fn run_window_with(
     run_message_loop(app)
 }
 
+#[cfg(feature = "dev-tools")]
 pub(super) fn run_diagnostics(path: PathBuf) -> Result<()> {
     let _gdi = GdiPlus::start()?;
     let window = create_window()?;
