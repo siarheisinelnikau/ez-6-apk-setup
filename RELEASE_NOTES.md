@@ -23,6 +23,12 @@
 - `build.rs` rebuilds the executable when `MAZDA_EZ6_RELEASE_REPOSITORY` changes, as it already did for `MAZDA_EZ6_UPDATE_KEY`; changing it had been keeping the repository baked into the old EXE. Dependabot proposes crate upgrades next to the pinned actions, and the README says in plain terms what an update needs to be offered at all.
 - InstallHelper reads its answer back from the package manager instead of watching the system for it. The global `PackageInstaller` session callback and its handler thread are gone, so the only thing the helper leaves registered in Android is the session it created itself — `commit()` refuses to run without an `IntentSender`, so it is handed a broadcast nobody listens for. A session Android closed without the requested version now answers `failed=` after a five second grace, rather than the wait running to its end; the bundled dex is rebuilt from the changed source.
 
+- Launching the application twice opened a second window, and both could take the same head unit in parallel. The first window holds a lease on its settings profile now, and a second launch brings that window forward and steps aside; a development build keeps its own profile and its own lease.
+- The startup splash could not be avoided. **Preferences** has a **Show splash screen on launch** switch, and clearing it opens the workspace directly.
+- The selected head unit is checked again before anything is sent to its shell, so a device that stopped being connected in the middle of an operation receives no command at all. Which device that is remains a matter of the cable: no `product:` or `model:` value in ADB is required, because firmware of another market reports other identifiers, and an authorized head unit should not be locked out by the name it answers to.
+- An update no longer replaces the installed executable blind: the running application is waited for, the previous executable is kept until the new workspace has been seen, and a new version that fails to start brings the old one back. Closing the window during a download cancels it.
+- The startup splash, the window icon and both themes were redrawn; the icon carries its ten sizes in a third of the bytes it used to.
+
 ## 0.2.0
 
 - Live APK installation: the app deploys InstallHelper to `/data/local/tmp`, transfers the selected APKs, installs them through a `PackageInstaller` session, and verifies the installed versions.

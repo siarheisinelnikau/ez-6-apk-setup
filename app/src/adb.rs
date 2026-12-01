@@ -340,11 +340,7 @@ impl Adb {
                 skipped.join(", ")
             ));
         }
-        let device = select_device(&listing)?;
-        if device == Device::Unsupported {
-            log("< The connected USB device did not identify itself as a supported Mazda EZ-6 head unit.".to_owned());
-        }
-        Ok(device)
+        select_device(&listing)
     }
 
     /// Validates the selected head unit before an operation touches its shell.
@@ -1047,15 +1043,13 @@ fn select_device(output: &str) -> Result<Device> {
         let mut fields = rest.split_whitespace();
         let device = match fields.next() {
             Some("device") if !serial.is_empty() => {
-                // Only the known Mazda EZ-6 product and model may be used for
-                // shell access. ADB's "device" status alone means authorized.
-                if unique_device_field(rest, "product:") == Some("j90a")
-                    && unique_device_field(rest, "model:") == Some("MZ680")
-                {
-                    Device::Ready(serial.to_owned())
-                } else {
-                    Device::Unsupported
-                }
+                // Deliberately no product or model check. The EZ-6 answers as
+                // `product:j90a model:MZ680`, and matching those values used to
+                // be a condition for shell access; it was dropped on purpose,
+                // because firmware of another market reports other values, and
+                // refusing a head unit that sits authorized in front of the
+                // operator is worse than letting the operation fail on its own.
+                Device::Ready(serial.to_owned())
             }
             Some("unauthorized") => Device::Unauthorized,
             Some(
@@ -1071,14 +1065,6 @@ fn select_device(output: &str) -> Result<Device> {
         status = device;
     }
     Ok(status)
-}
-
-fn unique_device_field<'a>(details: &'a str, prefix: &str) -> Option<&'a str> {
-    let mut matches = details
-        .split_whitespace()
-        .filter_map(|field| field.strip_prefix(prefix));
-    let value = matches.next()?;
-    matches.next().is_none().then_some(value)
 }
 
 fn text(output: &Output) -> String {
@@ -1352,8 +1338,11 @@ mod tests {
         assert!(select_device("error: could not start server").is_err());
     }
 
+    /// An authorized device is a usable device: what it claims to be is left
+    /// out of the decision, so the same line is accepted whatever product and
+    /// model fields it carries.
     #[test]
-    fn only_a_complete_unambiguous_head_unit_identity_is_accepted() -> Result<()> {
+    fn any_authorized_device_is_ready_whatever_it_reports() -> Result<()> {
         let scan = |details| {
             select_device(&format!(
                 "List of devices attached\nserial device {details}"
@@ -1362,18 +1351,15 @@ mod tests {
         for details in [
             "",
             "product:lynx model:Pixel_7a",
-            "product:j90a",
-            "model:MZ680",
-            "product:j90a model:Pixel_7a",
+            "product:j90a model:MZ680",
             "product:j90a model:MZ680 model:Pixel_7a",
-            "product:lynx product:j90a model:MZ680",
         ] {
-            assert_eq!(scan(details)?, Device::Unsupported, "{details:?}");
+            assert_eq!(
+                scan(details)?,
+                Device::Ready("serial".to_owned()),
+                "{details:?}"
+            );
         }
-        assert_eq!(
-            scan("transport_id:1 model:MZ680 product:j90a")?,
-            Device::Ready("serial".to_owned())
-        );
         Ok(())
     }
 
@@ -1584,17 +1570,20 @@ mod tests {
         Ok(())
     }
 
+    /// Settings open on the device that answers now, not on the one the
+    /// operator picked earlier: a serial that has stopped being attached gets
+    /// nothing sent to it.
     #[test]
-    fn settings_can_never_send_shell_commands_to_an_authorized_phone() -> Result<()> {
-        let phone = emulator::Head::scripted(
-            "echo List of devices attached\necho SERIAL device product:lynx model:Pixel_7a",
+    fn a_device_that_is_no_longer_attached_opens_no_settings() -> Result<()> {
+        let head = emulator::Head::scripted(
+            "echo List of devices attached\necho OTHER device product:j90a model:MZ680",
         )?;
-        let error = phone
+        let error = head
             .adb()
             .open_settings("SERIAL", "fixture", &mut |_| {})
             .unwrap_err();
-        assert!(error.to_string().contains("Unsupported"), "{error}");
-        assert_eq!(phone.calls().trim(), "devices -l");
+        assert!(error.to_string().contains("unavailable"), "{error}");
+        assert_eq!(head.calls().trim(), "devices -l");
         Ok(())
     }
 

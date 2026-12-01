@@ -913,10 +913,6 @@ impl Draw<'_> {
                 "ADB is offline. Wait for the head unit to reconnect.",
                 "ADB не отвечает. Дождитесь подключения ГУ.",
             ),
-            Device::Unsupported => self.t(
-                "Connect a supported Mazda EZ-6 head unit.",
-                "Подключите поддерживаемое головное устройство Mazda EZ-6.",
-            ),
             _ => self.t(
                 "ADB did not find a device. Check the cable and USB mode.",
                 "ADB не нашёл устройство. Проверьте кабель и режим USB.",

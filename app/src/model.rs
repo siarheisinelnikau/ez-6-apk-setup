@@ -15,7 +15,6 @@ pub enum Device {
     Multiple,
     Unauthorized,
     Offline,
-    Unsupported,
     Ready(String),
 }
 

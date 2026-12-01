@@ -6,8 +6,6 @@
 
 ![Home screen with connection checks, an APK list, and the command log](docs/screenshots/main.png)
 
-![Preferences with the launch splash and update settings](docs/screenshots/settings.png)
-
 Open **Preferences** and clear **Show splash screen on launch** to go straight to the workspace. Launching the application again brings the existing window forward.
 
 *The screenshots use sample connection and file data.*
@@ -162,7 +160,7 @@ The app must appear among third-party packages (`pm list packages -3`) with the 
 
 ### Firmware specifics
 
-USB maintenance requires the supported Mazda EZ-6 identifiers `product:j90a` and `model:MZ680` in ADB. The app checks the selected head unit again before accessing its shell.
+Before touching the shell, the app checks that the selected head unit is still attached, so a device that stopped being connected receives no command at all. Nothing requires particular `product:` or `model:` values in ADB — any authorized device is used.
 
 The package whitelist and the allowed installers are baked into the firmware (the `ro.config.adb_install_package` and `ro.config.default_app_installer` sysprops) — we never populate or change them, and a reboot does not touch them either.
 

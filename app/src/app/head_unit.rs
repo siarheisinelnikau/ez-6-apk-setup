@@ -136,7 +136,7 @@ impl App {
             _ => None,
         };
         let through = match self.device {
-            Device::Multiple | Device::Unsupported => Some(DISCOVERY),
+            Device::Multiple => Some(DISCOVERY),
             Device::Ready(_) | Device::Unauthorized | Device::Offline => Some(ADB_READY),
             _ => None,
         };
@@ -164,7 +164,7 @@ impl App {
             self.maintenance.target_serial = Some(serial.clone());
         }
         let success = ready.is_some();
-        if success || self.device == Device::Unsupported || Instant::now() >= deadline {
+        if success || Instant::now() >= deadline {
             self.complete_adb_check(self.device.clone(), success, before);
         } else if before != self.maintenance.steps().fraction() {
             self.start_motion(Motion::Step { from: before });
