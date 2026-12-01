@@ -118,6 +118,8 @@ fn enabled() -> bool {
 pub(crate) const DEFAULT_PASSWORD: &str = "*2@#Shell";
 /// The longest shell password the Preferences field accepts.
 pub(crate) const PASSWORD_LIMIT: usize = 40;
+/// The longest shell password a hand-edited `settings.json` may hold.
+const STORED_PASSWORD_LIMIT: usize = 256;
 /// The longest code prefix the Preferences field accepts.
 pub(crate) const PREFIX_LIMIT: usize = 16;
 
@@ -132,12 +134,14 @@ impl Settings {
     /// either. Returns what had to be changed, for the log.
     pub fn repair(&mut self) -> Vec<&'static str> {
         let mut notes = Vec::new();
-        if self.password.chars().count() > PASSWORD_LIMIT
+        // A line break would send the shell two lines. Length alone is no
+        // reason to throw a hand-set password away, only an absurd one is.
+        if self.password.chars().count() > STORED_PASSWORD_LIMIT
             || self.password.chars().any(char::is_control)
         {
             self.password = default_password();
             notes.push(
-                "The stored shell password had control characters or more than 40 characters; the default password is used instead.",
+                "The stored shell password had control characters or was unreasonably long; the default password is used instead.",
             );
         }
         if self.prefix.chars().count() > PREFIX_LIMIT || !self.prefix.chars().all(valid_prefix_char)
@@ -297,5 +301,14 @@ mod tests {
         assert!(settings.repair().is_empty());
         assert_eq!(settings.password, "s3cret");
         assert_eq!(settings.prefix, "C385_MCA");
+
+        // Longer than the field takes, but set by hand on purpose.
+        let long = "p".repeat(60);
+        let mut settings = Settings {
+            password: long.clone(),
+            ..Settings::default()
+        };
+        assert!(settings.repair().is_empty());
+        assert_eq!(settings.password, long);
     }
 }
