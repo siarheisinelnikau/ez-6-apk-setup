@@ -1,3 +1,6 @@
+//! The workflow as the window drives it: the step list, the head unit
+//! answers that move it, and the clicks that start and stop a stage.
+
 #![expect(
     clippy::unwrap_used,
     reason = "a test reports a problem by panicking, and unwrap is the shortest way to say which assertion failed"

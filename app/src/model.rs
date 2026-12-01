@@ -1,3 +1,7 @@
+//! What the program keeps and what it is told. The settings live in
+//! `settings.json`, the head unit answers arrive as `Event`s from a worker
+//! thread, and neither knows anything about the window that reads them.
+
 use crate::appearance::{Language, Theme};
 use std::fs;
 use std::path::{Path, PathBuf};

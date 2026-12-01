@@ -1,5 +1,5 @@
-// Drawing primitives on top of GDI+. The mechanics were ported from the
-// Desktop Radio project (GPLv3) and trimmed to what the installer needs.
+//! Drawing primitives on top of GDI+. The mechanics were ported from the
+//! Desktop Radio project (GPLv3) and trimmed to what the installer needs.
 
 use anyhow::{bail, ensure, Result};
 use std::{

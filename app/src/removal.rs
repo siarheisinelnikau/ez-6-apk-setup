@@ -1,3 +1,8 @@
+//! Removing applications from the head unit: listing the third-party
+//! packages of one Android user, copying their APKs off the device, and
+//! uninstalling them one at a time so a cancelled batch leaves what it
+//! managed to do.
+
 use crate::{adb::Adb, apk::Apk, model::Device};
 use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
@@ -128,6 +133,18 @@ impl State {
         self.inventory = None;
         self.selected.clear();
         self.top = 0;
+    }
+}
+
+impl Phase {
+    /// Whether the operator has asked a running batch to stop. The flag is
+    /// shared with the worker thread, which is nobody else's business: what a
+    /// screen can ask is whether the batch is stopping.
+    pub fn cancelling(&self) -> bool {
+        match self {
+            Self::Running { cancel, .. } => cancel.load(Ordering::Relaxed),
+            _ => false,
+        }
     }
 }
 

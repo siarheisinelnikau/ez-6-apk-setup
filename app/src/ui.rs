@@ -1,3 +1,7 @@
+//! Drawing the window from a `View`. A render reports the areas it drew as
+//! hit targets; it never decides what a click means, and it never reads
+//! anything the view model did not put in front of it.
+
 use crate::apk;
 use crate::appearance::{Language, Theme};
 use crate::canvas::{

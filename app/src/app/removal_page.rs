@@ -1,3 +1,7 @@
+//! The page that lists the applications on the head unit and removes the
+//! selected ones: what a click starts, what a worker thread reports back,
+//! and when the list has to be read again.
+
 use super::{Action, App, Device, Event, Page};
 use crate::{
     removal::{self, Notice, Phase, Stage},

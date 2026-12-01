@@ -1,3 +1,6 @@
+//! The small picture beside a step, drawn from what the step is and how it
+//! ended.
+
 use super::{Center, Draw, A};
 use crate::canvas::{blend, with_opacity, Color};
 use crate::maintenance::{Outcome, StepKind};
