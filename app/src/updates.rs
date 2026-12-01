@@ -4,26 +4,22 @@
 //! the running one, and only a small copy of the running one is left behind
 //! to move it into place once the process has exited.
 
+mod installation;
 mod signature;
 
-use crate::{http::Response, model::data_dir};
+use crate::http::Response;
 use anyhow::{bail, ensure, Context, Result};
 use semver::Version;
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use std::{
-    fs,
-    io::{self, Read, Seek, SeekFrom, Write},
-    path::{Path, PathBuf},
-    process::Command,
-    ptr::null,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    io::Read,
+    io::Write,
+    sync::atomic::{AtomicBool, Ordering},
 };
 use url::Url;
-use windows_sys::Win32::{
-    Foundation::{CloseHandle, WAIT_OBJECT_0},
-    Storage::FileSystem::ReplaceFileW,
-    System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
+
+pub use installation::{
+    apply, clean_inactive_helpers, cleanup, restart_in_progress, Restart, StagedUpdate,
 };
 
 const REPOSITORY: Option<&str> = option_env!("MAZDA_EZ6_RELEASE_REPOSITORY");
@@ -33,10 +29,8 @@ const MAX_EXE: u64 = 100 * 1024 * 1024;
 pub struct Release {
     pub version: Version,
     repository: &'static str,
-    pub(crate) executable: Asset,
-    pub(crate) checksum: Asset,
-    pub(crate) signature: Asset,
-    key: &'static str,
+    executable: Asset,
+    checksum: String,
 }
 
 #[derive(Deserialize)]
@@ -48,7 +42,7 @@ struct ResponseRelease {
 }
 
 #[derive(Clone, Deserialize)]
-pub(crate) struct Asset {
+struct Asset {
     id: u64,
     name: String,
     size: u64,
@@ -125,7 +119,7 @@ pub fn check() -> Result<Check> {
     };
     let name = format!("{}.sha256", executable.name);
     let Some(checksum) = response.assets.iter().find(|asset| asset.name == name) else {
-        return Ok(Check::NoRelease);
+        bail!("Release {} has no checksum ({name})", response.tag_name);
     };
     let name = format!("{}.sig", executable.name);
     let Some(signature) = response.assets.iter().find(|asset| asset.name == name) else {
@@ -143,14 +137,32 @@ pub fn check() -> Result<Check> {
             && (128..=256).contains(&signature.size),
         "Invalid release asset size"
     );
+    let checksum_bytes = open(repository, checksum, token.as_deref())?.collect(1024)?;
+    let checksum = parse_checksum(&checksum_bytes)?;
+    let signature_bytes = open(repository, signature, token.as_deref())?.collect(256)?;
+    signature::verify(
+        key,
+        &signature::statement(&version, &executable.name, &checksum),
+        std::str::from_utf8(&signature_bytes).context("Invalid update signature file")?,
+    )?;
     Ok(Check::New(Release {
         version,
         repository,
         executable: executable.clone(),
-        checksum: checksum.clone(),
-        signature: signature.clone(),
-        key,
+        checksum,
     }))
+}
+
+fn parse_checksum(contents: &[u8]) -> Result<String> {
+    let checksum = std::str::from_utf8(contents)?
+        .split_whitespace()
+        .next()
+        .context("Missing SHA-256 checksum")?;
+    ensure!(
+        checksum.len() == 64 && checksum.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "Invalid SHA-256 checksum"
+    );
+    Ok(checksum.to_ascii_lowercase())
 }
 
 fn compatible_executable<'a>(
@@ -252,48 +264,20 @@ fn open(repository: &str, asset: &Asset, token: Option<&str>) -> Result<Response
     Ok(response)
 }
 
-pub fn download(release: &Release, progress: impl Fn(u8)) -> Result<()> {
-    let executable = std::env::current_exe()?;
+pub fn download(
+    release: &Release,
+    cancelled: &AtomicBool,
+    progress: impl Fn(u8),
+) -> Result<StagedUpdate> {
     let token = release_token()?;
-    let checksum_bytes =
-        open(release.repository, &release.checksum, token.as_deref())?.collect(1024)?;
-    let checksum = std::str::from_utf8(&checksum_bytes)?
-        .split_whitespace()
-        .next()
-        .context("Missing SHA-256 checksum")?
-        .to_ascii_lowercase();
-    ensure!(
-        checksum.len() == 64 && checksum.bytes().all(|byte| byte.is_ascii_hexdigit()),
-        "Invalid SHA-256 checksum"
-    );
-    // The signature vouches for this checksum, so it is checked before a byte
-    // of the executable is fetched; the download is then held to the checksum.
-    let signature_bytes =
-        open(release.repository, &release.signature, token.as_deref())?.collect(256)?;
-    signature::verify(
-        release.key,
-        &signature::statement(&release.version, &release.executable.name, &checksum),
-        std::str::from_utf8(&signature_bytes).context("Invalid update signature file")?,
-    )?;
-    let key = format!(
-        "{:x}-{:x}",
-        std::process::id(),
-        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
-    );
-    let helper = helper_path(&key);
-    let staged = sibling(&executable, &key, "pending")?;
-    fs::create_dir_all(helper.parent().context("Invalid update helper path")?)?;
-    let result = (|| -> Result<()> {
+    check_cancelled(cancelled)?;
+    StagedUpdate::prepare(&release.checksum, |output| {
         let mut input = open(release.repository, &release.executable, token.as_deref())?;
-        let mut output = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&staged)?;
         let mut buffer = [0u8; 64 * 1024];
-        let mut algorithm = Sha256::new();
         let mut size = 0_u64;
         let mut last_percent = 0;
         loop {
+            check_cancelled(cancelled)?;
             let count = input.read(&mut buffer)?;
             if count == 0 {
                 break;
@@ -304,7 +288,6 @@ pub fn download(release: &Release, progress: impl Fn(u8)) -> Result<()> {
                 "Unexpected update size"
             );
             output.write_all(&buffer[..count])?;
-            algorithm.update(&buffer[..count]);
             let percent = (size * 100 / release.executable.size) as u8;
             if percent != last_percent {
                 last_percent = percent;
@@ -312,200 +295,18 @@ pub fn download(release: &Release, progress: impl Fn(u8)) -> Result<()> {
             }
         }
         ensure!(
-            size == release.executable.size && format!("{:x}", algorithm.finalize()) == checksum,
-            "Update checksum did not match"
+            size == release.executable.size,
+            "Incomplete update download"
         );
-        output.sync_all()?;
-        drop(output);
-        verify(&staged, &checksum)?;
-        fs::copy(&executable, &helper)?;
-        Command::new(&helper)
-            .arg("--apply-update")
-            .arg(&executable)
-            .arg(&key)
-            .arg(std::process::id().to_string())
-            .arg(checksum)
-            .spawn()?;
-        Ok(())
-    })();
-    if result.is_err() {
-        // Cleaning up after a failed verification must not hide that failure.
-        let _ = fs::remove_file(staged);
-        let _ = fs::remove_file(helper);
-    }
-    result
+        check_cancelled(cancelled)
+    })
 }
 
-fn verify(path: &Path, expected: &str) -> Result<()> {
-    let mut file = fs::File::open(path)?;
-    let size = file.metadata()?.len();
-    let mut header = [0; 64];
-    file.read_exact(&mut header)
-        .context("Read the Windows executable header")?;
+fn check_cancelled(cancelled: &AtomicBool) -> Result<()> {
     ensure!(
-        size <= MAX_EXE && header.starts_with(b"MZ"),
-        "Invalid Windows executable"
+        !cancelled.load(Ordering::Acquire),
+        "Update download cancelled"
     );
-    let offset = u64::from(u32::from_le_bytes(header[60..64].try_into()?));
-    ensure!(offset + 6 <= size, "Incomplete PE header");
-    file.seek(SeekFrom::Start(offset))?;
-    let mut pe = [0; 6];
-    file.read_exact(&mut pe).context("Read the PE header")?;
-    let machine = if cfg!(target_arch = "aarch64") {
-        0xaa64u16
-    } else {
-        0x8664u16
-    }
-    .to_le_bytes();
-    ensure!(
-        pe == [b'P', b'E', 0, 0, machine[0], machine[1]],
-        "Wrong executable architecture"
-    );
-    file.rewind()?;
-    let mut digest = Sha256::new();
-    let read = io::copy(&mut file.take(MAX_EXE + 1), &mut digest)?;
-    ensure!(
-        read == size && format!("{:x}", digest.finalize()) == expected,
-        "Staged update checksum did not match"
-    );
-    Ok(())
-}
-
-pub fn apply(installed: &Path, key: &str, pid: u32, hash: &str) -> Result<()> {
-    ensure!(
-        valid_key(key)
-            && std::env::current_exe()?.canonicalize()? == helper_path(key).canonicalize()?
-            && installed.is_absolute()
-            && installed
-                .extension()
-                .is_some_and(|value| value.eq_ignore_ascii_case("exe")),
-        "Invalid update session"
-    );
-    let staged = sibling(installed, key, "pending")?;
-    let backup = sibling(installed, key, "backup")?;
-    let result = (|| -> Result<()> {
-        let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
-        if !process.is_null() {
-            let wait = unsafe { WaitForSingleObject(process, 20_000) };
-            unsafe {
-                CloseHandle(process);
-            }
-            ensure!(wait == WAIT_OBJECT_0, "Installer did not exit");
-        }
-        verify(&staged, hash)?;
-        replace(installed, &staged, Some(&backup)).context("Replace the installed executable")?;
-        Command::new(installed)
-            .arg("--cleanup-update")
-            .arg(key)
-            .spawn()
-            .context("Start the new version")?;
-        // The new version is running, so the copy of the old one has no
-        // further use and no way to complain about being deleted.
-        let _ = fs::remove_file(&backup);
-        Ok(())
-    })();
-    if let Err(error) = result {
-        let restore = restore_backup(installed, &backup);
-        // The staged download is not what the user is being told about now.
-        let _ = fs::remove_file(staged);
-        restore.with_context(|| {
-            format!(
-                "The update failed ({error:#}). Recover the previous executable at {}",
-                backup.display()
-            )
-        })?;
-        Command::new(installed)
-            .arg("--update-failed")
-            .arg(key)
-            .arg(format!("{error:#}"))
-            .spawn()
-            .with_context(|| format!("The update failed ({error:#}). Reopen the application."))?;
-    }
-    Ok(())
-}
-
-fn restore_backup(installed: &Path, backup: &Path) -> Result<()> {
-    if backup.try_exists()? {
-        if installed.try_exists()? {
-            replace(installed, backup, None)?;
-        } else {
-            fs::rename(backup, installed)?;
-        }
-    }
-    Ok(())
-}
-
-pub fn cleanup(key: &str) {
-    if !valid_key(key) {
-        return;
-    }
-    let filename = helper_path(key);
-    let session_files = std::env::current_exe()
-        .ok()
-        .map(|exe| [sibling(&exe, key, "pending"), sibling(&exe, key, "backup")]);
-    std::thread::spawn(move || {
-        for _ in 0..20 {
-            if !filename.exists() || fs::remove_file(&filename).is_ok() {
-                if let Some(files) = session_files {
-                    for path in files.into_iter().flatten() {
-                        // A detached cleanup thread has nobody to report to.
-                        let _ = fs::remove_file(path);
-                    }
-                }
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(250));
-        }
-    });
-}
-
-fn helper_path(key: &str) -> PathBuf {
-    data_dir().join("Updates").join(format!("{key}.exe"))
-}
-
-fn valid_key(key: &str) -> bool {
-    key.len() <= 48
-        && key.split_once('-').is_some_and(|(a, b)| {
-            !a.is_empty()
-                && !b.is_empty()
-                && a.bytes()
-                    .chain(b.bytes())
-                    .all(|byte| byte.is_ascii_hexdigit())
-        })
-}
-
-fn sibling(executable: &Path, key: &str, extension: &str) -> Result<PathBuf> {
-    let filename = executable
-        .file_name()
-        .context("Missing executable name")?
-        .to_string_lossy();
-    Ok(executable.with_file_name(format!("{filename}.{key}.{extension}")))
-}
-
-fn replace(original: &Path, pending: &Path, backup: Option<&Path>) -> Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    let encode = |path: &Path| {
-        path.as_os_str()
-            .encode_wide()
-            .chain([0])
-            .collect::<Vec<_>>()
-    };
-    let original = encode(original);
-    let pending = encode(pending);
-    let backup = backup.map(encode);
-    if unsafe {
-        ReplaceFileW(
-            original.as_ptr(),
-            pending.as_ptr(),
-            backup.as_ref().map_or(null(), |file| file.as_ptr()),
-            0,
-            null(),
-            null(),
-        )
-    } == 0
-    {
-        bail!(std::io::Error::last_os_error());
-    }
     Ok(())
 }
 
@@ -516,6 +317,12 @@ mod tests {
         reason = "a test reports a problem by panicking, and unwrap is the shortest way to say which assertion failed"
     )]
     use super::*;
+    use installation::{restore_backup, valid_key, verify};
+    use sha2::{Digest, Sha256};
+    use std::{
+        fs,
+        time::{SystemTime, UNIX_EPOCH},
+    };
 
     #[test]
     fn a_single_x64_release_does_not_offer_an_update_to_an_arm64_build() {
@@ -562,6 +369,18 @@ mod tests {
         ] {
             assert!(validate_asset_redirect(&Url::parse(address)?).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn release_checksum_is_normalized_before_signature_verification() -> Result<()> {
+        let hex = "AB12".repeat(16);
+        assert_eq!(
+            parse_checksum(format!("{hex}  fixture.exe\n").as_bytes())?,
+            hex.to_lowercase()
+        );
+        assert!(parse_checksum(b"").is_err());
+        assert!(parse_checksum("G".repeat(64).as_bytes()).is_err());
         Ok(())
     }
 

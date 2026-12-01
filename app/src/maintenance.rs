@@ -70,6 +70,10 @@ impl StepKind {
                 "Send the APKs that need installing to the head unit.",
                 "Передаём на ГУ APK, которые нужно установить.",
             )),
+            Self::Install => Some((
+                "Read the version each helper invocation reports.",
+                "Читаем версию, которую сообщает помощник для каждого пакета.",
+            )),
             Self::Summary => Some((
                 "Review matches, missing apps, other versions\nand packages that could not be verified.",
                 "Посмотрите, какие версии совпали, чего нет\nна ГУ и какие пакеты не удалось сверить.",
@@ -96,6 +100,10 @@ impl StepKind {
             (Self::Transfer, Outcome::Pending) => Some((
                 "Waiting to transfer the APKs that need installing.",
                 "Готовим к передаче APK, которые нужно установить.",
+            )),
+            (Self::Install, Outcome::Success) => Some((
+                "The helper reported the requested versions. Verify them in the next step.",
+                "Помощник сообщил об ожидаемых версиях. Сверьте их на следующем этапе.",
             )),
             _ => None,
         }
@@ -283,6 +291,7 @@ pub struct Progress {
     index: usize,
     outcomes: [Outcome; STEPS.len()],
     live: bool,
+    redetect_target: bool,
 }
 
 impl Progress {
@@ -422,6 +431,7 @@ impl Progress {
         if self.live && self.index >= APK_READ {
             self.index = APK_READ;
             self.outcomes[APK_READ..].fill(Outcome::Pending);
+            self.redetect_target = false;
             self.mark_firmware_only_steps();
         }
     }
@@ -465,6 +475,9 @@ impl Progress {
         if self.status(step) != Outcome::Failure {
             return None;
         }
+        if self.live && self.redetect_target && step >= DISCOVERY {
+            return Some(DISCOVERY);
+        }
         Some(match STEPS[step].kind {
             kind if kind.can_check_adb() => USB_DEVICE,
             StepKind::InstallerPrepare => INSTALLER_CHECK,
@@ -476,6 +489,10 @@ impl Progress {
         })
     }
 
+    pub fn rediscover_on_retry(&mut self) {
+        self.redetect_target = true;
+    }
+
     pub fn retry(&mut self) -> bool {
         let Some(start) = self.retry_start() else {
             return false;
@@ -485,6 +502,7 @@ impl Progress {
             self.mark_firmware_only_steps();
         }
         self.index = start;
+        self.redetect_target = false;
         true
     }
 
@@ -825,5 +843,18 @@ mod tests {
         assert_eq!(progress.status(RECONNECT), Outcome::Unavailable);
         assert_eq!(progress.status(ADMISSION), Outcome::Unavailable);
         assert_eq!(progress.status(INSTALLER_CHECK), Outcome::Pending);
+    }
+
+    #[test]
+    fn a_version_mismatch_retries_verification_without_repeating_installation() {
+        let mut progress = Progress::live();
+        while progress.current() != Some(APP_CHECK) {
+            assert!(progress.mark(Outcome::Success));
+            assert!(progress.advance());
+        }
+        assert!(progress.mark(Outcome::Failure));
+        assert!(progress.retry());
+        assert_eq!(progress.current(), Some(APP_CHECK));
+        assert_eq!(progress.status(INSTALL), Outcome::Success);
     }
 }

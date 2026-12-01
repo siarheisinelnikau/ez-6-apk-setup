@@ -114,6 +114,8 @@ struct App {
     sender: Events,
     events: Receiver<Event>,
     release: Option<Release>,
+    update_cancel: Option<Arc<AtomicBool>>,
+    update_restart: Option<updates::Restart>,
     adb: Option<Adb>,
     /// The emulated head unit, when the window was started with one. It owns
     /// the folder the head unit remembers everything in, so the window owns
@@ -220,10 +222,17 @@ fn run_message_loop(mut app: App) -> Result<()> {
             std::io::Error::last_os_error()
         );
     }
-    anyhow::ensure!(
-        message.wParam == 0 && app.is_none_or(|app| app.diagnostic.is_none()),
-        "The render diagnostics did not complete successfully"
-    );
+    if diagnostic {
+        ensure!(
+            message.wParam == 0 && app.is_none_or(|app| app.diagnostic.is_none()),
+            "The render diagnostics did not complete successfully"
+        );
+    } else {
+        ensure!(
+            message.wParam == 0,
+            "The updated window could not confirm startup"
+        );
+    }
     Ok(())
 }
 
@@ -274,6 +283,8 @@ impl App {
             },
             events,
             release: None,
+            update_cancel: None,
+            update_restart: None,
             adb: None,
             emulator: None,
             removal: removal::State::default(),
@@ -559,27 +570,23 @@ impl App {
                     _ => {}
                 }
             }
-            Event::UpdateProgress(percent) => self.update = UpdateDisplay::Downloading(percent),
-            Event::UpdateDone(result) => match result {
-                Ok(()) => {
-                    self.update = UpdateDisplay::Restarting;
-                    if self.save_pending {
-                        self.persist();
-                    }
-                    unsafe { PostQuitMessage(0) };
+            Event::UpdateProgress(percent) => {
+                if matches!(self.update, UpdateDisplay::Downloading(_)) {
+                    self.update = UpdateDisplay::Downloading(percent);
                 }
-                Err(error) => {
-                    self.update = UpdateDisplay::InstallFailed;
-                    self.log(format!("Update: {error}"));
-                }
-            },
+            }
+            Event::UpdateDone(result) => self.finish_update_download(result),
         }
         self.resume_deferred();
     }
 
     /// Starts what waited for the head unit to be free.
     fn resume_deferred(&mut self) {
-        if self.removal_deferred && !self.head_unit_busy() {
+        if self.removal_deferred
+            && !self.head_unit_busy()
+            && !self.update_in_progress()
+            && !self.close_requested
+        {
             self.removal_deferred = false;
             if self.page == Page::Installed {
                 self.refresh_removal();

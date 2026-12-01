@@ -1,6 +1,7 @@
 //! The maintenance dialog: the steps of the workflow and the current one.
 
 use super::*;
+use crate::maintenance::DISCOVERY;
 
 /// How wide the column of step rows is; the detail panel takes the rest of the
 /// dialog.
@@ -101,7 +102,8 @@ impl Draw<'_> {
             );
             let active = progress.current() == Some(step_index);
             let selected = index == step_index;
-            let (status, tone) = self.step_status(progress.status(step_index), active);
+            let (status, tone) =
+                self.step_status(step.kind, progress.status(step_index), active, demo);
             let action = Action::ProgressInspect(step_index);
             let fill = if self.pressed == Some(action) {
                 blend(tone, p.window, 52)
@@ -703,7 +705,9 @@ impl Draw<'_> {
                         13,
                     );
                     let retry = match progress.retry_start() {
-                        Some(USB_DEVICE) => self.t("Retry connection", "Повторить подключение"),
+                        Some(USB_DEVICE | DISCOVERY) => {
+                            self.t("Retry connection", "Повторить подключение")
+                        }
                         Some(INSTALLER_CHECK) => {
                             self.t("Recheck installer", "Проверить установщик")
                         }
@@ -743,7 +747,7 @@ impl Draw<'_> {
         if let Some(index) = progress.current() {
             let step = &STEPS[index];
             let outcome = progress.outcome();
-            let (status, color) = self.step_status(outcome, true);
+            let (status, color) = self.step_status(step.kind, outcome, true, demo);
             let mode = if demo {
                 self.t("Demo · ", "Демо · ")
             } else {
@@ -863,11 +867,20 @@ impl Draw<'_> {
         }
     }
 
-    fn step_status(&self, outcome: Outcome, current: bool) -> (&'static str, Color) {
+    fn step_status(
+        &self,
+        step: StepKind,
+        outcome: Outcome,
+        current: bool,
+        demo: bool,
+    ) -> (&'static str, Color) {
         let p = self.palette;
         match outcome {
             Outcome::Pending if current => (self.t("Current", "Текущий"), p.accent),
             Outcome::Pending => (self.t("Waiting", "Ожидание"), p.muted),
+            Outcome::Success if !demo && step == StepKind::Install => {
+                (self.t("Version reported", "Версия получена"), p.muted)
+            }
             Outcome::Success => (self.t("Completed", "Готово"), p.good),
             Outcome::AlreadyPresent => (self.t("Already present", "Уже установлено"), p.good),
             Outcome::Skipped => (self.t("Skipped", "Пропущено"), p.muted),
@@ -899,6 +912,10 @@ impl Draw<'_> {
             Device::Offline => self.t(
                 "ADB is offline. Wait for the head unit to reconnect.",
                 "ADB не отвечает. Дождитесь подключения ГУ.",
+            ),
+            Device::Unsupported => self.t(
+                "Connect a supported Mazda EZ-6 head unit.",
+                "Подключите поддерживаемое головное устройство Mazda EZ-6.",
             ),
             _ => self.t(
                 "ADB did not find a device. Check the cable and USB mode.",

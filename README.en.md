@@ -91,7 +91,7 @@ The install service reads three settings at every start:
 
 ### The InstallHelper utility: where to get it and where to upload it
 
-The bundled `InstallHelper` uses Android's `PackageInstaller` API. It checks the transferred APK's package name and numeric version, writes the APK to a session, and requests a commit. Android's session callback reports the result, and a package manager query verifies the installed version. The Windows app checks that Android user 0 is active before launching the helper. Installation still depends on the head unit's firmware and policy.
+The bundled `InstallHelper` uses Android's `PackageInstaller` API and polls the package manager for the requested version. The Windows app checks the active Android user before starting the helper and reads back the installed package versions separately. Installation depends on the head unit's firmware and policy.
 
 The utility is already on the head unit. Check it:
 
@@ -150,7 +150,7 @@ Upload both the utility and the APKs to `/data/local/tmp` on the head unit only.
 adb shell 'CLASSPATH=/data/local/tmp/InstallHelper.dex app_process /system/bin InstallHelper /data/local/tmp/app.apk <package> <versionCode>'
 ```
 
-Success prints `session=…` and `committed=…` with the same session ID: the helper waits until the package manager reports the requested version. To verify the installed package independently:
+The helper prints `session=…` when it starts a session and the legacy marker `committed=…` when it observes the requested version. These lines identify the session and report the observed version. Android's result for that specific session remains unconfirmed. To verify the installed package independently:
 
 ```powershell
 adb shell 'pm list packages -3'
@@ -162,12 +162,14 @@ The app must appear among third-party packages (`pm list packages -3`) with the 
 
 ### Firmware specifics
 
+USB maintenance requires the supported Mazda EZ-6 identifiers `product:j90a` and `model:MZ680` in ADB. The app checks the selected head unit again before accessing its shell.
+
 The package whitelist and the allowed installers are baked into the firmware (the `ro.config.adb_install_package` and `ro.config.default_app_installer` sysprops) — we never populate or change them, and a reboot does not touch them either.
 
 The helper can attempt first-time installs and updates during an authorized ADB session. The firmware makes the admission decision for each installation:
 
 - **Updates** can be rejected for reasons such as a signature mismatch or a downgrade.
-- **First-time installs** can be declined by the firmware policy (`not support adb install <package>`). The Windows log shows the session outcome and any available package diagnostics.
+- **First-time installs** can be declined by the firmware policy (`not support adb install <package>`). The Windows log shows the helper's report and any available package diagnostics.
 
 The shell password after a head unit reboot is entered by the app automatically (stored in preferences, **ADB shell password**); change it there if needed.
 
@@ -207,7 +209,7 @@ Notes:
 |---|---|---|
 | `adb devices` list is empty | The head unit is in USB Host mode or has rebooted | 7–10 taps on the clock → service PIN → USB Device |
 | `Please enter password` | The shell is asking after a reboot | `adb shell password '*2@#Shell'` |
-| `not support adb install <package>` | `adb install`/`pm install` triggered the whitelist | Install through `InstallHelper` |
+| `not support adb install <package>` | The firmware blocks this package or installation method | Use a package and installation method approved by the firmware |
 | `System server has no access to read file … fuse` | The APK is in `/sdcard` | Move it to `/data/local/tmp` |
 | `INSTALL_FAILED_VERSION_DOWNGRADE` | The APK is older than the installed version | Uninstall the app, then install again |
 | `session=…` printed but no package | The package name or `versionCode` passed to the utility is wrong — that is what it waits for | Re-check the values from `aapt dump badging`, retry |
@@ -237,9 +239,9 @@ To walk the real installation steps without a head unit, start the installer aga
 
 ## Program updates
 
-The application checks the repository that built it and offers only a release whose signature verifies against the publisher's key built into the EXE: the SHA-256 checksum on its own only proves that a download arrived intact. A release with no signature, or one signed by another key, is not offered, and the reason reaches the command log as an `Update check: …` line.
+The app checks the repository that built it. Before offering an update, it verifies the signature over the version, executable name, and SHA-256 checksum against the publisher key built into the EXE. The downloaded executable must match that verified checksum. The previous executable is kept until the new version confirms startup, so it can be restored if startup fails.
 
-When GitHub lists a release and no update is offered, the executable was built without `MAZDA_EZ6_UPDATE_KEY` — the interface then reports the update source as unconfigured — or the published release was never signed. Until that is fixed, download the EXE from the release page and run it in place of the current one: settings and the command log live in `%LOCALAPPDATA%\MazdaEZ6Installer\` and survive the swap.
+If the update check fails, see the `Update check: …` entry in the command log. A build without `MAZDA_EZ6_UPDATE_KEY` labels the update source as unconfigured. For manual updates, download the EXE from the release page and replace the current one. Settings and logs are stored in `%LOCALAPPDATA%\MazdaEZ6Installer\`.
 
 ## Build and release
 
@@ -253,7 +255,7 @@ cargo build --manifest-path app/Cargo.toml --release --locked
 
 Build with `--features dev-tools` to use `--screenshot <png> <screen>` and `--render-diagnostics <json> [--no-splash]`. Release builds omit both tools.
 
-GitHub Actions runs the tests and builds `EZ6APKSetup-vVERSION.exe` with a SHA-256 checksum. A tag matching the version in `Cargo.toml` creates a draft release. The updater uses the repository that built the executable. Set the Actions variable `MAZDA_EZ6_RELEASE_REPOSITORY` to override it, or set the same environment variable at build time for a local build. Use `owner/repository` format.
+GitHub Actions runs the tests and builds `EZ6APKSetup-vVERSION.exe` with a SHA-256 checksum. The tests verify the recorded hashes of the helper source and bundled DEX before packaging. A tag matching the version in `Cargo.toml` creates a draft release. The updater uses the repository that built the executable. Set the Actions variable `MAZDA_EZ6_RELEASE_REPOSITORY` to override it, or set the same environment variable at build time for a local build. Use `owner/repository` format.
 
 For private releases, launch the application with `MAZDA_EZ6_RELEASE_TOKEN` in its process environment. Use a fine-grained GitHub token restricted to the release repository with read-only **Contents** permission. The token is read at runtime. Public release repositories support anonymous checks and downloads.
 

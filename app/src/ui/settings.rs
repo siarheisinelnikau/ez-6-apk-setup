@@ -247,6 +247,11 @@ impl Draw<'_> {
                 ),
                 p.text,
             ),
+            UpdateDisplay::Cancelling => (
+                self.t("Cancelling download…", "Отмена загрузки…")
+                    .to_owned(),
+                p.text,
+            ),
             UpdateDisplay::Restarting => (self.t("Restarting…", "Перезапуск…").to_owned(), p.text),
             UpdateDisplay::InstallFailed | UpdateDisplay::RestartFailed => (
                 self.t(
@@ -267,7 +272,10 @@ impl Draw<'_> {
         );
         let busy = matches!(
             view.update,
-            UpdateDisplay::Checking | UpdateDisplay::Downloading(_) | UpdateDisplay::Restarting
+            UpdateDisplay::Checking
+                | UpdateDisplay::Downloading(_)
+                | UpdateDisplay::Cancelling
+                | UpdateDisplay::Restarting
         );
         let available = matches!(
             view.update,

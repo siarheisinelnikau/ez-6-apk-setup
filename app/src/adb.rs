@@ -340,7 +340,21 @@ impl Adb {
                 skipped.join(", ")
             ));
         }
-        select_device(&listing)
+        let device = select_device(&listing)?;
+        if device == Device::Unsupported {
+            log("< The connected USB device did not identify itself as a supported Mazda EZ-6 head unit.".to_owned());
+        }
+        Ok(device)
+    }
+
+    /// Validates the selected head unit before an operation touches its shell.
+    pub fn require_head_unit(&self, serial: &str, log: &mut impl FnMut(String)) -> Result<()> {
+        let attached = self.device(log)?;
+        ensure!(
+            matches!(&attached, Device::Ready(found) if found == serial),
+            "The selected Mazda head unit is unavailable. ADB: {attached:?}"
+        );
+        Ok(())
     }
 
     pub fn installed_versions(
@@ -379,6 +393,7 @@ impl Adb {
         password: &str,
         log: &mut impl FnMut(String),
     ) -> Result<()> {
+        self.require_head_unit(serial, log)?;
         // After a head unit reboot the shell asks for the password before it
         // runs anything, and Settings is the first thing most operators open.
         self.authorize_shell(serial, password, log)?;
@@ -564,8 +579,8 @@ impl Adb {
         result
     }
 
-    /// Returns the confirmed session for one APK. Loss of the helper's
-    /// verdict does not establish whether Android finished the install.
+    /// Returns the session ID that accompanied the helper's version observation.
+    /// The installed version can match even when this particular session failed.
     /// `apk_size` decides how long the installation is given.
     pub fn install_apk(
         &self,
@@ -613,10 +628,9 @@ impl Adb {
         );
         let output = installation_answer(answer, package, log)?;
         let stdout = String::from_utf8_lossy(&output.stdout);
-        // The helper states the outcome in its output; what `adb shell` makes
-        // of the process exit code varies with the firmware and is not worth
-        // trusting on top of an explicit answer.
-        let result = parse_committed_session(&stdout);
+        // The helper reports a version observation. The shell's process exit
+        // code also cannot supply a PackageInstaller session result.
+        let result = parse_reported_version(&stdout);
         if result.is_err() {
             if let Some(complaint) = self.install_failure_reason(serial, password, package, log) {
                 log(format!(
@@ -696,9 +710,8 @@ impl Adb {
         self.push_file(serial, local, &remote, log)
     }
 
-    /// Deletes the transferred APK from the head unit. Best effort: a full
-    /// `/data/local/tmp` would break the next transfer, so the copy is not
-    /// left behind after a successful installation.
+    /// Deletes the staging copy after the helper reports a version, when the
+    /// APK has already been copied into the install session.
     pub fn remove_remote_apk(
         &self,
         serial: &str,
@@ -862,7 +875,8 @@ const HELPER_UNCONFIRMED: &str = "unconfirmed=";
 
 /// The helper prints `session=<id>` when it has created the installer session
 /// and `committed=<id>` once the package manager reports the requested version.
-fn parse_committed_session(output: &str) -> Result<u64> {
+/// A matching ID associates the observation with this invocation only.
+fn parse_reported_version(output: &str) -> Result<u64> {
     if let Some(reason) = parse_failure(output) {
         bail!("{reason}");
     }
@@ -872,7 +886,7 @@ fn parse_committed_session(output: &str) -> Result<u64> {
         }
     }
     let mut session: Option<u64> = None;
-    let mut committed: Option<u64> = None;
+    let mut reported: Option<u64> = None;
     let session_id = |id: &str| {
         id.parse::<u32>()
             .ok()
@@ -890,14 +904,14 @@ fn parse_committed_session(output: &str) -> Result<u64> {
         } else if let Some(id) = line.strip_prefix(HELPER_COMMITTED) {
             let id = session_id(id)?;
             ensure!(
-                session == Some(id) && committed.is_none(),
-                "InstallHelper printed a commit for an unexpected session"
+                session == Some(id) && reported.is_none(),
+                "InstallHelper reported a version for an unexpected session"
             );
-            committed = Some(id);
+            reported = Some(id);
         }
     }
-    match (session, committed) {
-        (_, Some(committed)) => Ok(committed),
+    match (session, reported) {
+        (_, Some(id)) => Ok(id),
         (Some(id), None) => bail!("The outcome is unconfirmed: session {id} had no final verdict"),
         (None, _) => bail!("The outcome is unconfirmed: InstallHelper printed no verdict"),
     }
@@ -1032,7 +1046,17 @@ fn select_device(output: &str) -> Result<Device> {
         }
         let mut fields = rest.split_whitespace();
         let device = match fields.next() {
-            Some("device") if !serial.is_empty() => Device::Ready(serial.to_owned()),
+            Some("device") if !serial.is_empty() => {
+                // Only the known Mazda EZ-6 product and model may be used for
+                // shell access. ADB's "device" status alone means authorized.
+                if unique_device_field(rest, "product:") == Some("j90a")
+                    && unique_device_field(rest, "model:") == Some("MZ680")
+                {
+                    Device::Ready(serial.to_owned())
+                } else {
+                    Device::Unsupported
+                }
+            }
             Some("unauthorized") => Device::Unauthorized,
             Some(
                 "device" | "offline" | "bootloader" | "host" | "recovery" | "rescue" | "sideload"
@@ -1047,6 +1071,14 @@ fn select_device(output: &str) -> Result<Device> {
         status = device;
     }
     Ok(status)
+}
+
+fn unique_device_field<'a>(details: &'a str, prefix: &str) -> Option<&'a str> {
+    let mut matches = details
+        .split_whitespace()
+        .filter_map(|field| field.strip_prefix(prefix));
+    let value = matches.next()?;
+    matches.next().is_none().then_some(value)
 }
 
 fn text(output: &Output) -> String {
@@ -1068,17 +1100,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn committed_session_is_parsed() {
+    fn a_matching_session_reports_a_version_observation() {
         assert_eq!(
-            parse_committed_session("session=893426359\ncommitted=893426359").unwrap(),
+            parse_reported_version("session=893426359\ncommitted=893426359").unwrap(),
             893426359
         );
-        assert!(parse_committed_session("session=1").is_err());
-        assert!(parse_committed_session("").is_err());
-        assert!(parse_committed_session("committed=42").is_err());
-        assert!(parse_committed_session("session=41\ncommitted=42").is_err());
-        assert!(parse_committed_session("session=42\ncommitted=42\nfailed=rejected").is_err());
-        assert!(parse_committed_session("session=42\ncommitted=42\nunconfirmed=timeout").is_err());
+        assert!(parse_reported_version("session=1").is_err());
+        assert!(parse_reported_version("").is_err());
+        assert!(parse_reported_version("committed=42").is_err());
+        assert!(parse_reported_version("session=41\ncommitted=42").is_err());
+        assert!(parse_reported_version("session=42\ncommitted=42\nfailed=rejected").is_err());
+        assert!(parse_reported_version("session=42\ncommitted=42\nunconfirmed=timeout").is_err());
     }
 
     /// The parser above understands words, and the head unit only says them
@@ -1289,7 +1321,7 @@ mod tests {
         assert_eq!(scan("ez6 offline"), Device::Offline);
         assert_eq!(
             scan(
-                "ez6 device product:j90a\nadb: device connectivity warning\nadditional diagnostic"
+                "ez6 device product:j90a model:MZ680\nadb: device connectivity warning\nadditional diagnostic"
             ),
             Device::Ready("ez6".to_owned())
         );
@@ -1306,7 +1338,7 @@ mod tests {
                 "192.168.1.20:5555 device product:x model:Pixel\n\
                  adb-1A2B3C-xyz._adb-tls-connect._tcp device\n\
                  emulator-5554 device\n\
-                 ez6 device product:j90a"
+                 ez6 device product:j90a model:MZ680"
             ),
             Device::Ready("ez6".to_owned())
         );
@@ -1318,6 +1350,31 @@ mod tests {
             ["192.168.1.20:5555", "emulator-5554"]
         );
         assert!(select_device("error: could not start server").is_err());
+    }
+
+    #[test]
+    fn only_a_complete_unambiguous_head_unit_identity_is_accepted() -> Result<()> {
+        let scan = |details| {
+            select_device(&format!(
+                "List of devices attached\nserial device {details}"
+            ))
+        };
+        for details in [
+            "",
+            "product:lynx model:Pixel_7a",
+            "product:j90a",
+            "model:MZ680",
+            "product:j90a model:Pixel_7a",
+            "product:j90a model:MZ680 model:Pixel_7a",
+            "product:lynx product:j90a model:MZ680",
+        ] {
+            assert_eq!(scan(details)?, Device::Unsupported, "{details:?}");
+        }
+        assert_eq!(
+            scan("transport_id:1 model:MZ680 product:j90a")?,
+            Device::Ready("serial".to_owned())
+        );
+        Ok(())
     }
 
     #[test]
@@ -1360,7 +1417,7 @@ mod tests {
         let output =
             installation_answer(answer, "com.example.sample", &mut |line| lines.push(line))?;
         assert_eq!(
-            parse_committed_session(&String::from_utf8_lossy(&output.stdout))?,
+            parse_reported_version(&String::from_utf8_lossy(&output.stdout))?,
             17
         );
         assert!(
@@ -1524,6 +1581,20 @@ mod tests {
         let password = calls.find("shell password").context(calls.clone())?;
         let settings = calls.find("shell am start").context(calls.clone())?;
         assert!(password < settings, "{calls}");
+        Ok(())
+    }
+
+    #[test]
+    fn settings_can_never_send_shell_commands_to_an_authorized_phone() -> Result<()> {
+        let phone = emulator::Head::scripted(
+            "echo List of devices attached\necho SERIAL device product:lynx model:Pixel_7a",
+        )?;
+        let error = phone
+            .adb()
+            .open_settings("SERIAL", "fixture", &mut |_| {})
+            .unwrap_err();
+        assert!(error.to_string().contains("Unsupported"), "{error}");
+        assert_eq!(phone.calls().trim(), "devices -l");
         Ok(())
     }
 

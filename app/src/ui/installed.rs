@@ -245,6 +245,16 @@ impl Draw<'_> {
                     p.text,
                     Left,
                 );
+                if let Some(data) = &state.inventory {
+                    self.text(
+                        A::new(44., 516., 258., 38.),
+                        &format!("Mazda EZ-6 · {}", data.target.serial),
+                        12,
+                        false,
+                        p.muted,
+                        Left,
+                    );
+                }
                 self.choice(
                     A::new(316., 516., 132., 38.),
                     Action::InstalledCancel,

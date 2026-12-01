@@ -5,6 +5,7 @@ use super::*;
 impl App {
     pub(super) fn paint(&mut self) {
         let mut presented_splash = false;
+        let mut presented_workspace = false;
         // SAFETY: BeginPaint and EndPaint are paired on every path that gets a
         // device context, and nothing draws with it after EndPaint.
         unsafe {
@@ -19,6 +20,8 @@ impl App {
                     let start = self.diagnostic.as_ref().map(|_| Instant::now());
                     let presented = surface.blit(dc);
                     presented_splash = presented && self.startup;
+                    presented_workspace =
+                        presented && !self.startup && self.startup_reveal.is_none();
                     if let (Some(diagnostic), Some(start)) = (&mut self.diagnostic, start) {
                         diagnostic.stats.presents += u32::from(presented);
                         diagnostic.stats.splash_presents += u32::from(presented_splash);
@@ -32,6 +35,9 @@ impl App {
         }
         if presented_splash && self.splash_first_presented_at.is_none() {
             self.begin_splash();
+        }
+        if presented_workspace {
+            self.confirm_update_restart();
         }
     }
 

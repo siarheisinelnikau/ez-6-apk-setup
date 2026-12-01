@@ -201,6 +201,14 @@ impl Draw<'_> {
                     "Переподключите кабель и обновите статус.",
                 ),
             ),
+            Device::Unsupported => (
+                p.warning,
+                self.t("Unsupported USB device", "Неподдерживаемое USB-устройство"),
+                self.t(
+                    "Connect a supported Mazda EZ-6 head unit.",
+                    "Подключите поддерживаемое головное устройство Mazda EZ-6.",
+                ),
+            ),
             Device::Ready(_) => (
                 p.good,
                 self.t("Head unit connected", "ГУ подключено"),

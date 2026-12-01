@@ -148,7 +148,7 @@ impl App {
     }
 
     pub(super) fn open_hu_settings(&mut self) {
-        if self.scanning || self.opening_settings {
+        if self.scanning || self.opening_settings || self.update_in_progress() {
             return;
         }
         // Opening Settings enters the shell password after a reboot; two
@@ -256,10 +256,7 @@ impl App {
     }
 
     pub(super) fn check_update(&mut self) {
-        if matches!(
-            self.update,
-            UpdateDisplay::Checking | UpdateDisplay::Downloading(_) | UpdateDisplay::Restarting
-        ) {
+        if matches!(self.update, UpdateDisplay::Checking) || self.update_in_progress() {
             return;
         }
         self.update = UpdateDisplay::Checking;
@@ -284,10 +281,13 @@ impl App {
     /// Whether an update is being downloaded or is about to replace this
     /// process, which no new head unit command may outlive.
     pub(super) fn update_in_progress(&self) -> bool {
-        matches!(
-            self.update,
-            UpdateDisplay::Downloading(_) | UpdateDisplay::Restarting
-        )
+        self.update_restart.is_some()
+            || matches!(
+                self.update,
+                UpdateDisplay::Downloading(_)
+                    | UpdateDisplay::Cancelling
+                    | UpdateDisplay::Restarting
+            )
     }
 
     pub(super) fn install_update(&mut self) {
@@ -300,7 +300,10 @@ impl App {
         // A finished download ends this process, and with it any command the
         // head unit is still running for us: an installation would be left
         // unverified, a removal without its cleanup.
-        if self.head_unit_busy() {
+        if self.head_unit_busy()
+            || self.scanning
+            || matches!(self.maintenance.adb, Some(AdbCheck::Checking { .. }))
+        {
             self.log_text(
                 "< Wait for the head unit to finish the current operation, then update.",
                 "< Дождитесь, пока ГУ завершит текущую операцию, затем обновите.",
@@ -311,6 +314,8 @@ impl App {
         let Some(release) = self.release.clone() else {
             return;
         };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.update_cancel = Some(Arc::clone(&cancelled));
         self.update = UpdateDisplay::Downloading(0);
         self.log_text(
             "> Download and install update",
@@ -318,13 +323,58 @@ impl App {
         );
         self.sender.spawn(
             move |sender| {
-                let result = updates::download(&release, |percent| {
+                let result = updates::download(&release, &cancelled, |percent| {
                     sender.send(Event::UpdateProgress(percent));
                 });
                 Event::UpdateDone(result.map_err(|error| format!("{error:#}")))
             },
             |error| Event::UpdateDone(Err(error)),
         );
+    }
+
+    pub(super) fn finish_update_download(&mut self, result: Result<updates::StagedUpdate, String>) {
+        self.update_cancel = None;
+        if self.close_requested {
+            // Drop prepared files before closing. A queued close never starts the helper.
+            drop(result);
+            self.update = UpdateDisplay::Blank;
+            self.close();
+            return;
+        }
+        let result = result.and_then(|staged| {
+            if self.save_pending {
+                self.persist();
+                if !self.settings_saved {
+                    return Err("Could not save preferences before restarting".to_owned());
+                }
+            }
+            staged.start().map_err(|error| format!("{error:#}"))
+        });
+        match result {
+            Ok(()) => {
+                self.update = UpdateDisplay::Restarting;
+                unsafe { PostQuitMessage(0) };
+            }
+            Err(error) => {
+                self.update = UpdateDisplay::InstallFailed;
+                self.log(format!("Update: {error}"));
+            }
+        }
+    }
+
+    pub(super) fn confirm_update_restart(&mut self) {
+        let Some(restart) = self.update_restart.take() else {
+            return;
+        };
+        if let Err(error) = restart.confirm() {
+            self.log(format!("Update: {error:#}"));
+            unsafe { PostQuitMessage(1) };
+            return;
+        }
+        self.refresh_devices();
+        if self.settings.check_on_startup {
+            self.check_update();
+        }
     }
 }
 

@@ -6,6 +6,10 @@ pub(super) fn run_window(update_failure: Option<String>) -> Result<()> {
     run_window_with(update_failure, None)
 }
 
+pub(super) fn run_replacement(restart: updates::Restart) -> Result<()> {
+    start_window(None, None, Some(restart))
+}
+
 pub(super) fn run_demo(appearance: (Language, Theme)) -> Result<()> {
     let _gdi = GdiPlus::start()?;
     let window = create_window()?;
@@ -21,6 +25,14 @@ pub(super) fn run_demo(appearance: (Language, Theme)) -> Result<()> {
 pub(super) fn run_window_with(
     update_failure: Option<String>,
     emulator: Option<crate::adb::emulator::Head>,
+) -> Result<()> {
+    start_window(update_failure, emulator, None)
+}
+
+fn start_window(
+    update_failure: Option<String>,
+    emulator: Option<crate::adb::emulator::Head>,
+    restart: Option<updates::Restart>,
 ) -> Result<()> {
     let _gdi = GdiPlus::start()?;
     let window = create_window()?;
@@ -50,7 +62,10 @@ pub(super) fn run_window_with(
             "> Эмулятор ГУ: только сценарий установки",
         );
     }
-    app.refresh_devices();
+    app.update_restart = restart;
+    if app.update_restart.is_none() {
+        app.refresh_devices();
+    }
     if let Some(error) = update_failure {
         app.update = UpdateDisplay::RestartFailed;
         app.log_text(
@@ -60,7 +75,7 @@ pub(super) fn run_window_with(
         if !error.is_empty() {
             app.log(format!("< Update: {error}"));
         }
-    } else if app.settings.check_on_startup {
+    } else if app.update_restart.is_none() && app.settings.check_on_startup {
         app.check_update();
     }
     app.place(null());

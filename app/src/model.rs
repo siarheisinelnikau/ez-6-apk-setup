@@ -3,8 +3,8 @@
 //! thread, and neither knows anything about the window that reads them.
 
 use crate::appearance::{Language, Theme};
-use std::fs;
 use std::path::{Path, PathBuf};
+use std::{fs, io, os::windows::fs::OpenOptionsExt};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Device {
@@ -15,6 +15,7 @@ pub enum Device {
     Multiple,
     Unauthorized,
     Offline,
+    Unsupported,
     Ready(String),
 }
 
@@ -25,6 +26,20 @@ pub enum InstallStageOutcome {
     Cancelled,
 }
 
+#[derive(Debug)]
+pub enum HeadUnitError {
+    Target(String),
+    Operation(String),
+}
+
+impl std::fmt::Display for HeadUnitError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Target(message) | Self::Operation(message) => formatter.write_str(message),
+        }
+    }
+}
+
 pub enum Event {
     Log(String),
     AdbClientChecked(Option<crate::adb::Adb>),
@@ -33,7 +48,7 @@ pub enum Event {
     ApkFiles(Vec<crate::apk::Apk>),
     PackageVersions {
         request: u64,
-        result: Result<std::collections::BTreeMap<String, u64>, String>,
+        result: Result<std::collections::BTreeMap<String, u64>, HeadUnitError>,
     },
     RemovalInventory(Result<crate::removal::Inventory, String>),
     RemovalProgress(crate::removal::Stage, usize, usize),
@@ -41,11 +56,11 @@ pub enum Event {
     InstallStage {
         request: u64,
         step: usize,
-        result: Result<InstallStageOutcome, String>,
+        result: Result<InstallStageOutcome, HeadUnitError>,
     },
     UpdateReady(Result<crate::updates::Check, String>),
     UpdateProgress(u8),
-    UpdateDone(Result<(), String>),
+    UpdateDone(Result<crate::updates::StagedUpdate, String>),
 }
 
 #[derive(Clone, Copy)]
@@ -87,6 +102,30 @@ pub fn data_dir() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("."));
     base.join("MazdaEZ6Installer")
+}
+
+pub(crate) fn try_instance_lease() -> io::Result<Option<fs::File>> {
+    let profile = data_dir();
+    fs::create_dir_all(&profile)?;
+    try_file_lease(&profile.join("instance.lock"))
+}
+
+pub(crate) fn try_file_lease(path: &Path) -> io::Result<Option<fs::File>> {
+    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+
+    // Keep an empty file. Its Windows handle releases ownership even if the
+    // process is killed, so an abandoned lease never blocks another launch.
+    match fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .open(path)
+    {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 // User preferences.

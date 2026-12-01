@@ -19,6 +19,7 @@ impl App {
     pub(super) fn refresh_removal(&mut self) {
         if !matches!(self.removal.phase, Phase::Idle)
             || self.scanning
+            || self.update_in_progress()
             || !self.launch.scans_installed_packages()
         {
             return;
@@ -57,7 +58,8 @@ impl App {
                 // After a head unit reboot every shell command answers with a
                 // password prompt until the stored password is entered.
                 let result = adb
-                    .authorize_shell(&serial, &password, &mut log)
+                    .require_head_unit(&serial, &mut log)
+                    .and_then(|()| adb.authorize_shell(&serial, &password, &mut log))
                     .and_then(|()| removal::inventory(&adb, &serial, &mut log))
                     .map_err(|error| format!("{error:#}"));
                 Event::RemovalInventory(result)
@@ -162,7 +164,7 @@ impl App {
             && self.maintenance.package_request.is_none()
             && !self.opening_settings
             && self.adb.is_some()
-            && !matches!(self.update, ui::UpdateDisplay::Downloading(_) | ui::UpdateDisplay::Restarting)
+            && !self.update_in_progress()
             && self.removal.inventory.as_ref().is_some_and(|data| {
                 matches!(&self.device, Device::Ready(serial) if serial == &data.target.serial)
             })
@@ -224,9 +226,11 @@ impl App {
         self.sender.spawn(
             move |sender| {
                 // The head unit may have rebooted since the list was read.
-                let result = match adb
-                    .authorize_shell(&target.serial, &password, &mut |line| sender.log(line))
-                {
+                let mut log = |line| sender.log(line);
+                let ready = adb
+                    .require_head_unit(&target.serial, &mut log)
+                    .and_then(|()| adb.authorize_shell(&target.serial, &password, &mut log));
+                let result = match ready {
                     Ok(()) => removal::run_batch(
                         &adb,
                         &target,
@@ -236,7 +240,7 @@ impl App {
                         |stage, done, total| {
                             sender.send(Event::RemovalProgress(stage, done, total))
                         },
-                        |line| sender.log(line),
+                        log,
                     ),
                     Err(error) => {
                         sender.log(format!("< Removal stopped: {error:#}"));

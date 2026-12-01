@@ -2,7 +2,7 @@
 //! thread so the window keeps drawing.
 
 use super::*;
-use crate::model::InstallStageOutcome;
+use crate::model::{HeadUnitError, InstallStageOutcome};
 
 /// One installation stage, executed in a worker thread. Cancellation lets
 /// the current operation finish so its result can still be recorded.
@@ -68,11 +68,13 @@ pub(super) fn install_stage(
                 // the installation is timed by; a file gone since the
                 // transfer is given the base time.
                 let size = std::fs::metadata(path).map_or(0, |metadata| metadata.len());
-                let committed =
+                let session =
                     adb.install_apk(serial, password, package, *version_code, size, log)?;
-                log(format!("< {package}: committed session {committed}"));
-                // The installer session reads the APK from /data/local/tmp
-                // only while it commits, so the copy can go now.
+                log(format!(
+                    "< {package}: helper observed version {version_code}. Session {session} result is unconfirmed."
+                ));
+                // The helper has copied the APK into the session by the time
+                // it reports a version. The original staging copy is no longer needed.
                 adb.remove_remote_apk(serial, password, package, log);
             }
             Ok(Complete)
@@ -83,7 +85,7 @@ pub(super) fn install_stage(
 
 impl App {
     pub(super) fn refresh_devices(&mut self) {
-        if self.scanning || self.opening_settings {
+        if self.scanning || self.opening_settings || self.update_in_progress() {
             return;
         }
         self.scanning = true;
@@ -134,7 +136,7 @@ impl App {
             _ => None,
         };
         let through = match self.device {
-            Device::Multiple => Some(DISCOVERY),
+            Device::Multiple | Device::Unsupported => Some(DISCOVERY),
             Device::Ready(_) | Device::Unauthorized | Device::Offline => Some(ADB_READY),
             _ => None,
         };
@@ -162,7 +164,7 @@ impl App {
             self.maintenance.target_serial = Some(serial.clone());
         }
         let success = ready.is_some();
-        if success || Instant::now() >= deadline {
+        if success || self.device == Device::Unsupported || Instant::now() >= deadline {
             self.complete_adb_check(self.device.clone(), success, before);
         } else if before != self.maintenance.steps().fraction() {
             self.start_motion(Motion::Step { from: before });
@@ -229,7 +231,10 @@ impl App {
 
     /// Runs one installation stage in a worker thread and logs its results.
     pub(super) fn start_install_stage(&mut self, step: usize) {
-        if self.maintenance.install.is_some() || self.maintenance.package_request.is_some() {
+        if self.update_in_progress()
+            || self.maintenance.install.is_some()
+            || self.maintenance.package_request.is_some()
+        {
             return;
         }
         let (en, ru) = match step {
@@ -254,6 +259,7 @@ impl App {
         self.log_text(en, ru);
         let (Some(adb), Some(serial)) = (self.adb.clone(), self.maintenance.target_serial.clone())
         else {
+            self.maintenance.steps_mut().rediscover_on_retry();
             self.maintenance.steps_mut().mark(Outcome::Failure);
             self.log_text(
                 "No authorized ADB session for the installation.",
@@ -309,9 +315,13 @@ impl App {
         self.sender.spawn(
             move |sender| {
                 let mut log = |entry: String| sender.log(entry);
-                let result =
-                    install_stage(&adb, &serial, &password, step, &work, &cancelled, &mut log)
-                        .map_err(|error| format!("{error:#}"));
+                let result = adb
+                    .require_head_unit(&serial, &mut log)
+                    .map_err(|error| HeadUnitError::Target(format!("{error:#}")))
+                    .and_then(|()| {
+                        install_stage(&adb, &serial, &password, step, &work, &cancelled, &mut log)
+                            .map_err(|error| HeadUnitError::Operation(format!("{error:#}")))
+                    });
                 Event::InstallStage {
                     request,
                     step,
@@ -321,7 +331,7 @@ impl App {
             move |error| Event::InstallStage {
                 request,
                 step,
-                result: Err(error),
+                result: Err(HeadUnitError::Operation(error)),
             },
         );
     }
@@ -330,7 +340,7 @@ impl App {
         &mut self,
         request: u64,
         step: usize,
-        result: Result<InstallStageOutcome, String>,
+        result: Result<InstallStageOutcome, HeadUnitError>,
     ) {
         let Some(active) = self.maintenance.install.as_ref() else {
             return;
@@ -356,6 +366,14 @@ impl App {
         if self.maintenance.steps().current() != Some(step) {
             return;
         }
+        if matches!(step, TRANSFER | INSTALL)
+            && matches!(&result, Ok(InstallStageOutcome::Cancelled) | Err(_))
+        {
+            self.log_text(
+                "< Transferred APK copies may remain on the head unit after this interruption.",
+                "< После прерывания на ГУ могли остаться копии переданных APK.",
+            );
+        }
         let from = self.maintenance.steps().fraction();
         let outcome = match result {
             // The installer check also reports whether the helper is already
@@ -375,7 +393,12 @@ impl App {
                 self.start_motion(Motion::Step { from });
                 return;
             }
-            Err(_) => Outcome::Failure,
+            Err(error) => {
+                if matches!(error, HeadUnitError::Target(_)) {
+                    self.maintenance.steps_mut().rediscover_on_retry();
+                }
+                Outcome::Failure
+            }
         };
         let changed = self.maintenance.steps_mut().mark(outcome);
         if !changed {
@@ -383,7 +406,12 @@ impl App {
         }
         // A failed stage has just been explained by the line above; claiming it
         // finished as well would only muddy the log.
-        if outcome != Outcome::Failure {
+        if step == INSTALL && outcome == Outcome::Success {
+            self.log_text(
+                "Checking the installed versions independently.",
+                "Проверяем установленные версии отдельно.",
+            );
+        } else if outcome != Outcome::Failure {
             self.log_text("Install stage finished.", "Этап установки завершён.");
         }
         self.maintenance.steps_mut().advance();
@@ -410,6 +438,9 @@ impl App {
     }
 
     pub(super) fn request_package_check(&mut self, step: usize) {
+        if self.update_in_progress() {
+            return;
+        }
         if let Some(active) = &self.maintenance.package_request {
             // A cancelled check still holds the head unit until its worker
             // answers; the new one is started then instead of being lost.
@@ -430,6 +461,7 @@ impl App {
             (self.adb.as_ref(), self.maintenance.target_serial.as_ref())
         else {
             self.maintenance.package_report = None;
+            self.maintenance.steps_mut().rediscover_on_retry();
             self.maintenance.steps_mut().mark(Outcome::Failure);
             self.log("No authorized ADB session for package inspection".to_owned());
             self.mark_dirty();
@@ -448,7 +480,11 @@ impl App {
         // nothing of it is left talking to the head unit.
         self.sender.spawn(
             move |sender| {
-                let stopped = || Err("The package check was cancelled".to_owned());
+                let stopped = || {
+                    Err(HeadUnitError::Operation(
+                        "The package check was cancelled".to_owned(),
+                    ))
+                };
                 if cancelled.load(Ordering::Relaxed) {
                     return Event::PackageVersions {
                         request,
@@ -456,22 +492,19 @@ impl App {
                     };
                 }
                 let mut log = |entry| sender.log(entry);
-                let device = adb.device(&mut log);
-                let result = match device {
+                let target = adb.require_head_unit(&serial, &mut log);
+                let result = match target {
                     _ if cancelled.load(Ordering::Relaxed) => stopped(),
-                    Ok(Device::Ready(found)) if found == serial => adb
+                    Ok(()) => adb
                         .installed_versions(&serial, &password, &mut log)
-                        .map_err(|error| format!("{error:#}")),
-                    Ok(device) => Err(format!(
-                        "The selected head unit is unavailable. ADB: {device:?}"
-                    )),
-                    Err(error) => Err(format!("{error:#}")),
+                        .map_err(|error| HeadUnitError::Operation(format!("{error:#}"))),
+                    Err(error) => Err(HeadUnitError::Target(format!("{error:#}"))),
                 };
                 Event::PackageVersions { request, result }
             },
             move |error| Event::PackageVersions {
                 request,
-                result: Err(error),
+                result: Err(HeadUnitError::Operation(error)),
             },
         );
     }
@@ -479,7 +512,7 @@ impl App {
     pub(super) fn finish_package_check(
         &mut self,
         request: u64,
-        result: Result<BTreeMap<String, u64>, String>,
+        result: Result<BTreeMap<String, u64>, HeadUnitError>,
     ) {
         let Some(active) = self.maintenance.package_request.as_ref() else {
             return;
@@ -550,6 +583,9 @@ impl App {
             Err(error) => {
                 self.log(format!("Read installed packages: {error}"));
                 self.maintenance.package_report = None;
+                if matches!(error, HeadUnitError::Target(_)) {
+                    self.maintenance.steps_mut().rediscover_on_retry();
+                }
                 Outcome::Failure
             }
         };

@@ -792,6 +792,7 @@ mod tests {
             Device::Ready("other".to_owned()),
             Device::Multiple,
             Device::Offline,
+            Device::Unsupported,
             Device::Disconnected,
         ] {
             let device = TestDevice {

@@ -8,7 +8,7 @@
 use super::*;
 use super::{head_unit::install_stage, screenshots::example_apk};
 use crate::maintenance::VIN;
-use crate::model::InstallStageOutcome;
+use crate::model::{HeadUnitError, InstallStageOutcome};
 
 fn with_saved_vin() -> App {
     App::new(
@@ -480,6 +480,10 @@ fn a_partial_install_cancel_rechecks_inventory_before_retrying() {
     assert!(app.maintenance.package_report.is_none());
     assert!(app.maintenance.install.is_none());
     assert!(app.maintenance.package_request.is_none());
+    assert!(app
+        .logs
+        .iter()
+        .any(|line| line.contains("Transferred APK copies may remain")));
 }
 
 #[test]
@@ -512,7 +516,7 @@ fn the_install_stage_hands_the_apk_to_the_helper_on_the_head_unit() -> Result<()
     assert!(
         lines
             .iter()
-            .any(|line| line == "< com.example.sample: committed session 17"),
+            .any(|line| line == "< com.example.sample: helper observed version 7. Session 17 result is unconfirmed."),
         "{lines:?}"
     );
     Ok(())
@@ -579,7 +583,7 @@ fn an_install_stage_with_nothing_to_do_says_so_instead_of_passing() -> Result<()
 }
 
 #[test]
-fn a_committed_install_moves_the_workflow_to_the_version_check() {
+fn a_helper_version_observation_moves_the_workflow_to_the_version_check() {
     let mut app = with_saved_vin();
     advance_live(&mut app, INSTALL);
     app.maintenance.install = Some(PackageRequest::new(1, INSTALL));
@@ -590,6 +594,37 @@ fn a_committed_install_moves_the_workflow_to_the_version_check() {
     });
     assert_eq!(app.maintenance.steps().status(INSTALL), Outcome::Success);
     assert_eq!(app.maintenance.steps().current(), Some(APP_CHECK));
+}
+
+#[test]
+fn retry_can_adopt_a_new_head_unit_only_after_discovery() {
+    let mut app = with_saved_vin();
+    advance_live(&mut app, INVENTORY);
+    app.dialog = Some(Dialog::Progress);
+    app.maintenance.target_serial = Some("previous-head-unit".to_owned());
+    app.maintenance.package_report = Some(PackageReport::compare(&app.apks, BTreeMap::new()));
+    app.maintenance.package_request = Some(PackageRequest::new(1, INVENTORY));
+    app.apply(Event::PackageVersions {
+        request: 1,
+        result: Err(HeadUnitError::Target("Head unit was unplugged".to_owned())),
+    });
+
+    app.perform(Action::ProgressRetry);
+
+    assert_eq!(app.maintenance.steps().current(), Some(DISCOVERY));
+    assert!(app.maintenance.target_serial.is_none());
+    assert!(app.maintenance.package_report.is_none());
+
+    begin_check(&mut app);
+    app.apply(Event::DeviceScan(Ok(Device::Ready(
+        "replacement".to_owned(),
+    ))));
+    assert_eq!(
+        app.maintenance.target_serial.as_deref(),
+        Some("replacement")
+    );
+    assert_eq!(app.maintenance.steps().current(), Some(ADB_READY));
+    assert_eq!(app.maintenance.steps().status(INVENTORY), Outcome::Pending);
 }
 
 #[test]
@@ -619,7 +654,9 @@ fn a_rejected_install_stops_the_workflow_without_claiming_success() {
     app.apply(Event::InstallStage {
         request: 1,
         step: INSTALL,
-        result: Err("com.example.sample 7 is not installed".to_owned()),
+        result: Err(HeadUnitError::Operation(
+            "com.example.sample 7 is not installed".to_owned(),
+        )),
     });
     assert_eq!(app.maintenance.steps().status(INSTALL), Outcome::Failure);
     assert_eq!(app.maintenance.steps().current(), Some(INSTALL));
@@ -817,7 +854,7 @@ fn a_worker_that_panics_still_ends_the_operation_it_was_running() -> Result<()> 
         |error| Event::InstallStage {
             request: 7,
             step: INSTALL,
-            result: Err(error),
+            result: Err(HeadUnitError::Operation(error)),
         },
     );
     let mut events = Vec::new();
@@ -831,7 +868,7 @@ fn a_worker_that_panics_still_ends_the_operation_it_was_running() -> Result<()> 
     assert!(matches!(
         &events[1],
         Event::InstallStage { request: 7, step: INSTALL, result: Err(error) }
-            if error.contains("answered something nobody expected")
+            if error.to_string().contains("answered something nobody expected")
     ));
     Ok(())
 }
@@ -851,7 +888,9 @@ fn a_cancelled_package_check_holds_the_head_unit_until_it_answers() {
     assert!(app.head_unit_busy());
     app.apply(Event::PackageVersions {
         request: 1,
-        result: Err("The package check was cancelled".to_owned()),
+        result: Err(HeadUnitError::Operation(
+            "The package check was cancelled".to_owned(),
+        )),
     });
     assert!(app.maintenance.package_request.is_none());
     // The cancellation is not a failed check.
@@ -924,7 +963,9 @@ fn a_check_asked_for_while_a_cancelled_one_stops_starts_after_it() {
 
     app.apply(Event::PackageVersions {
         request: 1,
-        result: Err("The package check was cancelled".to_owned()),
+        result: Err(HeadUnitError::Operation(
+            "The package check was cancelled".to_owned(),
+        )),
     });
     let restarted = app.maintenance.package_request.as_ref().unwrap();
     assert_eq!(restarted.id, 2);
@@ -948,7 +989,7 @@ fn head_unit_jobs_wait_for_one_another() {
     // Once the check has answered, the list is read.
     app.apply(Event::PackageVersions {
         request: 1,
-        result: Err("unavailable".to_owned()),
+        result: Err(HeadUnitError::Operation("unavailable".to_owned())),
     });
     assert!(matches!(app.removal.phase, Phase::Loading));
 }

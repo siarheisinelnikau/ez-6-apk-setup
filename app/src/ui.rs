@@ -212,6 +212,7 @@ pub enum UpdateDisplay {
     Failed,
     Available(String),
     Downloading(u8),
+    Cancelling,
     Restarting,
     InstallFailed,
     RestartFailed,

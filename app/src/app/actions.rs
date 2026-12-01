@@ -5,6 +5,22 @@ use super::*;
 
 impl App {
     pub(super) fn close(&mut self) {
+        if let Some(cancel) = &self.update_cancel {
+            if !self.close_requested {
+                self.close_requested = true;
+                cancel.store(true, Ordering::Release);
+                self.update = UpdateDisplay::Cancelling;
+                self.log_text(
+                    "< Cancelling the update before closing.",
+                    "< Отмена обновления перед закрытием.",
+                );
+                self.mark_dirty();
+            }
+            return;
+        }
+        if matches!(self.update, UpdateDisplay::Restarting) {
+            return;
+        }
         if self.cancel_removal() || self.maintenance.install.is_some() {
             // The head unit is still answering a command that would be wrong
             // to walk away from, so the click becomes an instruction to close
@@ -26,6 +42,7 @@ impl App {
     /// nothing is left running on the head unit.
     pub(super) fn close_once_idle(&mut self) {
         if self.close_requested
+            && !self.update_in_progress()
             && self.maintenance.install.is_none()
             && !matches!(self.removal.phase, Phase::Running { .. })
         {
@@ -265,6 +282,10 @@ impl App {
             Action::ProgressRetry => {
                 let changed = self.maintenance.steps_mut().retry();
                 if let Some(step) = self.maintenance.steps().current().filter(|_| changed) {
+                    if step == DISCOVERY && self.maintenance.mode.is_live() {
+                        self.maintenance.target_serial = None;
+                        self.maintenance.package_report = None;
+                    }
                     let (en, ru) = STEPS[step].name;
                     let message = if self.settings.language == Language::English {
                         format!("Retry from {en}")
@@ -364,5 +385,39 @@ impl App {
         });
         self.refresh_devices();
         self.mark_dirty();
+    }
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+
+    #[test]
+    fn closing_during_download_waits_for_the_cancelled_worker() {
+        let mut app = App::new(null_mut(), Settings::default());
+        let cancelled = Arc::new(AtomicBool::new(false));
+        app.update_cancel = Some(Arc::clone(&cancelled));
+        app.update = UpdateDisplay::Downloading(50);
+        app.close();
+        assert!(app.close_requested);
+        assert!(cancelled.load(Ordering::Acquire));
+        assert!(matches!(app.update, UpdateDisplay::Cancelling));
+
+        app.apply(Event::UpdateProgress(75));
+        assert!(matches!(app.update, UpdateDisplay::Cancelling));
+        app.apply(Event::UpdateDone(Err("Cancelled".to_owned())));
+        assert!(app.update_cancel.is_none());
+        assert!(matches!(app.update, UpdateDisplay::Blank));
+    }
+
+    #[test]
+    fn update_gate_refuses_new_head_unit_commands() {
+        let mut app = App::new(null_mut(), Settings::default());
+        app.update = UpdateDisplay::Downloading(1);
+        app.open_hu_settings();
+        app.refresh_devices();
+        app.refresh_removal();
+        assert!(!app.opening_settings && !app.scanning);
+        assert!(matches!(app.removal.phase, Phase::Idle));
     }
 }

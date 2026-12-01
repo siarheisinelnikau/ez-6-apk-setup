@@ -93,19 +93,28 @@ impl Head {
 
     fn create(script: &str) -> Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
+        let root = std::env::temp_dir();
+        fs::create_dir_all(&root).context("Prepare the emulator temporary directory")?;
+        let dir = root.join(format!(
             "mazda-adb-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        fs::create_dir_all(&dir).context("Create the emulated head unit folder")?;
+        Self::create_at(dir, script)
+    }
+
+    fn create_at(dir: PathBuf, script: &str) -> Result<Self> {
+        fs::create_dir(&dir).context("Create the emulated head unit folder")?;
+        let head = Self { dir };
+        // Keep literal exclamation marks in the script path and command arguments.
+        // Without the fixture directory, its relative reads and writes are unsafe.
         let body = format!(
-            "@echo off\r\nsetlocal enabledelayedexpansion\r\ncd /d \"%~dp0\"\r\n\
+            "@echo off\r\nsetlocal DisableDelayedExpansion\r\ncd /d \"%~dp0\" || exit /b 89\r\n\
              >>calls.txt echo %*\r\n{}\r\n",
             script.replace('\n', "\r\n")
         );
-        fs::write(dir.join("adb.bat"), body).context("Write the emulated head unit")?;
-        Ok(Self { dir })
+        fs::write(head.dir.join("adb.bat"), body).context("Write the emulated head unit")?;
+        Ok(head)
     }
 }
 
@@ -163,6 +172,7 @@ exit /b 1
 :packages
 if not "%~8"=="--user" exit /b 94
 if not "%~9"=="current" exit /b 95
+setlocal EnableDelayedExpansion
 for %%f in ("installed\*.apk") do (
   set /p version=<"%%f"
   echo package:%%~nf versionCode:!version!
@@ -215,3 +225,26 @@ exit /b 0
 for %%f in ("%~6") do del /q "pushed\%%~nxf" 2>nul
 exit /b 0
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn exclamation_marks_in_fixture_paths_and_arguments_are_preserved() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("mazda-adb-{}-!fixture", std::process::id()));
+        let head = Head::create_at(dir, "type answer.txt")?;
+        head.write("answer.txt", b"fixture answer\r\n")?;
+
+        let output = head.adb().checked_command(
+            &["sample!argument"],
+            Duration::from_secs(4),
+            &mut |_| {},
+        )?;
+
+        assert_eq!(output.trim(), "fixture answer");
+        assert!(head.calls().contains("sample!argument"));
+        Ok(())
+    }
+}

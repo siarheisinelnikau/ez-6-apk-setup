@@ -33,6 +33,12 @@ pub fn run() -> Result<()> {
             updates::cleanup(&string_arg(&mut arguments));
             run_window(None)
         }),
+        "--finish-update" => {
+            let restart = updates::Restart::new(string_arg(&mut arguments))?;
+            let _lease = instance::acquire()?
+                .context("The updated app could not acquire its instance lease")?;
+            startup::run_replacement(restart)
+        }
         "--update-failed" => run_primary(|| {
             updates::cleanup(&string_arg(&mut arguments));
             run_window(Some(string_arg(&mut arguments)))
@@ -83,6 +89,10 @@ fn run_primary(run: impl FnOnce() -> Result<()>) -> Result<()> {
     let Some(_lease) = instance::acquire()? else {
         return Ok(());
     };
+    if updates::restart_in_progress()? {
+        return Ok(());
+    }
+    updates::clean_inactive_helpers();
     run()
 }
 
@@ -93,9 +103,9 @@ fn run_primary(run: impl FnOnce() -> Result<()>) -> Result<()> {
 pub fn report_failure(error: &anyhow::Error) {
     let message = format!("{error:#}");
     eprintln!("{message}");
-    let harness = std::env::args_os()
-        .nth(1)
-        .is_some_and(|action| action == "--screenshot" || action == "--render-diagnostics");
+    let harness = std::env::args_os().nth(1).is_some_and(|action| {
+        action == "--screenshot" || action == "--render-diagnostics" || action == "--finish-update"
+    });
     if harness {
         return;
     }
