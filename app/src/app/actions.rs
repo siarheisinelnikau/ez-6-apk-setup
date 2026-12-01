@@ -164,7 +164,15 @@ impl App {
             self.focus = Some(Action::ServiceCode);
         }
         self.start_motion(Motion::Entrance);
-        if dialog == Dialog::Progress {
+        // A pending installation stage on an opened dialog is one the operator
+        // stopped by closing it: looking at the steps again must not install
+        // anything, so the stage waits for its own button.
+        let stopped_installation = self
+            .maintenance
+            .steps()
+            .kind()
+            .is_some_and(StepKind::is_install_stage);
+        if dialog == Dialog::Progress && !stopped_installation {
             self.request_progress_check();
         }
     }
@@ -312,6 +320,7 @@ impl App {
             || self.opening_settings
             || self.maintenance.install.is_some()
             || matches!(self.removal.phase, Phase::Running { .. })
+            || self.update_in_progress()
             || self.maintenance.steps().outcome() != Outcome::Pending
         {
             return;

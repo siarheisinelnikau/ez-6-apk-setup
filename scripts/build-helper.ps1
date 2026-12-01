@@ -21,8 +21,15 @@ if (-not $Sdk -or -not (Test-Path -LiteralPath $Sdk -PathType Container)) {
 }
 
 if (-not $BuildTools) {
+    # Newest version first, and a release ahead of its own release candidates.
+    # Sorting the names as text would put 9.0.0 above 35.0.0 and 35.0.0-rc1
+    # above 35.0.0.
     $BuildTools = Get-ChildItem -LiteralPath (Join-Path $Sdk 'build-tools') -Directory |
-        Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
+        Where-Object { $_.Name -match '^\d+(\.\d+)+(-.+)?$' } |
+        Sort-Object -Property @(
+            @{ Expression = { [version](($_.Name -split '-')[0]) }; Descending = $true },
+            @{ Expression = { $_.Name -notmatch '-' }; Descending = $true }
+        ) | Select-Object -First 1 -ExpandProperty FullName
 }
 $d8 = Join-Path $BuildTools 'd8.bat'
 if (-not (Test-Path -LiteralPath $d8 -PathType Leaf)) { throw "Missing d8 in $BuildTools" }

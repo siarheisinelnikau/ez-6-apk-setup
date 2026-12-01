@@ -142,7 +142,11 @@ impl App {
                 .is_some_and(|active| active < through)
             {
                 self.maintenance.steps_mut().mark(Outcome::Success);
-                self.maintenance.steps_mut().advance();
+                // A step that refuses to move would otherwise keep the window
+                // in this loop for good.
+                if !self.maintenance.steps_mut().advance() {
+                    break;
+                }
             }
             step = self.maintenance.steps().current().unwrap_or(step);
             if let Some(AdbCheck::Checking { step: active, .. }) = &mut self.maintenance.adb {
@@ -179,11 +183,13 @@ impl App {
         let Some(AdbCheck::Checking { step, .. }) = self.maintenance.adb.take() else {
             return;
         };
-        if !self.maintenance.mode.accepts_head_unit_results() {
-            return;
-        }
+        // The check is over whatever happens to its answer, so the poll that
+        // fed it stops first.
         if !self.window.is_null() {
             unsafe { KillTimer(self.window, ADB_POLL_TIMER) };
+        }
+        if !self.maintenance.mode.accepts_head_unit_results() {
+            return;
         }
         let progress = self.maintenance.steps_mut();
         if progress.current() != Some(step) {
@@ -234,16 +240,8 @@ impl App {
             _ => ("Install stage…", "Этап установки…"),
         };
         self.log_text(en, ru);
-        let Some(adb) = self.adb.clone() else {
-            self.maintenance.steps_mut().mark(Outcome::Failure);
-            self.log_text(
-                "No authorized ADB session for the installation.",
-                "Нет авторизованной ADB-сессии для установки.",
-            );
-            self.mark_dirty();
-            return;
-        };
-        let Some(serial) = self.maintenance.target_serial.clone() else {
+        let (Some(adb), Some(serial)) = (self.adb.clone(), self.maintenance.target_serial.clone())
+        else {
             self.maintenance.steps_mut().mark(Outcome::Failure);
             self.log_text(
                 "No authorized ADB session for the installation.",

@@ -18,6 +18,18 @@ use time::{Date, Duration, OffsetDateTime};
 /// The length of the code the EZ-6 engineering menu asks for with an empty
 /// prefix; the newer builds ask for twelve characters.
 pub const BASE_LENGTH: usize = 8;
+/// The length the builds with a model prefix (OS 3.1 and newer) ask for.
+pub const PREFIXED_LENGTH: usize = 12;
+
+/// The code length the engineering menu of the firmware a prefix stands for
+/// asks for.
+pub fn length_for_prefix(prefix: &str) -> usize {
+    if prefix.is_empty() {
+        BASE_LENGTH
+    } else {
+        PREFIXED_LENGTH
+    }
+}
 
 /// Today on the head unit's clock: China time, UTC+8.
 pub fn china_date() -> Date {
@@ -136,6 +148,26 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn the_prefix_decides_the_length_the_menu_asks_for() {
+        assert_eq!(length_for_prefix(""), 8);
+        assert_eq!(length_for_prefix("C385"), 12);
+        assert_eq!(length_for_prefix("C385_MCA"), 12);
+    }
+
+    /// A digest that starts with a zero moves the slice one character on.
+    /// sha256("00061130") = 0be77bb5…, so the offset is 30 + 1 + 1 = 32.
+    #[test]
+    fn a_digest_starting_with_zero_shifts_the_slice() {
+        let day = date(2026, November, 30);
+        let digest = Sha256::digest(b"00061130")
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        assert!(digest.starts_with('0'));
+        assert_eq!(code_for("", 6, day, 8), &digest[32..40]);
     }
 
     #[test]

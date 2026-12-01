@@ -1,8 +1,9 @@
 //! The `adb` client: unpacking the bundled binary and every command the
 //! head unit answers. Each command is bounded by a timeout and a size limit,
 //! because a head unit that has gone quiet has to be reported rather than
-//! waited on. The shell password never leaves the process, and never reaches
-//! a log line.
+//! waited on. The shell password goes only to the bundled `adb.exe` (as the
+//! argument of `adb shell password` and on the stdin of shell commands) and
+//! never reaches a log line.
 
 use crate::model::{data_dir, write_atomic, Device, DEFAULT_PASSWORD};
 use anyhow::{bail, ensure, Context, Result};
@@ -22,6 +23,9 @@ pub mod emulator;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const OUTPUT_LIMIT: u64 = 1024 * 1024;
+/// The GitHub token the updater may be given has no business in `adb.exe`,
+/// let alone in the adb server daemon that outlives this process.
+const RELEASE_TOKEN_VARIABLE: &str = "MAZDA_EZ6_RELEASE_TOKEN";
 const BUNDLED_ADB_VERSION: &str = env!("BUNDLED_ADB_VERSION");
 
 /// Shell commands time out faster than the connection checks: a lost head
@@ -150,7 +154,7 @@ impl Adb {
         log: &mut impl FnMut(String),
     ) -> Result<Output> {
         log(format!("> adb {}", args.join(" ")));
-        let result = self.run(args, timeout);
+        let result = self.execute(args, None, timeout, "ADB command");
         match &result {
             Ok(output) => {
                 let message = text(output);
@@ -162,16 +166,38 @@ impl Adb {
         result
     }
 
-    fn run(&self, args: &[&str], timeout: Duration) -> Result<Output> {
+    /// Runs `adb.exe` once: the output goes to delete-on-close files rather
+    /// than pipes, so an adb server that inherits the handles cannot keep the
+    /// read waiting, and the process is killed once `timeout` has passed.
+    /// `input` is written to stdin as one line; without it stdin is empty.
+    fn execute(
+        &self,
+        args: &[&str],
+        input: Option<&str>,
+        timeout: Duration,
+        what: &str,
+    ) -> Result<Output> {
+        let input = input.filter(|input| !input.is_empty());
         let mut stdout = capture_file()?;
         let mut stderr = capture_file()?;
         let mut child = Command::new(&self.path)
             .args(args)
+            .env_remove(RELEASE_TOKEN_VARIABLE)
             .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::null())
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(stdout.try_clone()?)
             .stderr(stderr.try_clone()?)
-            .spawn()?;
+            .spawn()
+            .with_context(|| format!("Start {}", self.path.display()))?;
+        if let (Some(mut stdin), Some(input)) = (child.stdin.take(), input) {
+            // A stdin that refuses the line shows up as a shell that never
+            // authenticated, which is reported from the output.
+            let _ = writeln!(stdin, "{input}");
+        }
         let deadline = Instant::now() + timeout;
         let status = loop {
             match child.try_wait() {
@@ -185,7 +211,7 @@ impl Adb {
                     let _ = child.kill();
                     let _ = child.wait();
                     result?;
-                    bail!("ADB command timed out after {} seconds", timeout.as_secs());
+                    bail!("{what} timed out after {}", describe_timeout(timeout));
                 }
             }
         };
@@ -225,7 +251,11 @@ impl Adb {
             args.join(" ")
         };
         log(format!("> adb -s {serial} shell {command}"));
-        let result = self.run_shell(serial, args, password, timeout);
+        let full: Vec<&str> = ["-s", serial, "shell"]
+            .into_iter()
+            .chain(args.iter().copied())
+            .collect();
+        let result = self.execute(&full, Some(password), timeout, "adb shell");
         match &result {
             Ok(output) => log(format!(
                 "< [exit {}] {}",
@@ -238,65 +268,6 @@ impl Adb {
             )),
         }
         result
-    }
-
-    fn run_shell(
-        &self,
-        serial: &str,
-        args: &[&str],
-        password: &str,
-        timeout: Duration,
-    ) -> Result<Output> {
-        let mut stdout = capture_file()?;
-        let mut stderr = capture_file()?;
-        let mut child = Command::new(&self.path)
-            .args(["-s", serial, "shell"])
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(stdout.try_clone()?)
-            .stderr(stderr.try_clone()?)
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .context("Start adb shell")?;
-        if let Some(mut stdin) = child.stdin.take() {
-            if !password.is_empty() {
-                // A stdin that refuses the password shows up as a shell that
-                // never authenticated, which is reported from the output.
-                let _ = writeln!(stdin, "{password}");
-            }
-        }
-        let deadline = Instant::now() + timeout;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(30));
-                }
-                result => {
-                    // See the timeout above: the shell is already lost, and a
-                    // kill that fails cannot change that.
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    result?;
-                    bail!("adb shell timed out after {} seconds", timeout.as_secs());
-                }
-            }
-        };
-        let read = |file: &mut fs::File| -> Result<Vec<u8>> {
-            file.seek(SeekFrom::Start(0))?;
-            let mut bytes = Vec::new();
-            file.take(OUTPUT_LIMIT + 1).read_to_end(&mut bytes)?;
-            ensure!(
-                bytes.len() as u64 <= OUTPUT_LIMIT,
-                "ADB output exceeded the read limit"
-            );
-            Ok(bytes)
-        };
-        Ok(Output {
-            status,
-            stdout: read(&mut stdout)?,
-            stderr: read(&mut stderr)?,
-        })
     }
 
     pub fn device(&self, log: &mut impl FnMut(String)) -> Result<Device> {
@@ -341,6 +312,9 @@ impl Adb {
         password: &str,
         log: &mut impl FnMut(String),
     ) -> Result<()> {
+        // After a head unit reboot the shell asks for the password before it
+        // runs anything, and Settings is the first thing most operators open.
+        self.authorize_shell(serial, password, log)?;
         let output = self.shell(
             serial,
             &["am", "start", "-W", "-a", "android.settings.SETTINGS"],
@@ -599,21 +573,39 @@ impl Adb {
         package: &str,
         log: &mut impl FnMut(String),
     ) -> Option<String> {
-        let output = self
-            .shell(
-                serial,
-                &["logcat", "-d", "-t", "400"],
-                password,
-                SHELL_TIMEOUT,
-                &mut |line| {
-                    if line.starts_with("> ") {
-                        log(line);
-                    }
-                },
-            )
-            .ok()?;
-        installer_complaint(&String::from_utf8_lossy(&output.stdout), package)
-            .map(|line| redact_password(&line, password))
+        // The 400 lines of logcat would bury the rest of the log, so only the
+        // command is passed on and its answer is summed up below: a `>` line
+        // still never stands without its `<`.
+        let output = self.shell(
+            serial,
+            &["logcat", "-d", "-t", "400"],
+            password,
+            SHELL_TIMEOUT,
+            &mut |line| {
+                if line.starts_with("> ") {
+                    log(line);
+                }
+            },
+        );
+        let output = match output {
+            Ok(output) => output,
+            Err(error) => {
+                log(format!(
+                    "< logcat: {}",
+                    redact_password(&format!("{error:#}"), password)
+                ));
+                return None;
+            }
+        };
+        let complaint = installer_complaint(&String::from_utf8_lossy(&output.stdout), package)
+            .map(|line| redact_password(&line, password));
+        if complaint.is_none() {
+            log(format!(
+                "< [exit {}] logcat: no installer complaint about {package}",
+                output.status.code().unwrap_or(-1)
+            ));
+        }
+        complaint
     }
 
     /// Uploads one APK to `/data/local/tmp/<package>.apk` — the only folder
@@ -652,7 +644,7 @@ impl Adb {
                 ensure!(
                     output.status.success(),
                     "ADB reported exit {}",
-                    output.status
+                    output.status.code().unwrap_or(-1)
                 );
                 Ok(())
             });
@@ -740,13 +732,40 @@ fn password_argument(password: &str) -> String {
     format!("'{}'", password.replace('\'', "'\\''"))
 }
 
+/// A password shorter than this is masked only where it stands as a word of
+/// its own: replacing every `1` of a one-character password would turn
+/// exit codes, uids and version codes in the log into nonsense.
+const SHORT_PASSWORD: usize = 4;
+
 fn redact_password(output: &str, password: &str) -> String {
     if password.is_empty() {
         return output.to_owned();
     }
+    let argument = password_argument(password);
+    if password.chars().count() >= SHORT_PASSWORD {
+        return output
+            .replace(&argument, "*****")
+            .replace(password, "*****");
+    }
     output
-        .replace(&password_argument(password), "*****")
-        .replace(password, "*****")
+        .split_inclusive(char::is_whitespace)
+        .map(|piece| {
+            let word = piece.trim_end_matches(char::is_whitespace);
+            if word == password || word == argument {
+                format!("*****{}", &piece[word.len()..])
+            } else {
+                piece.to_owned()
+            }
+        })
+        .collect()
+}
+
+fn describe_timeout(timeout: Duration) -> String {
+    if timeout.subsec_millis() == 0 {
+        format!("{} seconds", timeout.as_secs())
+    } else {
+        format!("{} ms", timeout.as_millis())
+    }
 }
 
 /// The words the installer helper prints to say how a package ended up. They
@@ -808,7 +827,10 @@ fn parse_failure(output: &str) -> Option<String> {
         .lines()
         .map(str::trim)
         .find_map(|line| line.strip_prefix(HELPER_FAILED))
-        .map(|reason| reason.trim().to_owned())
+        .map(|reason| match reason.trim() {
+            "" => "InstallHelper reported a failure without a reason".to_owned(),
+            reason => reason.to_owned(),
+        })
 }
 
 /// The last log line blaming the installer for this package.
@@ -896,9 +918,10 @@ fn text(output: &Output) -> String {
 
 #[cfg(test)]
 mod tests {
-    #![expect(clippy::unwrap_used,
-// a test reports a problem by panicking, and unwrap is the shortest way to say which assertion failed
-)]
+    #![expect(
+        clippy::unwrap_used,
+        reason = "a test reports a problem by panicking, and unwrap is the shortest way to say which assertion failed"
+    )]
     use super::*;
 
     #[test]
@@ -1146,12 +1169,17 @@ mod tests {
         assert!(parse_installed_versions("package:com.example.one").is_err());
     }
 
+    /// A head unit that answers ten seconds late. The `ping` it waits on is
+    /// left behind when the timeout kills `cmd.exe`, so it runs outside the
+    /// emulator folder, which it would otherwise keep from being deleted.
+    const LATE_ANSWER: &str = "cd /d %SystemRoot%\nping -n 10 127.0.0.1 >nul";
+
     /// Every timeout in this file exists for one situation: a head unit that
     /// has stopped answering. Measured against a head unit that answers late,
     /// because the real ones are minutes long.
     #[test]
     fn a_command_that_outlives_its_timeout_is_reported_as_a_timeout() -> Result<()> {
-        let head = emulator::Head::scripted("ping -n 10 127.0.0.1 >nul")?;
+        let head = emulator::Head::scripted(LATE_ANSWER)?;
         let mut messages = Vec::new();
         let started = Instant::now();
         let error = head
@@ -1166,7 +1194,7 @@ mod tests {
             "{elapsed:?}"
         );
         let reason = format!("{error:#}");
-        assert!(reason.contains("timed out after 0 seconds"), "{reason}");
+        assert!(reason.contains("timed out after 200 ms"), "{reason}");
         assert!(
             messages
                 .last()
@@ -1180,7 +1208,7 @@ mod tests {
     /// is waited for separately and has to give up on its own.
     #[test]
     fn a_shell_that_never_answers_is_reported_as_a_timeout() -> Result<()> {
-        let head = emulator::Head::scripted("ping -n 10 127.0.0.1 >nul")?;
+        let head = emulator::Head::scripted(LATE_ANSWER)?;
         let mut messages = Vec::new();
         let error = head
             .adb()
@@ -1193,7 +1221,7 @@ mod tests {
             )
             .unwrap_err(); // a shell that never prints is not an authorized one
         assert!(
-            format!("{error:#}").contains("adb shell timed out after 0 seconds"),
+            format!("{error:#}").contains("adb shell timed out after 200 ms"),
             "{error:#}"
         );
         assert!(
@@ -1202,6 +1230,69 @@ mod tests {
                 .is_some_and(|entry| entry.contains("timed out")),
             "the operator only reads the log: {messages:?}"
         );
+        assert!(
+            !messages.iter().any(|entry| entry.contains("secret")),
+            "{messages:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn whole_second_timeouts_are_described_in_seconds() {
+        assert_eq!(describe_timeout(Duration::from_secs(15)), "15 seconds");
+        assert_eq!(describe_timeout(Duration::from_millis(1_500)), "1500 ms");
+    }
+
+    /// The helper deployed to the head unit is the committed dex, not the
+    /// Java source the protocol test above reads. A source edit that was never
+    /// rebuilt into the dex would pass that test and fail in the car.
+    #[test]
+    fn the_bundled_helper_dex_prints_what_the_parser_reads() {
+        let dex = helper_dex();
+        for printed in [
+            HELPER_SESSION,
+            HELPER_COMMITTED,
+            HELPER_FAILED,
+            HELPER_UNCONFIRMED,
+        ] {
+            assert!(
+                dex.windows(printed.len())
+                    .any(|window| window == printed.as_bytes()),
+                "InstallHelper.dex does not contain {printed}; rebuild it with scripts/build-helper.ps1"
+            );
+        }
+    }
+
+    #[test]
+    fn short_passwords_are_masked_only_as_whole_words() {
+        assert_eq!(
+            redact_password("versionCode:12 uid=2000 password 1", "1"),
+            "versionCode:12 uid=2000 password *****"
+        );
+        assert_eq!(redact_password("1\n2 1", "1"), "*****\n2 *****");
+        assert_eq!(
+            redact_password("sh: x2@#Shell2: not found", "2@#Shell"),
+            "sh: x*****2: not found"
+        );
+    }
+
+    #[test]
+    fn a_failure_without_a_reason_still_explains_itself() {
+        assert_eq!(
+            parse_failure("session=17\nfailed=").as_deref(),
+            Some("InstallHelper reported a failure without a reason")
+        );
+    }
+
+    #[test]
+    fn opening_settings_after_a_reboot_enters_the_password_first() -> Result<()> {
+        let head = emulator::Head::fresh()?;
+        head.adb()
+            .open_settings("EMULATOR", "fixture", &mut |_| {})?;
+        let calls = head.calls();
+        let password = calls.find("shell password").context(calls.clone())?;
+        let settings = calls.find("shell am start").context(calls.clone())?;
+        assert!(password < settings, "{calls}");
         Ok(())
     }
 

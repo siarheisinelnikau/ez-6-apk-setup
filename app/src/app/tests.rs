@@ -747,6 +747,47 @@ fn an_answer_for_a_step_that_moved_on_frees_the_next_stage() {
 }
 
 #[test]
+fn reopening_the_dialog_does_not_resume_a_stopped_installation() {
+    let mut app = with_saved_vin();
+    app.window = std::ptr::dangling_mut::<std::ffi::c_void>();
+    // The operator closed the dialog while the installer was being deployed;
+    // the deployment finished and the transfer is next.
+    advance_live(&mut app, TRANSFER);
+
+    app.perform(Action::OpenProgress);
+    app.perform(Action::ProgressInspect(TRANSFER));
+
+    // Looking at the steps installs nothing.
+    assert!(app.maintenance.install.is_none());
+    assert_eq!(app.maintenance.steps().status(TRANSFER), Outcome::Pending);
+    assert!(!app.logs.iter().any(|line| line.contains("Install stage")));
+
+    // The stage's own button still runs it; without a head unit it fails.
+    app.perform(Action::CheckProgressAdb);
+    assert_eq!(app.maintenance.steps().status(TRANSFER), Outcome::Failure);
+}
+
+#[test]
+fn an_update_is_not_started_while_the_head_unit_is_busy() {
+    let mut app = with_saved_vin();
+    app.update = UpdateDisplay::Available("v9.9.9".to_owned());
+    app.maintenance.install = Some(PackageRequest::new(1, INSTALL));
+
+    app.perform(Action::UpdateInstall);
+
+    assert!(matches!(app.update, UpdateDisplay::Available(_)));
+    // The log wraps a long line into rows that each repeat its marker, so
+    // only the start of the message is compared.
+    assert!(
+        app.logs
+            .iter()
+            .any(|line| line.contains("Wait for the head unit to finish")),
+        "{:?}",
+        app.logs
+    );
+}
+
+#[test]
 fn closing_during_a_removal_closes_once_the_batch_has_reported() {
     let mut app = with_saved_vin();
     app.window = std::ptr::dangling_mut::<std::ffi::c_void>();

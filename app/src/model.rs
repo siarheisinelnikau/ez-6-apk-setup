@@ -126,6 +126,38 @@ fn enabled() -> bool {
 }
 
 pub(crate) const DEFAULT_PASSWORD: &str = "*2@#Shell";
+/// The longest shell password the Preferences field accepts.
+pub(crate) const PASSWORD_LIMIT: usize = 40;
+/// The longest code prefix the Preferences field accepts.
+pub(crate) const PREFIX_LIMIT: usize = 16;
+
+pub(crate) fn valid_prefix_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+impl Settings {
+    /// Holds a hand-edited `settings.json` to the limits the Preferences
+    /// fields keep to. A password with a line break would be sent to the
+    /// shell as two lines, and one the field cannot show cannot be fixed
+    /// either. Returns what had to be changed, for the log.
+    pub fn repair(&mut self) -> Vec<&'static str> {
+        let mut notes = Vec::new();
+        if self.password.chars().count() > PASSWORD_LIMIT
+            || self.password.chars().any(char::is_control)
+        {
+            self.password = default_password();
+            notes.push(
+                "The stored shell password had control characters or more than 40 characters; the default password is used instead.",
+            );
+        }
+        if self.prefix.chars().count() > PREFIX_LIMIT || !self.prefix.chars().all(valid_prefix_char)
+        {
+            self.prefix.clear();
+            notes.push("The stored code prefix was not valid and has been cleared.");
+        }
+        notes
+    }
+}
 
 fn default_password() -> String {
     DEFAULT_PASSWORD.to_owned()
@@ -269,5 +301,20 @@ mod tests {
         assert_eq!(restored.language, Language::Russian);
         assert_eq!(restored.theme, Theme::Amber);
         assert_eq!(restored.code_length.exact(), Some(12));
+    }
+
+    #[test]
+    fn a_hand_edited_password_or_prefix_is_held_to_the_field_limits() {
+        let mut settings: Settings =
+            serde_json::from_str(r#"{"password":"one\ntwo","prefix":"C385;rm"}"#).unwrap();
+        assert_eq!(settings.repair().len(), 2);
+        assert_eq!(settings.password, DEFAULT_PASSWORD);
+        assert_eq!(settings.prefix, "");
+
+        let mut settings: Settings =
+            serde_json::from_str(r#"{"password":"s3cret","prefix":"C385_MCA"}"#).unwrap();
+        assert!(settings.repair().is_empty());
+        assert_eq!(settings.password, "s3cret");
+        assert_eq!(settings.prefix, "C385_MCA");
     }
 }

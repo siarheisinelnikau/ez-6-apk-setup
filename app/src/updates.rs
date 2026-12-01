@@ -569,6 +569,66 @@ mod tests {
         result.and(cleanup.map_err(Into::into))
     }
 
+    /// The key becomes part of file names beside the executable and in the
+    /// data folder, so nothing but `<hex>-<hex>` may pass.
+    #[test]
+    fn update_keys_are_two_hex_numbers_and_nothing_else() {
+        let key = format!(
+            "{:x}-{:x}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        assert!(valid_key(&key));
+        assert!(valid_key("1a2b-3c4d"));
+        for key in [
+            "", "-", "a-", "-a", "g-1", "1-2-3", "../a-1", "a-1\\x", "a-1.exe", "1 -2",
+        ] {
+            assert!(!valid_key(key), "{key:?}");
+        }
+        assert!(!valid_key(&format!("1-{}", "a".repeat(47))));
+    }
+
+    #[test]
+    fn only_a_complete_executable_for_this_machine_passes_verification() -> Result<()> {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "ez6-update-header-{}-{stamp}.exe",
+            std::process::id()
+        ));
+        let machine = if cfg!(target_arch = "aarch64") {
+            0xaa64u16
+        } else {
+            0x8664u16
+        };
+        let image = |mz: &[u8; 2], offset: u32, machine: u16| {
+            let mut data = vec![0; 256];
+            data[..2].copy_from_slice(mz);
+            data[60..64].copy_from_slice(&offset.to_le_bytes());
+            data[64..68].copy_from_slice(b"PE\0\0");
+            data[68..70].copy_from_slice(&machine.to_le_bytes());
+            data
+        };
+        let result = (|| -> Result<()> {
+            for (data, reason) in [
+                (vec![b'M', b'Z', 0], "Read the Windows executable header"),
+                (image(b"ZM", 64, machine), "Invalid Windows executable"),
+                (image(b"MZ", 4_096, machine), "Incomplete PE header"),
+                (image(b"MZ", 64, 0x014c), "Wrong executable architecture"),
+            ] {
+                fs::write(&path, &data)?;
+                let expected = format!("{:x}", Sha256::digest(&data));
+                let error = verify(&path, &expected).unwrap_err();
+                assert!(format!("{error:#}").contains(reason), "{error:#}");
+            }
+            Ok(())
+        })();
+        let cleanup = fs::remove_file(&path);
+        result.and(cleanup.map_err(Into::into))
+    }
+
     #[test]
     fn rollback_restores_the_original_even_if_windows_moved_it_aside() -> Result<()> {
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();

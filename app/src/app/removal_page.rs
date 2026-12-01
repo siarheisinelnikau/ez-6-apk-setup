@@ -32,11 +32,17 @@ impl App {
             return;
         };
         let serial = serial.clone();
+        let password = self.settings.password.clone();
         let sender = self.sender.clone();
         self.removal.phase = Phase::Loading;
         self.mark_dirty();
         std::thread::spawn(move || {
-            let result = removal::inventory(&adb, &serial, &mut |line| sender.log(line))
+            let mut log = |line| sender.log(line);
+            // After a head unit reboot every shell command answers with a
+            // password prompt until the stored password is entered.
+            let result = adb
+                .authorize_shell(&serial, &password, &mut log)
+                .and_then(|()| removal::inventory(&adb, &serial, &mut log))
                 .map_err(|error| format!("{error:#}"));
             sender.send(Event::RemovalInventory(result));
         });
@@ -53,7 +59,13 @@ impl App {
                 self.log(format!("< {} third-party packages", data.packages.len()));
                 self.removal.inventory = Some(data);
             }
-            Ok(_) => self.removal.notice = Some(Notice::LoadFailed),
+            Ok(_) => {
+                self.removal.notice = Some(Notice::LoadFailed);
+                self.log_text(
+                    "< The head unit changed while its applications were being read.",
+                    "< ГУ сменилось, пока читался список приложений.",
+                );
+            }
             Err(error) => {
                 self.removal.notice = Some(Notice::LoadFailed);
                 self.log(format!("< Could not read applications: {error}"));
@@ -174,17 +186,34 @@ impl App {
             selected.len(),
             target.user
         ));
+        let password = self.settings.password.clone();
         let sender = self.sender.clone();
         std::thread::spawn(move || {
-            let result = removal::run_batch(
-                &adb,
-                &target,
-                &selected,
-                backups.as_deref(),
-                &cancel,
-                |stage, done, total| sender.send(Event::RemovalProgress(stage, done, total)),
-                |line| sender.log(line),
-            );
+            // The head unit may have rebooted since the list was read.
+            let result = match adb
+                .authorize_shell(&target.serial, &password, &mut |line| sender.log(line))
+            {
+                Ok(()) => removal::run_batch(
+                    &adb,
+                    &target,
+                    &selected,
+                    backups.as_deref(),
+                    &cancel,
+                    |stage, done, total| sender.send(Event::RemovalProgress(stage, done, total)),
+                    |line| sender.log(line),
+                ),
+                Err(error) => {
+                    sender.log(format!("< Removal stopped: {error:#}"));
+                    removal::Batch {
+                        removed: 0,
+                        total: selected.len(),
+                        cancelled: false,
+                        backup: None,
+                        error: Some(format!("{error:#}")),
+                        inventory: None,
+                    }
+                }
+            };
             sender.send(Event::RemovalDone(result));
         });
         self.mark_dirty();

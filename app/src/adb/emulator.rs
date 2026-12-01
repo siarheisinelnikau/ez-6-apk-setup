@@ -170,6 +170,11 @@ for %%f in ("installed\*.apk") do (
 exit /b 0
 
 :user
+if "%~5"=="start" (
+  echo Starting: Intent { act=android.settings.SETTINGS }
+  echo Status: ok
+  exit /b 0
+)
 echo 0
 exit /b 0
 

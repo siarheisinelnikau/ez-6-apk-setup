@@ -349,14 +349,15 @@ impl App {
                 self.after_vin_edit();
             }
             Some(Action::Password)
-                if !ch.is_control() && self.settings.password.chars().count() < 40 =>
+                if !ch.is_control()
+                    && self.settings.password.chars().count() < crate::model::PASSWORD_LIMIT =>
             {
                 self.settings.password.push(ch);
                 self.edit_settings();
             }
             Some(Action::Prefix)
-                if (ch.is_ascii_alphanumeric() || ch == '_')
-                    && self.settings.prefix.chars().count() < 16 =>
+                if crate::model::valid_prefix_char(ch)
+                    && self.settings.prefix.chars().count() < crate::model::PREFIX_LIMIT =>
             {
                 self.settings.prefix.push(ch);
                 self.after_prefix_edit();
