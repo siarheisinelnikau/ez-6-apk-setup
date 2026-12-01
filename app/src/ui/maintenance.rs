@@ -1,5 +1,4 @@
-//! The maintenance dialog: the steps of the workflow, the current one, and the
-//! service code the head unit asks for while the dialog is open.
+//! The maintenance dialog: the steps of the workflow and the current one.
 
 use super::*;
 
@@ -8,38 +7,6 @@ use super::*;
 const STEP_LIST_WIDTH: f32 = 224.;
 
 impl Draw<'_> {
-    pub(super) fn service_code_overlay(
-        &mut self,
-        length: CodeLength,
-        code: &str,
-        paste_failed: bool,
-        motion: &ModalFrame,
-    ) {
-        let p = self.palette;
-        self.canvas.panel(
-            A::new(0., 0., CONTENT_WIDTH, HEIGHT as f32),
-            0.,
-            with_opacity(rgb(0x070a0e), 0.70 * motion.entrance),
-            None,
-        );
-        let (width, height) = (552., 326.);
-        let area = A::new(
-            (CONTENT_WIDTH - width) * 0.5,
-            (HEIGHT as f32 - height) * 0.5 + 14. * (1. - motion.entrance),
-            width,
-            height,
-        );
-        self.canvas
-            .gradient_panel(area, 18., p.raised, p.panel, blend(p.accent, p.outline, 90));
-        self.code_dialog(area, length, code, paste_failed);
-        self.icon_button(
-            A::new(area.right() - 55., area.y + 17., 35., 35.),
-            Action::DialogClose,
-            Icon::Close,
-            false,
-        );
-    }
-
     pub(super) fn maintenance_workspace(&mut self, view: ProgressView<'_>, motion: &ModalFrame) {
         let steps = A::new(24., LOGS_CARD.y, LEFT_WIDTH, LOGS_CARD.h);
         self.card(steps);

@@ -207,7 +207,7 @@ impl App {
         };
         let changed = progress.mark(outcome);
         self.maintenance.adb = Some(AdbCheck::Checked { step, device });
-        if changed && self.dialog != Some(Dialog::Code) {
+        if changed {
             self.reset_dialog_hits();
             self.start_motion(Motion::Step { from });
         }

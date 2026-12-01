@@ -279,4 +279,24 @@ impl Draw<'_> {
             );
         }
     }
+
+    /// The code length choices, which cut the offered engineering menu code.
+    pub(super) fn code_length_options(&mut self, area: A, selected: CodeLength) {
+        let options = [
+            (CodeLength::Six, "6"),
+            (CodeLength::Eight, "8"),
+            (CodeLength::Twelve, "12"),
+            (CodeLength::Any, self.t("Any", "Любая")),
+        ];
+        let width = (area.w - 24.) / 4.;
+        for (index, (option, label)) in options.into_iter().enumerate() {
+            self.choice(
+                A::new(area.x + index as f32 * (width + 8.), area.y, width, area.h),
+                Action::CodeLength(option),
+                label,
+                option == selected,
+                12,
+            );
+        }
+    }
 }

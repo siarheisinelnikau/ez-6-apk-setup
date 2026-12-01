@@ -50,7 +50,7 @@ use crate::{
     updates::{self, Check, Release},
 };
 
-use clipboard::{clipboard_code, escape_log_field, stamp, write_clipboard_text};
+use clipboard::{escape_log_field, stamp, write_clipboard_text};
 use mode::{Launch, Mode};
 use screenshots::{preview, screenshot};
 use startup::{animations_enabled, pick_apks};
@@ -157,8 +157,6 @@ struct App {
     animate: bool,
     maintenance: Maintenance,
     inspected_step: Option<usize>,
-    service_code: String,
-    paste_failed: bool,
     launch: Launch,
     diagnostic: Option<RenderDiagnostic>,
 }
@@ -298,8 +296,6 @@ impl App {
             animate: !window.is_null() && animations_enabled(),
             maintenance: Maintenance::default(),
             inspected_step: None,
-            service_code: String::new(),
-            paste_failed: false,
             launch: Launch::HeadUnit,
             diagnostic: None,
         };

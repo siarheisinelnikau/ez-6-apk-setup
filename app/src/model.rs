@@ -80,16 +80,6 @@ impl CodeLength {
             Self::Any => None,
         }
     }
-
-    pub fn limit(self) -> usize {
-        self.exact().unwrap_or(32)
-    }
-
-    pub fn accepts(self, code: &str) -> bool {
-        !code.is_empty()
-            && code.len() <= self.limit()
-            && code.bytes().all(|byte| byte.is_ascii_alphanumeric())
-    }
 }
 
 pub fn data_dir() -> PathBuf {
@@ -257,15 +247,6 @@ mod tests {
         reason = "a test reports a problem by panicking, and unwrap is the shortest way to say which assertion failed"
     )]
     use super::*;
-
-    #[test]
-    fn clipboard_codes_respect_fixed_and_unrestricted_lengths() {
-        assert!(CodeLength::Six.accepts("Abc123"));
-        assert!(!CodeLength::Six.accepts("Abc1234"));
-        assert!(CodeLength::Any.accepts(&"a".repeat(32)));
-        assert!(!CodeLength::Any.accepts(&"a".repeat(33)));
-        assert!(!CodeLength::Any.accepts("A B"));
-    }
 
     #[test]
     fn sub_kilobyte_files_display_the_byte_count() {

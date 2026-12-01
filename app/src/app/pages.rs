@@ -141,48 +141,10 @@ impl App {
     pub(super) fn set_code_length(&mut self, length: CodeLength) {
         if self.settings.code_length != length {
             self.settings.code_length = length;
-            if self.service_code.len() > length.limit() {
-                self.service_code.clear();
-                self.log_text(
-                    "< Service code cleared because the selected length is shorter.",
-                    "< Сервисный код очищен, так как выбрана меньшая длина.",
-                );
-            }
-            self.paste_failed = false;
             // The offered engineering menu code is cut to this length.
             self.refresh_pins(pin::china_date());
             self.edit_settings();
         }
-    }
-
-    pub(super) fn code_action(&mut self, action: Action) {
-        match action {
-            Action::CodeLength(length) => self.set_code_length(length),
-            Action::CodePaste => self.paste_code(),
-            Action::CodeClear => {
-                self.service_code.clear();
-                self.paste_failed = false;
-                self.focus = Some(Action::ServiceCode);
-                self.mark_dirty();
-            }
-            _ => {}
-        }
-    }
-
-    pub(super) fn paste_code(&mut self) {
-        if let Some(code) = clipboard_code(self.window, self.settings.code_length) {
-            self.service_code = code;
-            self.paste_failed = false;
-            self.log_text("< Service code pasted.", "< Сервисный код вставлен.");
-        } else {
-            self.paste_failed = true;
-            self.log_text(
-                "< No usable code on the clipboard.",
-                "< В буфере обмена нет подходящего кода.",
-            );
-        }
-        self.focus = Some(Action::ServiceCode);
-        self.mark_dirty();
     }
 
     pub(super) fn open_hu_settings(&mut self) {

@@ -29,25 +29,12 @@ impl Draw<'_> {
             Left,
         );
         self.text(
-            A::new(299., PIN_CARD.y + 15., 191., 20.),
+            A::new(PIN_CARD.right() - 208., PIN_CARD.y + 15., 191., 20.),
             self.t("Head unit time · UTC+8", "Время ГУ · UTC+8"),
             12,
             false,
             p.muted,
             Right,
-        );
-        self.choice(
-            A::new(PIN_CARD.right() - 166., PIN_CARD.y + 9., 149., 32.),
-            Action::OpenCode,
-            &format!(
-                "{} · {}",
-                self.t("Enter code", "Ввести код"),
-                view.code_length
-                    .exact()
-                    .map_or(self.t("Any", "Любая").to_owned(), |n| n.to_string())
-            ),
-            false,
-            12,
         );
         self.text(
             A::new(42., PIN_CARD.y + 43., 175., 20.),

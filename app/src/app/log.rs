@@ -81,10 +81,6 @@ impl App {
             Action::AddApks => ("> Select APK files", "> Выбрать APK"),
             Action::SaveSettings => ("> Save preferences", "> Сохранить параметры"),
             Action::OpenProgress => ("> Open maintenance steps", "> Открыть этапы обслуживания"),
-            Action::OpenCode => (
-                "> Open service code entry",
-                "> Открыть ввод сервисного кода",
-            ),
             Action::DialogClose => ("> Close current view", "> Закрыть текущий экран"),
             Action::ProgressNext => ("> Continue workflow", "> Продолжить маршрут"),
             Action::ProgressShowSummary => ("> Open workflow report", "> Открыть итог"),
@@ -106,7 +102,6 @@ impl App {
             Action::ReplayScene => ("> Replay step animation", "> Повторить анимацию этапа"),
             Action::CancelProgressCheck => ("> Cancel check", "> Отменить проверку"),
             Action::CodeLength(_) => ("> Change code length", "> Изменить длину кода"),
-            Action::CodeClear => ("> Clear service code entry", "> Очистить поле кода"),
             _ => return,
         };
         self.log_text(en, ru);

@@ -29,19 +29,6 @@ fn begin_check(app: &mut App) {
 }
 
 #[test]
-fn service_code_input_respects_the_selected_length() {
-    let mut app = with_saved_vin();
-    app.dialog = Some(Dialog::Code);
-    app.focus = Some(Action::ServiceCode);
-    app.settings.code_length = CodeLength::Six;
-    for character in "Abc123".chars() {
-        assert!(app.char(character));
-    }
-    assert!(!app.char('x'));
-    assert_eq!(app.service_code, "Abc123");
-}
-
-#[test]
 fn splash_animation_waits_for_the_first_presentation() {
     let mut app = with_saved_vin();
     app.startup = true;
