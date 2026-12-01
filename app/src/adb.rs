@@ -1305,16 +1305,15 @@ mod tests {
     /// by that verdict rather than reported as unconfirmed.
     #[test]
     fn a_verdict_printed_before_a_timeout_still_counts() -> Result<()> {
+        // Long enough for `cmd.exe` to start and print while the other tests
+        // run beside it; half a second was not, once in a dozen runs.
+        const PATIENCE: Duration = Duration::from_secs(2);
         let head = emulator::Head::scripted(&format!(
             "echo session=17\necho committed=17\n{LATE_ANSWER}"
         ))?;
-        let answer = head.adb().shell(
-            "SERIAL",
-            &["app_process"],
-            "",
-            Duration::from_millis(500),
-            &mut |_| {},
-        );
+        let answer = head
+            .adb()
+            .shell("SERIAL", &["app_process"], "", PATIENCE, &mut |_| {});
         let mut lines = Vec::new();
         let output =
             installation_answer(answer, "com.example.sample", &mut |line| lines.push(line))?;
@@ -1330,13 +1329,9 @@ mod tests {
         );
 
         let silent = emulator::Head::scripted(&format!("echo session=17\n{LATE_ANSWER}"))?;
-        let answer = silent.adb().shell(
-            "SERIAL",
-            &["app_process"],
-            "",
-            Duration::from_millis(500),
-            &mut |_| {},
-        );
+        let answer = silent
+            .adb()
+            .shell("SERIAL", &["app_process"], "", PATIENCE, &mut |_| {});
         let error = installation_answer(answer, "com.example.sample", &mut |_| {})
             .err()
             .context("a helper with no verdict must not count as installed")?;
