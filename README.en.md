@@ -207,6 +207,12 @@ The demo animates preparation, restart, reconnection, APK transfer, installation
 .\EZ6APKSetup-v0.2.0.exe --demo en graphite
 ```
 
+To walk the real installation steps without a head unit, start the installer against an emulated one. It answers the commands of the installation workflow — shell authorization, checking and uploading the installer helper, transferring an APK, installing it, and reading the versions back — and reports the commands it was never taught, such as removing applications, in the command log.
+
+```powershell
+.\EZ6APKSetup-v0.2.0.exe --emulated-head-unit
+```
+
 ![Maintenance steps and command log](docs/screenshots/progress.png)
 
 **Copy** sends the contents of the command log to the clipboard. Clearing the log requires confirmation.

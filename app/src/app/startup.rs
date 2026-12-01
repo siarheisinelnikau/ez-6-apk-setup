@@ -72,6 +72,10 @@ pub fn run() -> Result<()> {
                 .context("Expected a diagnostics output path")?;
             run_diagnostics(path.into())
         }
+        "--emulated-head-unit" => {
+            let emulator = crate::adb::emulator::Head::fresh()?;
+            run_window_with(None, Some(emulator))
+        }
         "" => run_window(None),
         _ => bail!("Unknown arguments"),
     }
@@ -101,6 +105,16 @@ pub(super) fn parse_appearance(
 }
 
 pub(super) fn run_window(update_failure: Option<String>) -> Result<()> {
+    run_window_with(update_failure, None)
+}
+
+/// The window, optionally with an emulated head unit in place of a car. The
+/// emulator is handed to the window rather than started here because the
+/// window has to keep it alive for as long as it may be asked a question.
+pub(super) fn run_window_with(
+    update_failure: Option<String>,
+    emulator: Option<crate::adb::emulator::Head>,
+) -> Result<()> {
     let _gdi = GdiPlus::start()?;
     let window = create_window()?;
     let mut app = App::new(window, Settings::default());
@@ -116,6 +130,15 @@ pub(super) fn run_window(update_failure: Option<String>) -> Result<()> {
         }
     }
     app.log_text("> Start Mazda EZ-6", "> Запуск Mazda EZ-6");
+    if let Some(emulator) = emulator {
+        let adb = emulator.adb();
+        app.emulator = Some(emulator);
+        app.adb = Some(adb);
+        app.log_text(
+            "> Emulated head unit: the installation workflow only",
+            "> Эмулятор ГУ: только сценарий установки",
+        );
+    }
     app.refresh_devices();
     if let Some(error) = update_failure {
         app.update = UpdateDisplay::RestartFailed;
