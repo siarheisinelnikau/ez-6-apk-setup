@@ -14,6 +14,13 @@ pub enum Device {
     Ready(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallStageOutcome {
+    Complete,
+    AlreadyPresent,
+    Cancelled,
+}
+
 pub enum Event {
     Log(String),
     AdbClientChecked(Option<crate::adb::Adb>),
@@ -30,10 +37,7 @@ pub enum Event {
     InstallStage {
         request: u64,
         step: usize,
-        /// `true` when the stage finished and the next one may run; for the
-        /// installer check it also means the installer is already ready and
-        /// the preparation stages can be skipped.
-        result: Result<bool, String>,
+        result: Result<InstallStageOutcome, String>,
     },
     UpdateReady(Result<crate::updates::Check, String>),
     UpdateProgress(u8),
@@ -117,8 +121,10 @@ fn enabled() -> bool {
     true
 }
 
+pub(crate) const DEFAULT_PASSWORD: &str = "*2@#Shell";
+
 fn default_password() -> String {
-    "*2@#Shell".to_owned()
+    DEFAULT_PASSWORD.to_owned()
 }
 
 fn legacy_language() -> Language {

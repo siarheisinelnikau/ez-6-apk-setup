@@ -5,6 +5,7 @@
 use super::*;
 use super::{head_unit::install_stage, screenshots::example_apk};
 use crate::maintenance::VIN;
+use crate::model::InstallStageOutcome;
 
 fn with_saved_vin() -> App {
     App::new(
@@ -392,11 +393,181 @@ fn sample_apk() -> (PathBuf, String, Option<u64>) {
 }
 
 #[test]
+fn live_install_authorizes_transfers_installs_and_verifies() -> Result<()> {
+    use sha2::{Digest, Sha256};
+
+    let helper_checksum = format!(
+        "{:x}",
+        Sha256::digest(include_bytes!("../../Assets/helper/InstallHelper.dex"))
+    );
+    let head = adb::fake::Head::scripted(&format!(
+        r#"if "%~1"=="devices" goto :devices
+if not "%~1"=="-s" exit /b 91
+if not "%~2"=="SERIAL" exit /b 92
+if "%~3"=="push" goto :push
+if not "%~3"=="shell" exit /b 93
+if "%~4"=="id" goto :identity
+if "%~4"=="password" goto :authorize
+if not exist authorized exit /b 94
+if "%~4"=="pm" goto :versions
+if "%~4"=="ls" goto :helper
+if "%~4"=="sha256sum" goto :checksum
+if "%~4"=="chmod" goto :helper
+if "%~4"=="am" goto :user
+if "%~5"=="app_process" goto :install
+if "%~4"=="rm" goto :cleanup
+exit /b 95
+:devices
+echo List of devices attached
+echo SERIAL device
+exit /b 0
+:identity
+if not exist authorized (
+  echo Please enter password
+  exit /b 1
+)
+echo uid=2000^(shell^)
+exit /b 0
+:authorize
+if not "%~5"=="fixture" exit /b 96
+type nul >authorized
+echo PASSWORD IS RIGHT for fixture
+exit /b 1
+:versions
+if not "%~8"=="--user" exit /b 97
+if not "%~9"=="current" exit /b 98
+echo package:android versionCode:31
+if exist installed echo package:com.example.sample versionCode:1
+exit /b 0
+:helper
+if not exist helper exit /b 1
+exit /b 0
+:checksum
+if not exist helper exit /b 1
+echo {helper_checksum}  /data/local/tmp/InstallHelper.dex
+exit /b 0
+:push
+if not exist "%~4" exit /b 99
+if "%~5"=="/data/local/tmp/InstallHelper.dex" (
+  type nul >helper
+  exit /b 0
+)
+if not "%~5"=="/data/local/tmp/com.example.sample.apk" exit /b 100
+type nul >transferred
+exit /b 0
+:user
+echo 0
+exit /b 0
+:install
+if not exist helper exit /b 101
+if not exist transferred exit /b 102
+if not "%~8"=="/data/local/tmp/com.example.sample.apk" exit /b 103
+type nul >installed
+echo session=17
+echo committed=17
+exit /b 0
+:cleanup
+if not exist installed exit /b 104
+del transferred
+exit /b 0"#
+    ))?;
+    let mut app = with_saved_vin();
+    app.window = std::ptr::dangling_mut::<std::ffi::c_void>();
+    app.animate = false;
+    app.adb = Some(head.adb());
+    app.settings.password = "fixture".to_owned();
+    app.maintenance.target_serial = Some("SERIAL".to_owned());
+    let mut apk = example_apk("Sample.apk", "com.example.sample");
+    apk.path = sample_apk().0;
+    app.apks.push(apk);
+    advance_live(&mut app, INVENTORY);
+    app.perform(Action::OpenProgress);
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    for step in [INVENTORY, APP_CHECK] {
+        while app.maintenance.steps().current() != Some(step)
+            || app.maintenance.steps().outcome() == Outcome::Pending
+        {
+            if app.maintenance.steps().outcome() == Outcome::Failure {
+                bail!("Workflow failed: {}\n{}", head.calls(), app.logs.join("\n"));
+            }
+            let event = app
+                .events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .with_context(|| format!("No result for step {step}: {}", head.calls()))?;
+            app.apply(event);
+        }
+        assert_eq!(app.maintenance.steps().outcome(), Outcome::Success);
+        app.perform(Action::ProgressNext);
+    }
+
+    assert_eq!(app.maintenance.steps().status(TRANSFER), Outcome::Success);
+    assert_eq!(app.maintenance.steps().status(INSTALL), Outcome::Success);
+    assert_eq!(app.maintenance.steps().status(SUMMARY), Outcome::Success);
+    assert!(app.maintenance.package_report.as_ref().unwrap().all_match());
+    let calls = head.calls();
+    assert_eq!(
+        calls.matches("shell password fixture").count(),
+        1,
+        "{calls}"
+    );
+    assert_eq!(
+        calls.matches("shell pm list packages").count(),
+        2,
+        "{calls}"
+    );
+    assert!(!app.logs.join("\n").contains("fixture"));
+    Ok(())
+}
+
+#[test]
+fn two_versions_from_one_selection_keep_only_the_last_package() {
+    let mut app = with_saved_vin();
+    let mut last = example_apk("Last.apk", "com.example.sample");
+    last.metadata.as_mut().unwrap().version_code = Some(2);
+    app.apply(Event::ApkFiles(vec![
+        example_apk("First.apk", "com.example.sample"),
+        last,
+    ]));
+    assert_eq!(app.apks.len(), 1);
+    assert_eq!(app.apks[0].name, "Last.apk");
+    assert_eq!(app.apks[0].metadata.as_ref().unwrap().version_code, Some(2));
+}
+
+#[test]
+fn a_partial_install_cancel_rechecks_inventory_before_retrying() {
+    let mut app = with_saved_vin();
+    advance_live(&mut app, INSTALL);
+    app.dialog = Some(Dialog::Progress);
+    app.maintenance.install = Some(PackageRequest::new(1, INSTALL));
+    app.maintenance.package_report = Some(PackageReport::compare(&app.apks, BTreeMap::new()));
+    app.perform(Action::DialogClose);
+    assert!(app
+        .maintenance
+        .install
+        .as_ref()
+        .unwrap()
+        .cancelled
+        .load(Ordering::Relaxed));
+
+    app.apply(Event::InstallStage {
+        request: 1,
+        step: INSTALL,
+        result: Ok(InstallStageOutcome::Cancelled),
+    });
+
+    assert_eq!(app.maintenance.steps().current(), Some(INVENTORY));
+    assert!(app.maintenance.package_report.is_none());
+    assert!(app.maintenance.install.is_none());
+    assert!(app.maintenance.package_request.is_none());
+}
+
+#[test]
 fn the_install_stage_hands_the_apk_to_the_helper_on_the_head_unit() -> Result<()> {
     let head = adb::fake::Head::answering("session=17\ncommitted=17\n")?;
     let work = vec![sample_apk()];
     let mut lines = Vec::new();
-    let already_ready = install_stage(
+    let result = install_stage(
         &head.adb(),
         "SERIAL",
         "",
@@ -405,10 +576,7 @@ fn the_install_stage_hands_the_apk_to_the_helper_on_the_head_unit() -> Result<()
         &AtomicBool::new(false),
         &mut |entry| lines.push(entry),
     )?;
-    assert!(
-        !already_ready,
-        "the helper installed the package, it was not already there"
-    );
+    assert_eq!(result, InstallStageOutcome::Complete);
     // `cmd.exe` re-quotes arguments holding an `=`, so compare unquoted.
     let calls = head.calls().replace('"', "");
     assert!(
@@ -497,10 +665,29 @@ fn a_committed_install_moves_the_workflow_to_the_version_check() {
     app.apply(Event::InstallStage {
         request: 1,
         step: INSTALL,
-        result: Ok(false),
+        result: Ok(InstallStageOutcome::Complete),
     });
     assert_eq!(app.maintenance.steps().status(INSTALL), Outcome::Success);
     assert_eq!(app.maintenance.steps().current(), Some(APP_CHECK));
+}
+
+#[test]
+fn cancelling_the_last_apk_preserves_its_confirmed_result() {
+    let mut app = with_saved_vin();
+    advance_live(&mut app, INSTALL);
+    app.dialog = Some(Dialog::Progress);
+    app.window = std::ptr::dangling_mut::<std::ffi::c_void>();
+    app.maintenance.install = Some(PackageRequest::new(1, INSTALL));
+    app.perform(Action::CancelProgressCheck);
+    app.apply(Event::InstallStage {
+        request: 1,
+        step: INSTALL,
+        result: Ok(InstallStageOutcome::Complete),
+    });
+    assert_eq!(app.maintenance.steps().status(INSTALL), Outcome::Success);
+    assert_eq!(app.maintenance.steps().current(), Some(APP_CHECK));
+    assert_eq!(app.maintenance.steps().outcome(), Outcome::Pending);
+    assert!(app.maintenance.package_request.is_none());
 }
 
 #[test]
@@ -558,7 +745,7 @@ fn an_install_stage_that_finishes_during_the_demo_completes_no_step() {
     app.apply(Event::InstallStage {
         request: 1,
         step: VIN,
-        result: Ok(false),
+        result: Ok(InstallStageOutcome::Complete),
     });
     assert_eq!(app.maintenance.steps().outcome(), Outcome::Pending);
     assert!(app.maintenance.install.is_none());

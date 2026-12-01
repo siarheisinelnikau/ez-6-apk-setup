@@ -2,8 +2,12 @@ import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInstaller;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.Looper;
+import android.os.SystemClock;
 
 import java.io.FileInputStream;
 import java.io.OutputStream;
@@ -18,11 +22,11 @@ import java.io.OutputStream;
  *   adb shell 'CLASSPATH=/data/local/tmp/InstallHelper.dex
  *       app_process /system/bin InstallHelper /data/local/tmp/app.apk <package> <versionCode>'
  *
- * Output contract shared with the Windows app: the last line decides the
- * outcome, the exit code is not looked at.
+ * The Windows app reads the session and terminal verdict from stdout.
  *   session=<id>       a PackageInstaller session was created
- *   committed=<id>     the requested version is installed
- *   failed=<text>      the requested version never appeared
+ *   committed=<id>     this session succeeded and its version was verified
+ *   failed=<text>      staging failed or Android reported a failed session
+ *   unconfirmed=<text> Android did not confirm the requested installation
  */
 public class InstallHelper {
     /** The commit is asynchronous; how long to wait for the package. */
@@ -40,17 +44,16 @@ public class InstallHelper {
         }
     }
 
-    static void run(String[] args) throws Exception {
-        if (args.length < 3) {
-            System.err.println("usage: InstallHelper <apk-path> <package> <versionCode>");
-            return;
+    static void run(String[] args) throws Throwable {
+        if (args.length != 3) {
+            throw new IllegalArgumentException("Usage: InstallHelper <apk-path> <package> <versionCode>");
         }
         String apkPath = args[0];
         String name = args[1];
         long versionCode = Long.parseLong(args[2]);
 
         // The system context needs a Looper of this thread; the message loop
-        // itself is never started, the installer is polled instead.
+        // itself is not started. The session callback has its own handler.
         Looper.prepare();
         Class<?> atClass = Class.forName("android.app.ActivityThread");
         Object thread = atClass.getMethod("systemMain").invoke(null);
@@ -60,9 +63,16 @@ public class InstallHelper {
         Context shellCtx = ctx.createPackageContext("com.android.shell", 0);
 
         PackageManager pm = ctx.getPackageManager();
+        PackageInfo archive = pm.getPackageArchiveInfo(apkPath, 0);
+        if (archive == null || !name.equals(archive.packageName)
+                || archive.getLongVersionCode() != versionCode) {
+            throw new IllegalArgumentException(
+                    "The transferred APK does not match " + name + " version " + versionCode);
+        }
         PackageInstaller installer = pm.getPackageInstaller();
         PackageInstaller.SessionParams params = new PackageInstaller.SessionParams(
                 PackageInstaller.SessionParams.MODE_FULL_INSTALL);
+        params.setAppPackageName(name);
         // For a NEW package PMS checks the initiator against
         // ro.config.default_app_installer. The system context reports "android",
         // which is refused, so name an allowed installer explicitly. The setter
@@ -77,51 +87,87 @@ public class InstallHelper {
         System.out.println("session=" + sessionId);
         System.out.flush();
 
-        PackageInstaller.Session session = installer.openSession(sessionId);
+        HandlerThread callbacks = new HandlerThread("InstallHelper-result");
+        callbacks.start();
+        SessionResult result = new SessionResult(sessionId);
+        boolean submitted = false;
+        boolean registered = false;
         try {
-            OutputStream out = session.openWrite("base.apk", 0, -1);
-            FileInputStream in = new FileInputStream(apkPath);
-            byte[] buf = new byte[65536];
-            int n;
-            while ((n = in.read(buf)) > 0) {
-                out.write(buf, 0, n);
+            installer.registerSessionCallback(result, new Handler(callbacks.getLooper()));
+            registered = true;
+            try (PackageInstaller.Session session = installer.openSession(sessionId)) {
+                try (FileInputStream in = new FileInputStream(apkPath);
+                        OutputStream out = session.openWrite("base.apk", 0, -1)) {
+                    byte[] buf = new byte[65536];
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        out.write(buf, 0, n);
+                    }
+                    out.flush();
+                    session.fsync(out);
+                }
+
+                // commit needs an IntentSender. SessionCallback supplies the
+                // result without registering a broadcast receiver.
+                PendingIntent pending = PendingIntent.getBroadcast(
+                        shellCtx,
+                        sessionId,
+                        new Intent("com.installhelper.INSTALL_COMPLETE"),
+                        PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+                session.commit(pending.getIntentSender());
+                submitted = true;
             }
-            in.close();
-            out.flush();
-            session.fsync(out);
-            out.close();
-        } catch (Exception e) {
-            session.abandon();
-            throw e;
-        }
 
-        // commit() insists on an IntentSender. Nobody listens for this one:
-        // the outcome is read from the package manager below, so the head unit
-        // never has to run anything of ours beyond this short-lived process.
-        PendingIntent pending = PendingIntent.getBroadcast(
-                shellCtx,
-                sessionId,
-                new Intent("com.installhelper.INSTALL_COMPLETE"),
-                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-        session.commit(pending.getIntentSender());
-        session.close();
-
-        // The commit runs on its own; the package manager is the only
-        // component that knows when the package is really there.
-        long deadline = System.currentTimeMillis() + INSTALL_TIMEOUT_MS;
-        long installed = versionCode(pm, name);
-        while (installed != versionCode && System.currentTimeMillis() < deadline) {
-            Thread.sleep(POLL_INTERVAL_MS);
-            installed = versionCode(pm, name);
+            // Version polling independently checks the installed state. It
+            // cannot prove that this particular session succeeded.
+            long deadline = SystemClock.elapsedRealtime() + INSTALL_TIMEOUT_MS;
+            long installed;
+            for (;;) {
+                if (Boolean.FALSE.equals(result.success)) {
+                    System.out.println("failed=Android reported failure for session " + sessionId);
+                    return;
+                }
+                installed = versionCode(pm, name);
+                if (Boolean.TRUE.equals(result.success) && installed == versionCode) {
+                    System.out.println("committed=" + sessionId);
+                    return;
+                }
+                long remaining = deadline - SystemClock.elapsedRealtime();
+                if (remaining <= 0) {
+                    break;
+                }
+                Thread.sleep(Math.min(POLL_INTERVAL_MS, remaining));
+            }
+            System.out.println("unconfirmed=session " + sessionId + " for " + name
+                    + " version " + versionCode + " ("
+                    + (installed < 0 ? "package absent at last check" : "observed version " + installed)
+                    + ", " + (result.success == null ? "no session result" : "version not verified") + ")");
+        } catch (Throwable e) {
+            if (!submitted) {
+                throw e;
+            }
+            System.out.println("unconfirmed=session " + sessionId + ": " + e);
+            e.printStackTrace();
+        } finally {
+            try {
+                if (!submitted) {
+                    installer.abandonSession(sessionId);
+                }
+            } catch (RuntimeException e) {
+                System.err.println("Abandoning session: " + e);
+            } finally {
+                try {
+                    if (registered) {
+                        installer.unregisterSessionCallback(result);
+                    }
+                } catch (RuntimeException e) {
+                    System.err.println("Unregistering session callback: " + e);
+                } finally {
+                    callbacks.quitSafely();
+                    System.out.flush();
+                }
+            }
         }
-        if (installed == versionCode) {
-            System.out.println("committed=" + sessionId);
-            System.out.flush();
-            return;
-        }
-        System.out.println("failed=" + name + " " + versionCode + " is not installed ("
-                + (installed < 0 ? "package absent" : "still version " + installed) + ")");
-        System.out.flush();
     }
 
     /** The installed versionCode of a package, or -1 when it is not installed. */
@@ -129,8 +175,28 @@ public class InstallHelper {
     private static long versionCode(PackageManager pm, String name) {
         try {
             return pm.getPackageInfo(name, 0).getLongVersionCode();
-        } catch (Exception unknown) {
+        } catch (PackageManager.NameNotFoundException absent) {
             return -1;
+        }
+    }
+
+    private static final class SessionResult extends PackageInstaller.SessionCallback {
+        private final int expectedSession;
+        volatile Boolean success;
+
+        SessionResult(int expectedSession) {
+            this.expectedSession = expectedSession;
+        }
+
+        @Override public void onCreated(int sessionId) {}
+        @Override public void onBadgingChanged(int sessionId) {}
+        @Override public void onActiveChanged(int sessionId, boolean active) {}
+        @Override public void onProgressChanged(int sessionId, float progress) {}
+
+        @Override public void onFinished(int sessionId, boolean success) {
+            if (sessionId == expectedSession) {
+                this.success = success;
+            }
         }
     }
 }

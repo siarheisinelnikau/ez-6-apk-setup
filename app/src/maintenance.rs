@@ -185,8 +185,8 @@ pub const STEPS: [Step; 17] = [
         name: ("Install apps", "Установка приложений"),
         purpose: ("Wait for the supported installer and\nretain its result for each package.", "Ждём штатный установщик и сохраняем\nрезультат каждого пакета."),
         pending: ("Waiting for installation results.", "Ждём результаты установки."),
-        success: ("The installer reported completion.", "Установщик сообщил о завершении."),
-        failure: ("At least one package failed to install.", "Один или несколько пакетов не установились."),
+        success: ("Installation and versions are confirmed.", "Установка и версии подтверждены."),
+        failure: ("Could not confirm all installations.", "Установка всех APK не подтверждена."),
     },
     Step {
         kind: StepKind::AppCheck,
@@ -347,6 +347,12 @@ impl Progress {
             self.outcomes[APK_READ..].fill(Outcome::Pending);
             self.mark_firmware_only_steps();
         }
+    }
+
+    pub fn recheck_install_inventory(&mut self) {
+        self.index = INVENTORY;
+        self.outcomes[INVENTORY..].fill(Outcome::Pending);
+        self.mark_firmware_only_steps();
     }
 
     pub fn mark(&mut self, outcome: Outcome) -> bool {

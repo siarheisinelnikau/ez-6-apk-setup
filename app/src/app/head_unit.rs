@@ -2,11 +2,10 @@
 //! thread so the window keeps drawing.
 
 use super::*;
+use crate::model::InstallStageOutcome;
 
-/// One installation stage, executed in a worker thread. Every command and
-/// every head unit response goes into the log. `true` reports that the stage
-/// had nothing left to do because the head unit is already where it should
-/// be — only the installer check is allowed to say so.
+/// One installation stage, executed in a worker thread. Cancellation lets
+/// the current operation finish so its result can still be recorded.
 pub(super) fn install_stage(
     adb: &adb::Adb,
     serial: &str,
@@ -15,7 +14,11 @@ pub(super) fn install_stage(
     work: &[(PathBuf, String, Option<u64>)],
     cancelled: &AtomicBool,
     log: &mut impl FnMut(String),
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<InstallStageOutcome> {
+    use InstallStageOutcome::{AlreadyPresent, Cancelled, Complete};
+    if cancelled.load(Ordering::Relaxed) {
+        return Ok(Cancelled);
+    }
     match step {
         INSTALLER_CHECK => {
             adb.authorize_shell(serial, password, log)?;
@@ -26,11 +29,11 @@ pub(super) fn install_stage(
                 format!("< {} is missing — it will be uploaded.", adb::HELPER_DEX)
             });
             // The helper is in place — the deployment stage can be skipped.
-            Ok(helper)
+            Ok(if helper { AlreadyPresent } else { Complete })
         }
         INSTALLER_PREPARE => {
             adb.deploy_helper(serial, password, log)?;
-            Ok(false)
+            Ok(Complete)
         }
         TRANSFER => {
             // The stage would otherwise report success without the head unit
@@ -40,13 +43,12 @@ pub(super) fn install_stage(
                 "The version comparison left no APK to transfer"
             );
             for (path, package, _) in work {
-                ensure!(
-                    !cancelled.load(Ordering::Relaxed),
-                    "The transfer was cancelled"
-                );
+                if cancelled.load(Ordering::Relaxed) {
+                    return Ok(Cancelled);
+                }
                 adb.push_apk(serial, path, package, log)?;
             }
-            Ok(false)
+            Ok(Complete)
         }
         INSTALL => {
             ensure!(
@@ -54,10 +56,9 @@ pub(super) fn install_stage(
                 "The version comparison left no APK to install"
             );
             for (_, package, version_code) in work {
-                ensure!(
-                    !cancelled.load(Ordering::Relaxed),
-                    "The installation was cancelled"
-                );
+                if cancelled.load(Ordering::Relaxed) {
+                    return Ok(Cancelled);
+                }
                 // Without a versionCode there is nothing to wait for, so the
                 // helper could not tell an installed package from a rejected.
                 let Some(version_code) = version_code else {
@@ -69,7 +70,7 @@ pub(super) fn install_stage(
                 // only while it commits, so the copy can go now.
                 adb.remove_remote_apk(serial, password, package, log);
             }
-            Ok(false)
+            Ok(Complete)
         }
         other => bail!("Step {other} has no installation stage to run"),
     }
@@ -208,8 +209,7 @@ impl App {
         }
     }
 
-    /// Starts one installation stage in a worker thread: helper deployment,
-    /// transfer, and installation run with full command logging.
+    /// Runs one installation stage in a worker thread and logs its results.
     pub(super) fn start_install_stage(&mut self, step: usize) {
         if self.maintenance.install.is_some() || self.maintenance.package_request.is_some() {
             return;
@@ -252,29 +252,40 @@ impl App {
             self.mark_dirty();
             return;
         };
-        let work: Vec<(PathBuf, String, Option<u64>)> = self
-            .apks
-            .iter()
-            .filter(|file| {
-                self.maintenance
-                    .package_report
-                    .as_ref()
-                    .is_some_and(|report| {
-                        matches!(
-                            report.status(file),
-                            crate::apk::Installed::Missing | crate::apk::Installed::Different(_)
-                        )
-                    })
-            })
-            .filter_map(|file| {
-                let metadata = file.metadata.as_ref().ok()?;
-                Some((
-                    file.path.clone(),
-                    metadata.package.clone(),
-                    metadata.version_code,
-                ))
-            })
-            .collect();
+        let mut work = Vec::new();
+        if matches!(step, TRANSFER | INSTALL) {
+            let Some(report) = self.maintenance.package_report.as_ref() else {
+                self.maintenance.steps_mut().mark(Outcome::Failure);
+                self.log("Check the installed versions before continuing.".to_owned());
+                self.mark_dirty();
+                return;
+            };
+            for file in &self.apks {
+                let Some(metadata) = file.metadata.as_ref().ok().filter(|metadata| {
+                    metadata
+                        .version_code
+                        .is_some_and(|code| i64::try_from(code).is_ok())
+                }) else {
+                    self.maintenance.steps_mut().mark(Outcome::Failure);
+                    self.log(format!(
+                        "Cannot verify the package and versionCode of {}.",
+                        file.name
+                    ));
+                    self.mark_dirty();
+                    return;
+                };
+                if matches!(
+                    report.status(file),
+                    crate::apk::Installed::Missing | crate::apk::Installed::Different(_)
+                ) {
+                    work.push((
+                        file.path.clone(),
+                        metadata.package.clone(),
+                        metadata.version_code,
+                    ));
+                }
+            }
+        }
         let password = self.settings.password.clone();
         self.next_install_request = self.next_install_request.wrapping_add(1);
         let request = self.next_install_request;
@@ -301,32 +312,45 @@ impl App {
         &mut self,
         request: u64,
         step: usize,
-        result: Result<bool, String>,
+        result: Result<InstallStageOutcome, String>,
     ) {
         let Some(active) = self.maintenance.install.as_ref() else {
             return;
         };
-        if request != active.id {
+        if request != active.id || step != active.step {
             return;
         }
         let cancelled = active.cancelled.load(Ordering::Relaxed);
         self.maintenance.install = None;
+        if let Err(error) = &result {
+            self.log(format!("Install stage failed: {error}"));
+        }
         if !self.maintenance.mode.accepts_head_unit_results() {
             return;
         }
-        if cancelled || self.maintenance.steps().current() != Some(step) {
+        if self.maintenance.steps().current() != Some(step) {
             return;
         }
         let from = self.maintenance.steps().fraction();
         let outcome = match result {
             // The installer check also reports whether the helper is already
             // deployed — then the deployment stage is skipped.
-            Ok(true) => Outcome::AlreadyPresent,
-            Ok(false) => Outcome::Success,
-            Err(error) => {
-                self.log(format!("Install stage failed: {error}"));
-                Outcome::Failure
+            Ok(InstallStageOutcome::AlreadyPresent) => Outcome::AlreadyPresent,
+            Ok(InstallStageOutcome::Complete) => Outcome::Success,
+            Ok(InstallStageOutcome::Cancelled) => {
+                if matches!(step, TRANSFER | INSTALL) {
+                    self.maintenance.package_report = None;
+                    self.maintenance.steps_mut().recheck_install_inventory();
+                }
+                self.log_text(
+                    "Stopped before completing the stage. Recheck installed apps before continuing.",
+                    "Этап остановлен. Перед продолжением сверьте установленные приложения.",
+                );
+                self.reset_dialog_hits();
+                self.start_motion(Motion::Step { from });
+                return;
             }
+            Err(_) => Outcome::Failure,
         };
         let changed = self.maintenance.steps_mut().mark(outcome);
         if !changed {
@@ -340,7 +364,9 @@ impl App {
         self.maintenance.steps_mut().advance();
         self.reset_dialog_hits();
         self.start_motion(Motion::Step { from });
-        self.request_progress_check();
+        if !cancelled {
+            self.request_progress_check();
+        }
     }
 
     pub(super) fn cancel_install_stage(&mut self) {
@@ -351,8 +377,8 @@ impl App {
                 return;
             }
             self.log_text(
-                "Installation stops after the current command.",
-                "Установка остановится после текущей команды.",
+                "Installation stops after the current operation.",
+                "Установка остановится после текущей операции.",
             );
             self.mark_dirty();
         }
@@ -449,6 +475,7 @@ impl App {
 
     pub(super) fn reset_package_steps(&mut self) {
         self.cancel_package_check();
+        self.cancel_install_stage();
         self.maintenance.package_report = None;
         self.maintenance.steps_mut().reset_files();
     }

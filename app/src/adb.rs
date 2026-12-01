@@ -1,4 +1,4 @@
-use crate::model::{data_dir, write_atomic, Device};
+use crate::model::{data_dir, write_atomic, Device, DEFAULT_PASSWORD};
 use anyhow::{bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -208,13 +208,12 @@ impl Adb {
         timeout: Duration,
         log: &mut impl FnMut(String),
     ) -> Result<Output> {
-        log(format!(
-            "> adb -s {serial} shell {}",
-            args.iter()
-                .map(|arg| if *arg == password { "*****" } else { arg })
-                .collect::<Vec<_>>()
-                .join(" ")
-        ));
+        let command = if args.first() == Some(&"password") {
+            "password *****".to_owned()
+        } else {
+            args.join(" ")
+        };
+        log(format!("> adb -s {serial} shell {command}"));
         let mut stdout = capture_file()?;
         let mut stderr = capture_file()?;
         let mut child = Command::new(&self.path)
@@ -268,7 +267,7 @@ impl Adb {
         log(format!(
             "< [exit {}] {}",
             output.status.code().unwrap_or(-1),
-            text(&output)
+            redact_password(&text(&output), password)
         ));
         Ok(output)
     }
@@ -285,6 +284,7 @@ impl Adb {
         password: &str,
         log: &mut impl FnMut(String),
     ) -> Result<BTreeMap<String, u64>> {
+        self.authorize_shell(serial, password, log)?;
         let output = self.shell(
             serial,
             &[
@@ -302,7 +302,7 @@ impl Adb {
         ensure!(
             output.status.success(),
             "Read installed versions: {}",
-            text(&output)
+            redact_password(&text(&output), password)
         );
         let stdout = String::from_utf8_lossy(&output.stdout);
         parse_installed_versions(&stdout)
@@ -324,7 +324,8 @@ impl Adb {
         let message = text(&output);
         ensure!(
             output.status.success() && message.lines().any(|line| line.trim() == "Status: ok"),
-            "Android could not open Settings: {message}"
+            "Android could not open Settings: {}",
+            redact_password(&message, password)
         );
         Ok(())
     }
@@ -344,12 +345,18 @@ impl Adb {
         }
         ensure!(
             message.contains("Please enter password"),
-            "Shell is not authorized: {message}"
+            "Shell is not authorized: {}",
+            redact_password(&message, password)
+        );
+        ensure!(
+            !password.is_empty(),
+            "Set the head unit shell password in Settings"
         );
         log("< The shell asks for the password — sending the stored one".to_owned());
+        let argument = password_argument(password);
         let output = self.shell(
             serial,
-            &["password", password],
+            &["password", &argument],
             password,
             SHELL_TIMEOUT,
             log,
@@ -357,13 +364,15 @@ impl Adb {
         let message = text(&output);
         ensure!(
             password_accepted(&message),
-            "The head unit rejected the shell password: {message}"
+            "The head unit rejected the shell password: {}",
+            redact_password(&message, password)
         );
         let output = self.shell(serial, &["id"], password, SHELL_TIMEOUT, log)?;
         let message = text(&output);
         ensure!(
             shell_authorized(&message),
-            "Shell is still not authorized: {message}"
+            "Shell is still not authorized: {}",
+            redact_password(&message, password)
         );
         Ok(())
     }
@@ -420,7 +429,7 @@ impl Adb {
         ensure!(
             output.status.success(),
             "Read the helper checksum: {}",
-            text(&output)
+            redact_password(&text(&output), password)
         );
         let expected = format!("{:x}", Sha256::digest(helper_dex()));
         Ok(checksum_matches(
@@ -467,7 +476,11 @@ impl Adb {
                 SHELL_TIMEOUT,
                 log,
             )?;
-            ensure!(output.status.success(), "chmod: {}", text(&output));
+            ensure!(
+                output.status.success(),
+                "chmod: {}",
+                redact_password(&text(&output), password)
+            );
             ensure!(
                 self.helper_ready(serial, password, log)?,
                 "InstallHelper.dex did not match the bundled build after the upload"
@@ -480,10 +493,8 @@ impl Adb {
         result
     }
 
-    /// Installs one APK with the helper: the session commits without the
-    /// `INSTALL_FROM_ADB` flag, and the commit id is returned. The helper
-    /// waits until the package manager reports `version_code`, so a failure
-    /// means the package really is not installed.
+    /// Returns the confirmed session for one APK. Loss of the helper's
+    /// verdict does not establish whether Android finished the install.
     pub fn install_apk(
         &self,
         serial: &str,
@@ -492,35 +503,63 @@ impl Adb {
         version_code: u64,
         log: &mut impl FnMut(String),
     ) -> Result<u64> {
-        let remote = remote_apk(package);
-        let version = version_code.to_string();
-        let output = self.shell(
+        let user = self.shell(
             serial,
-            &[
-                &format!("CLASSPATH={HELPER_DEX}"),
-                "app_process",
-                "/system/bin",
-                "InstallHelper",
-                &remote,
-                package,
-                &version,
-            ],
+            &["am", "get-current-user"],
             password,
-            INSTALL_TIMEOUT,
+            SHELL_TIMEOUT,
             log,
         )?;
-        let message = text(&output);
+        let current = String::from_utf8_lossy(&user.stdout);
+        ensure!(
+            user.status.success() && current.trim().parse::<u32>().is_ok(),
+            "Could not determine the current Android user: {}",
+            redact_password(&text(&user), password)
+        );
+        ensure!(
+            current.trim() == "0",
+            "Install {package}: Android user {} is active; the installer runs as user 0",
+            current.trim()
+        );
+        let remote = remote_apk(package);
+        let version = version_code.to_string();
+        let output = self
+            .shell(
+                serial,
+                &[
+                    &format!("CLASSPATH={HELPER_DEX}"),
+                    "app_process",
+                    "/system/bin",
+                    "InstallHelper",
+                    &remote,
+                    package,
+                    &version,
+                ],
+                password,
+                INSTALL_TIMEOUT,
+                log,
+            )
+            .with_context(|| format!("Install {package}: the outcome is unconfirmed"))?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
         // The helper states the outcome in its output; what `adb shell` makes
         // of the process exit code varies with the firmware and is not worth
         // trusting on top of an explicit answer.
-        if let Some(reason) = parse_failure(&message) {
-            let reason = match self.install_failure_reason(serial, password, package, log) {
-                Some(complaint) => format!("{reason}; the head unit log says: {complaint}"),
-                None => reason,
-            };
-            bail!("Install {package}: {reason}");
+        let result = parse_committed_session(&stdout);
+        if result.is_err() {
+            if let Some(complaint) = self.install_failure_reason(serial, password, package, log) {
+                log(format!(
+                    "< Recent head unit diagnostic for {package} (session not identified): {complaint}"
+                ));
+            }
         }
-        parse_committed_session(&message).with_context(|| format!("Install {package}"))
+        result
+            .map_err(|error| anyhow::anyhow!("{}", redact_password(&error.to_string(), password)))
+            .with_context(|| {
+                format!(
+                    "Install {package} (ADB exit {})",
+                    output.status.code().unwrap_or(-1)
+                )
+            })
     }
 
     /// The installer's own complaint about a rejected package, taken from the
@@ -539,10 +578,15 @@ impl Adb {
                 &["logcat", "-d", "-t", "400"],
                 password,
                 SHELL_TIMEOUT,
-                log,
+                &mut |line| {
+                    if line.starts_with("> ") {
+                        log(line);
+                    }
+                },
             )
             .ok()?;
-        installer_complaint(&text(&output), package)
+        installer_complaint(&String::from_utf8_lossy(&output.stdout), package)
+            .map(|line| redact_password(&line, password))
     }
 
     /// Uploads one APK to `/data/local/tmp/<package>.apk` — the only folder
@@ -575,8 +619,17 @@ impl Adb {
         log: &mut impl FnMut(String),
     ) {
         let remote = remote_apk(package);
-        if let Err(error) = self.shell(serial, &["rm", "-f", &remote], password, SHELL_TIMEOUT, log)
-        {
+        let result = self
+            .shell(serial, &["rm", "-f", &remote], password, SHELL_TIMEOUT, log)
+            .and_then(|output| {
+                ensure!(
+                    output.status.success(),
+                    "ADB reported exit {}",
+                    output.status
+                );
+                Ok(())
+            });
+        if let Err(error) = result {
             log(format!("< Could not remove {remote}: {error:#}"));
         }
     }
@@ -646,24 +699,69 @@ fn password_accepted(output: &str) -> bool {
     output.contains("PASSWORD IS RIGHT")
 }
 
+fn password_argument(password: &str) -> String {
+    // Keep the documented wire form for the firmware's built-in password.
+    // Other values containing shell syntax need quoting on the Android side:
+    // adb joins its arguments into a command before sending them.
+    if password == DEFAULT_PASSWORD
+        || password
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b'@'))
+    {
+        return password.to_owned();
+    }
+    format!("'{}'", password.replace('\'', "'\\''"))
+}
+
+fn redact_password(output: &str, password: &str) -> String {
+    if password.is_empty() {
+        return output.to_owned();
+    }
+    output
+        .replace(&password_argument(password), "*****")
+        .replace(password, "*****")
+}
+
 /// The helper prints `session=<id>` when it has created the installer session
-/// and `committed=<id>` once the package manager reports the requested
-/// version. Only the commit line is the verdict; the session id just names it.
+/// and `committed=<id>` after Android confirms that same session and version.
 fn parse_committed_session(output: &str) -> Result<u64> {
+    if let Some(reason) = parse_failure(output) {
+        bail!("{reason}");
+    }
+    for line in output.lines().map(str::trim) {
+        if let Some(reason) = line.strip_prefix("unconfirmed=") {
+            bail!("The outcome is unconfirmed: {reason}");
+        }
+    }
     let mut session: Option<u64> = None;
     let mut committed: Option<u64> = None;
+    let session_id = |id: &str| {
+        id.parse::<u32>()
+            .ok()
+            .filter(|&id| id > 0 && id <= i32::MAX as u32)
+            .map(u64::from)
+            .context("InstallHelper printed an invalid session ID")
+    };
     for line in output.lines().map(str::trim) {
-        if let Some(rest) = line.strip_prefix("session=") {
-            session = session.or_else(|| rest.parse().ok());
-        }
-        if let Some(rest) = line.strip_prefix("committed=") {
-            committed = committed.or_else(|| rest.parse().ok());
+        if let Some(id) = line.strip_prefix("session=") {
+            ensure!(
+                session.is_none(),
+                "InstallHelper printed multiple session IDs"
+            );
+            session = Some(session_id(id)?);
+        } else if let Some(id) = line.strip_prefix("committed=") {
+            let id = session_id(id)?;
+            ensure!(
+                session == Some(id) && committed.is_none(),
+                "InstallHelper printed a commit for an unexpected session"
+            );
+            committed = Some(id);
         }
     }
     match (session, committed) {
         (_, Some(committed)) => Ok(committed),
-        (Some(_), None) => bail!("The installer session never committed: {output}"),
-        (None, _) => bail!("InstallHelper printed no verdict: {output}"),
+        (Some(id), None) => bail!("The outcome is unconfirmed: session {id} had no final verdict"),
+        (None, _) => bail!("The outcome is unconfirmed: InstallHelper printed no verdict"),
     }
 }
 
@@ -683,7 +781,8 @@ fn installer_complaint(log: &str, package: &str) -> Option<String> {
         .rev()
         .map(str::trim)
         .find(|line| {
-            line.contains(package)
+            line.split(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '.' | '_'))
+                .any(|token| token == package)
                 && (line.contains("INSTALL_FAILED")
                     || line.contains("INSTALL_PARSE_FAILED")
                     || line.contains("not support"))
@@ -766,9 +865,7 @@ pub(crate) mod fake {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::{fs, io};
 
-    /// A stand-in for `adb` that answers every call with one canned response
-    /// and records the command lines it was given, so a test can see what the
-    /// head unit would really have been asked to run.
+    /// A stand-in for `adb` that records the command lines it was given.
     pub struct Head {
         dir: PathBuf,
         calls: PathBuf,
@@ -776,6 +873,13 @@ pub(crate) mod fake {
 
     impl Head {
         pub fn answering(response: &str) -> io::Result<Self> {
+            let head =
+                Self::scripted("if \"%~4\"==\"am\" (\n  echo 0\n  exit /b 0\n)\ntype answer.txt")?;
+            fs::write(head.dir.join("answer.txt"), response.replace('\n', "\r\n"))?;
+            Ok(head)
+        }
+
+        pub fn scripted(script: &str) -> io::Result<Self> {
             static NEXT: AtomicU64 = AtomicU64::new(0);
             let dir = std::env::temp_dir().join(format!(
                 "mazda-adb-fake-{}-{}",
@@ -784,14 +888,11 @@ pub(crate) mod fake {
             ));
             fs::create_dir_all(&dir)?;
             let calls = dir.join("calls.txt");
-            let answer = dir.join("answer.txt");
-            fs::write(&answer, response.replace('\n', "\r\n"))?;
             fs::write(
                 dir.join("adb.bat"),
                 format!(
-                    "@echo off\r\n>>\"{}\" echo %*\r\ntype \"{}\"\r\n",
-                    calls.display(),
-                    answer.display()
+                    "@echo off\r\ncd /d \"%~dp0\"\r\n>>calls.txt echo %*\r\n{}\r\n",
+                    script.replace('\n', "\r\n")
                 ),
             )?;
             Ok(Self { dir, calls })
@@ -831,6 +932,10 @@ mod tests {
         );
         assert!(parse_committed_session("session=1").is_err());
         assert!(parse_committed_session("").is_err());
+        assert!(parse_committed_session("committed=42").is_err());
+        assert!(parse_committed_session("session=41\ncommitted=42").is_err());
+        assert!(parse_committed_session("session=42\ncommitted=42\nfailed=rejected").is_err());
+        assert!(parse_committed_session("session=42\ncommitted=42\nunconfirmed=timeout").is_err());
     }
 
     #[test]
@@ -891,7 +996,7 @@ mod tests {
                 .err()
                 .context("an uncommitted session must not install cleanly")?
         );
-        assert!(message.contains("never committed"), "{message}");
+        assert!(message.contains("no final verdict"), "{message}");
         Ok(())
     }
 
@@ -925,6 +1030,32 @@ mod tests {
         ));
         assert!(password_accepted("PASSWORD IS RIGHT"));
         assert!(!password_accepted("WRONG PASSWORD"));
+    }
+
+    #[test]
+    fn configured_passwords_are_quoted_and_removed_from_diagnostics() {
+        assert_eq!(password_argument(DEFAULT_PASSWORD), DEFAULT_PASSWORD);
+        let password = "value's two words";
+        assert_eq!(password_argument(password), "'value'\\''s two words'");
+        assert_eq!(
+            redact_password(
+                &format!("{password} {}", password_argument(password)),
+                password
+            ),
+            "***** *****"
+        );
+    }
+
+    #[test]
+    fn installer_does_not_target_a_different_android_user() -> Result<()> {
+        let head = fake::Head::scripted("echo 10")?;
+        let error = head
+            .adb()
+            .install_apk("SERIAL", "", "com.example.sample", 7, &mut |_| {})
+            .unwrap_err();
+        assert!(error.to_string().contains("Android user 10 is active"));
+        assert!(!head.calls().contains("app_process"));
+        Ok(())
     }
 
     #[test]

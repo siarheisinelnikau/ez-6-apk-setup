@@ -231,6 +231,7 @@ impl Draw<'_> {
             checked_device,
             check_cancelled,
             package_checking,
+            installing,
             package_report,
             ..
         } = view;
@@ -262,13 +263,24 @@ impl Draw<'_> {
             false,
             11,
         );
-        let purpose = if !demo && step.kind == StepKind::Summary {
-            self.t(
+        let purpose = match (demo, step.kind) {
+            (false, StepKind::InstallerCheck) => self.t(
+                "Authorize ADB shell and verify the installer helper.",
+                "Авторизуем ADB shell и проверяем компонент установки.",
+            ),
+            (false, StepKind::InstallerPrepare) => self.t(
+                "Upload the installer helper and verify its checksum.",
+                "Передаём компонент установки и сверяем контрольную сумму.",
+            ),
+            (false, StepKind::Transfer) => self.t(
+                "Send the APKs that need installing to the head unit.",
+                "Передаём на ГУ APK, которые нужно установить.",
+            ),
+            (false, StepKind::Summary) => self.t(
                 "Review matches, missing apps, other versions\nand packages that could not be verified.",
                 "Посмотрите, какие версии совпали, чего нет\nна ГУ и какие пакеты не удалось сверить.",
-            )
-        } else {
-            self.t(step.purpose.0, step.purpose.1)
+            ),
+            _ => self.t(step.purpose.0, step.purpose.1),
         };
         for (line, text) in purpose
             .lines()
@@ -310,9 +322,24 @@ impl Draw<'_> {
                 ),
                 p.accent,
             ),
+            Outcome::Pending if selected_current && installing => (step.pending, p.accent),
             Outcome::Pending => (step.pending, p.muted),
+            Outcome::Success if !demo && step.kind == StepKind::InstallerPrepare => (
+                (
+                    "The installer helper is ready.",
+                    "Компонент установки готов.",
+                ),
+                p.good,
+            ),
             Outcome::Success => (step.success, p.good),
             Outcome::AlreadyPresent if adb_step => (step.success, p.good),
+            Outcome::AlreadyPresent if !demo && step.kind == StepKind::InstallerCheck => (
+                (
+                    "The installer helper is verified.",
+                    "Компонент установки проверен.",
+                ),
+                p.good,
+            ),
             Outcome::AlreadyPresent if step.kind == StepKind::InstallerCheck => (
                 (
                     "The installer API is already responding.",
@@ -414,6 +441,9 @@ impl Draw<'_> {
             }
         } else {
             match outcome {
+                Outcome::Failure if !demo && step.kind.is_install_stage() => {
+                    Some(self.t("See the log for details.", "Подробности в журнале."))
+                }
                 Outcome::Denied => Some(self.t(
                     "Choose a package approved by the manufacturer.",
                     "Выберите пакет, разрешённый производителем.",
@@ -608,6 +638,9 @@ impl Draw<'_> {
                         13,
                     );
                     let label = match progress.kind() {
+                        Some(StepKind::Install) if installing => {
+                            self.t("Installing…", "Устанавливаем…")
+                        }
                         Some(StepKind::InstallerPrepare) => {
                             self.t("Prepare the installer", "Подготовить установщик")
                         }

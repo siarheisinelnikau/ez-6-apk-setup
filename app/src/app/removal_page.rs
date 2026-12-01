@@ -122,6 +122,7 @@ impl App {
 
     fn can_confirm_removal(&self) -> bool {
         matches!(self.removal.phase, Phase::Idle)
+            && self.maintenance.install.is_none()
             && self.adb.is_some()
             && !matches!(self.update, ui::UpdateDisplay::Downloading(_) | ui::UpdateDisplay::Restarting)
             && self.removal.inventory.as_ref().is_some_and(|data| {
