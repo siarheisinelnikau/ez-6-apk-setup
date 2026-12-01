@@ -65,8 +65,10 @@ use state::{
 
 mod actions;
 mod clipboard;
+mod entry;
 mod head_unit;
 mod input;
+mod instance;
 mod log;
 mod messages;
 mod mode;
@@ -80,9 +82,8 @@ mod state;
 mod tests;
 mod view_model;
 
-pub use startup::{report_failure, run};
+pub use entry::{report_failure, run};
 
-const CLASS: &str = "MazdaEZ6Installer.Window";
 const WAKE: u32 = WM_APP + 1;
 const PICK_APKS: u32 = WM_APP + 2;
 const CLOCK_TIMER: usize = 1;
@@ -95,8 +96,9 @@ const LOG_COPY_TIMER: usize = 7;
 const SPLASH_WATCHDOG_TIMER: usize = 8;
 /// One-shot: how long a copied engineering menu code stays highlighted.
 const PIN_COPY_TIMER: usize = 9;
-const SPLASH_DURATION: Duration = Duration::from_millis(1_720);
-const STARTUP_REVEAL_DURATION: Duration = Duration::from_millis(440);
+const SPLASH_DURATION: Duration = Duration::from_millis(850);
+const SPLASH_ENTRANCE_DURATION: Duration = Duration::from_millis(330);
+const STARTUP_REVEAL_DURATION: Duration = Duration::from_millis(240);
 const PAGE_DURATION: Duration = Duration::from_millis(240);
 const MOTION_DURATION: Duration = Duration::from_millis(960);
 const ADB_WAIT: Duration = Duration::from_secs(45);
@@ -175,7 +177,12 @@ thread_local! {
 fn run_message_loop(mut app: App) -> Result<()> {
     let window = app.window;
     let diagnostic = app.diagnostic.is_some();
-    app.startup = true;
+    let show_splash = app.settings.show_splash_on_launch;
+    app.startup = show_splash;
+    if !show_splash {
+        let (en, ru) = app.launch.greeting();
+        app.log_text(en, ru);
+    }
     APP.with(|state| *state.borrow_mut() = Some(app));
     let mut message = MSG::default();
     let status = unsafe {
@@ -183,7 +190,7 @@ fn run_message_loop(mut app: App) -> Result<()> {
         // the window is redrawn when that day changes even if nobody touches
         // it. Missing the change is not worth failing the start over.
         SetTimer(window, CLOCK_TIMER, 30_000, None);
-        if SetTimer(window, SPLASH_WATCHDOG_TIMER, 5_000, None) == 0 {
+        if show_splash && SetTimer(window, SPLASH_WATCHDOG_TIMER, 5_000, None) == 0 {
             with_app(App::finish_splash);
         }
         if diagnostic {
@@ -194,6 +201,9 @@ fn run_message_loop(mut app: App) -> Result<()> {
         }
         InvalidateRect(window, null(), 0);
         UpdateWindow(window);
+        if diagnostic && !show_splash {
+            with_app(|app| app.schedule_render_sample(650));
+        }
         loop {
             let status = GetMessageW(&mut message, null_mut(), 0, 0);
             if status <= 0 {
@@ -222,6 +232,10 @@ fn with_app<R>(handle: impl FnOnce(&mut App) -> R) -> Option<R> {
 }
 
 unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if message == instance::ACTIVATE {
+        instance::activate(hwnd);
+        return 0;
+    }
     if message == WM_DESTROY {
         PostQuitMessage(0);
         return 0;

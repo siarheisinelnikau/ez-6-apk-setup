@@ -23,27 +23,27 @@ impl Palette {
     pub(super) fn for_theme(theme: Theme) -> Self {
         // Graphite and Amber palette roles follow Desktop Radio (GPLv3).
         let graphite = Self {
-            window: rgb(0x10151e),
-            panel: rgb(0x182130),
-            raised: rgb(0x202c3f),
-            outline: rgb(0x2c3b51),
-            text: rgb(0xeff4fc),
-            muted: rgb(0xb1c1d6),
-            accent: rgb(0xadc9fa),
-            accent_ink: rgb(0x162b4d),
-            accent_panel: rgb(0x253a5a),
-            hero_top: rgb(0x24344d),
-            good: rgb(0xa2dac1),
-            warning: rgb(0xf2cc90),
-            bad: rgb(0xf5ada5),
+            window: rgb(0x11151c),
+            panel: rgb(0x1a202a),
+            raised: rgb(0x232b37),
+            outline: rgb(0x374555),
+            text: rgb(0xf0f3f7),
+            muted: rgb(0xaebdce),
+            accent: rgb(0xadc9de),
+            accent_ink: rgb(0x142532),
+            accent_panel: rgb(0x293d50),
+            hero_top: rgb(0x243241),
+            good: rgb(0xaac7b5),
+            warning: rgb(0xe4c792),
+            bad: rgb(0xe9a9a7),
         };
         match theme {
             Theme::Graphite => graphite,
             Theme::Amber => Self {
-                accent: rgb(0xf6cf80),
-                accent_ink: rgb(0x352407),
-                accent_panel: rgb(0x463623),
-                hero_top: rgb(0x362d28),
+                accent: rgb(0xe7be82),
+                accent_ink: rgb(0x342512),
+                accent_panel: rgb(0x493929),
+                hero_top: rgb(0x382e2a),
                 ..graphite
             },
         }

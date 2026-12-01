@@ -104,6 +104,7 @@ pub enum Action {
     Language(Language),
     Theme(Theme),
     StartupCheck,
+    StartupSplash,
     RefreshDevice,
     AddApks,
     RemoveApk(usize),
@@ -275,6 +276,7 @@ pub struct View<'a> {
     pub scanning: bool,
     pub opening_settings: bool,
     pub check_on_startup: bool,
+    pub show_splash_on_launch: bool,
     pub apks: &'a [apk::Apk],
     pub reading_apks: bool,
     pub package_report: Option<&'a apk::PackageReport>,
@@ -355,9 +357,6 @@ pub fn render(canvas: &mut Canvas, view: &View<'_>) -> Vec<Hit> {
             Icon::Close,
             false,
         );
-    }
-    if view.startup {
-        draw.open_splash(view.motion.scene);
     }
     draw.hits
 }

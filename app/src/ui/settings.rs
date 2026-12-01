@@ -1,4 +1,4 @@
-//! The settings page: appearance, the service code, updates.
+//! The settings page: appearance, startup, the service code, and updates.
 
 use super::*;
 
@@ -75,6 +75,24 @@ impl Draw<'_> {
                 13,
             );
         }
+        let splash = A::new(42., appearance.y + 191., appearance.w - 36., 36.);
+        self.check_mark(
+            A::new(splash.x, splash.y + 9., 18., 18.),
+            view.show_splash_on_launch,
+        );
+        self.text(
+            A::new(splash.x + 27., splash.y, splash.w - 27., splash.h),
+            self.t(
+                "Show splash screen on launch",
+                "Показывать заставку при запуске",
+            ),
+            13,
+            false,
+            p.text,
+            Left,
+        );
+        self.surround(splash, 5., Action::StartupSplash);
+        self.hit(Action::StartupSplash, splash);
 
         self.text(
             A::new(engineering_x, engineering.y + 15., engineering_width, 24.),

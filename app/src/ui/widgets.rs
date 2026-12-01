@@ -129,6 +129,23 @@ impl Draw<'_> {
         self.hit(action, area);
     }
 
+    pub(super) fn check_mark(&mut self, area: A, checked: bool) {
+        let p = self.palette;
+        self.canvas.panel(
+            area,
+            4.,
+            if checked { p.accent } else { p.window },
+            Some(if checked { p.accent } else { p.muted }),
+        );
+        if checked {
+            let a = (area.x + 4., area.y + 9.);
+            let b = (area.x + 8., area.y + 13.);
+            let c = (area.x + 14., area.y + 5.);
+            self.line(a, b, p.accent_ink, 1.8);
+            self.line(b, c, p.accent_ink, 1.8);
+        }
+    }
+
     pub(super) fn switch(&mut self, area: A, hit_area: A, action: Action, on: bool) {
         let p = self.palette;
         let radius = area.h / 2.;

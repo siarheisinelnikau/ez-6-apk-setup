@@ -36,7 +36,7 @@ fn splash_animation_waits_for_the_first_presentation() {
     assert_eq!(app.motion_frame().scene, 0.);
 
     let now = Instant::now();
-    let start = now - SPLASH_DURATION / 8;
+    let start = now - SPLASH_ENTRANCE_DURATION / 8;
     app.splash_first_presented_at = Some(start);
     app.animation = Some(Animation {
         motion: Motion::Splash,

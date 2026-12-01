@@ -69,6 +69,7 @@ impl App {
             scanning: self.scanning,
             opening_settings: self.opening_settings,
             check_on_startup: self.settings.check_on_startup,
+            show_splash_on_launch: self.settings.show_splash_on_launch,
             apks: &self.apks,
             reading_apks: self.reading_apks,
             package_report: self.maintenance.package_report.as_ref(),

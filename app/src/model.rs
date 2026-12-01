@@ -103,6 +103,8 @@ pub struct Settings {
     pub password: String,
     #[serde(default = "enabled")]
     pub check_on_startup: bool,
+    #[serde(default = "enabled")]
+    pub show_splash_on_launch: bool,
     #[serde(default = "legacy_language")]
     pub language: Language,
     #[serde(default)]
@@ -168,6 +170,7 @@ impl Default for Settings {
             prefix: String::new(),
             password: default_password(),
             check_on_startup: true,
+            show_splash_on_launch: true,
             language: Language::English,
             theme: Theme::Graphite,
             code_length: CodeLength::Eight,
@@ -264,6 +267,7 @@ mod tests {
         let settings: Settings = serde_json::from_str(r#"{"vin":"0050"}"#).unwrap();
         assert_eq!(settings.vin, "0050");
         assert!(settings.check_on_startup);
+        assert!(settings.show_splash_on_launch);
         assert_eq!(settings.language, Language::Russian);
         assert_eq!(settings.theme, Theme::Graphite);
         assert_eq!(settings.code_length, CodeLength::Eight);
@@ -279,6 +283,7 @@ mod tests {
             language: Language::Russian,
             theme: Theme::Amber,
             code_length: CodeLength::Twelve,
+            show_splash_on_launch: false,
             ..Settings::default()
         };
         let stored = serde_json::to_vec(&settings).unwrap();
@@ -286,6 +291,7 @@ mod tests {
         assert_eq!(restored.language, Language::Russian);
         assert_eq!(restored.theme, Theme::Amber);
         assert_eq!(restored.code_length.exact(), Some(12));
+        assert!(!restored.show_splash_on_launch);
     }
 
     #[test]

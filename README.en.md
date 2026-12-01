@@ -6,7 +6,11 @@
 
 ![Home screen with connection checks, an APK list, and the command log](docs/screenshots/main.png)
 
-*The screenshots show sample connection, file, and update states.*
+![Preferences with the launch splash and update settings](docs/screenshots/settings.png)
+
+Open **Preferences** and clear **Show splash screen on launch** to go straight to the workspace. Launching the application again brings the existing window forward.
+
+*The screenshots use sample connection and file data.*
 
 ## What the app does
 
@@ -247,7 +251,7 @@ cargo test --manifest-path app/Cargo.toml --locked
 cargo build --manifest-path app/Cargo.toml --release --locked
 ```
 
-The developer harnesses — `--screenshot <png> <screen>` and `--render-diagnostics <json>` — are left out of the release and are built with `--features dev-tools`.
+Build with `--features dev-tools` to use `--screenshot <png> <screen>` and `--render-diagnostics <json> [--no-splash]`. Release builds omit both tools.
 
 GitHub Actions runs the tests and builds `EZ6APKSetup-vVERSION.exe` with a SHA-256 checksum. A tag matching the version in `Cargo.toml` creates a draft release. The updater uses the repository that built the executable. Set the Actions variable `MAZDA_EZ6_RELEASE_REPOSITORY` to override it, or set the same environment variable at build time for a local build. Use `owner/repository` format.
 

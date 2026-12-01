@@ -36,7 +36,7 @@ pub(super) fn preview(
         "startup" => app.startup = true,
         "settings" => {
             app.page = Page::Settings;
-            app.update = UpdateDisplay::Available("v0.2.0".to_owned());
+            app.settings.password.clear();
         }
         "installed" | "installed-confirm" => {
             app.page = Page::Installed;

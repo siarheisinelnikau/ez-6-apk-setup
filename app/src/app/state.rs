@@ -19,7 +19,7 @@ pub(super) enum Motion {
 impl Motion {
     pub(super) fn duration(&self) -> Duration {
         match self {
-            Self::Splash => SPLASH_DURATION,
+            Self::Splash => SPLASH_ENTRANCE_DURATION,
             Self::StartupReveal => STARTUP_REVEAL_DURATION,
             Self::Page => PAGE_DURATION,
             Self::Entrance | Self::Step { .. } => MOTION_DURATION,

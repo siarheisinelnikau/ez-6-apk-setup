@@ -195,7 +195,7 @@ impl App {
         } == 0
         {
             self.finish_splash();
-        } else {
+        } else if self.animate {
             self.start_motion(Motion::Splash);
         }
     }
@@ -277,10 +277,7 @@ impl App {
         if !matches!(motion, Motion::StartupReveal) {
             self.startup_reveal = None;
         }
-        let interval = if matches!(
-            motion,
-            Motion::Splash | Motion::StartupReveal | Motion::Page
-        ) {
+        let interval = if matches!(motion, Motion::StartupReveal | Motion::Page) {
             16
         } else {
             32
@@ -347,7 +344,8 @@ impl App {
                         .as_ref()
                         .is_some_and(|animation| matches!(animation.motion, Motion::Splash))
                     {
-                        (start.elapsed().as_secs_f32() / SPLASH_DURATION.as_secs_f32()).min(1.)
+                        (start.elapsed().as_secs_f32() / SPLASH_ENTRANCE_DURATION.as_secs_f32())
+                            .min(1.)
                     } else {
                         1.
                     }

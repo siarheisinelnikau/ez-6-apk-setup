@@ -6,7 +6,11 @@
 
 ![Главный экран с проверкой подключения, списком APK и журналом команд](docs/screenshots/main-ru.png)
 
-*На скриншотах показаны примеры подключения, файлов и состояния обновления.*
+![Russian preferences with the launch splash and update settings](docs/screenshots/settings-ru.png)
+
+Чтобы сразу открывать главный экран, снимите галочку **Показывать заставку при запуске** в параметрах. Повторный запуск выводит на передний план уже открытое окно.
+
+*На скриншотах показаны примеры подключения и файлов.*
 
 ## Зачем нужно приложение
 
@@ -247,7 +251,7 @@ cargo test --manifest-path app/Cargo.toml --locked
 cargo build --manifest-path app/Cargo.toml --release --locked
 ```
 
-Инструменты разработчика — `--screenshot <png> <экран>` и `--render-diagnostics <json>` — в релиз не входят и собираются с `--features dev-tools`.
+Соберите приложение с `--features dev-tools`, чтобы использовать `--screenshot <png> <экран>` и `--render-diagnostics <json> [--no-splash]`. В релиз эти инструменты не входят.
 
 GitHub Actions запускает тесты и собирает `EZ6APKSetup-vВЕРСИЯ.exe` с контрольной суммой SHA-256. Тег, совпадающий с версией в `Cargo.toml`, создаёт черновик релиза. Приложение проверяет обновления в репозитории сборки. Другой источник можно указать в переменной GitHub Actions `MAZDA_EZ6_RELEASE_REPOSITORY` либо в одноимённой переменной окружения при локальной сборке. Формат значения — `owner/repository`.
 

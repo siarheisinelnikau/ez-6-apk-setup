@@ -1,127 +1,18 @@
-//! Starting the app: command line, window class, and the message loop host.
+//! Starting the app: initialization, the Win32 window class, and the APK picker.
 
 use super::*;
 
-pub fn run() -> Result<()> {
-    let mut arguments = std::env::args_os().skip(1);
-    let action = arguments.next().unwrap_or_default();
-    let action = action.to_str().context("Invalid Unicode argument")?;
-    match action {
-        "--apply-update" => {
-            let arguments = arguments.collect::<Vec<_>>();
-            if arguments.len() != 4 {
-                bail!("Expected 4 arguments for --apply-update");
-            }
-            let encode = |value: &std::ffi::OsString| -> Result<String> {
-                Ok(value
-                    .to_str()
-                    .context("Invalid Unicode argument")?
-                    .to_owned())
-            };
-            let installed = PathBuf::from(&arguments[0]);
-            let key = encode(&arguments[1])?;
-            let pid: u32 = encode(&arguments[2])?.parse()?;
-            let hash = encode(&arguments[3])?;
-            // A failure is shown by `report_failure`, like any other that
-            // ends the process.
-            updates::apply(&installed, &key, pid, &hash)
-        }
-        "--cleanup-update" => {
-            updates::cleanup(&string_arg(&mut arguments));
-            run_window(None)
-        }
-        "--update-failed" => {
-            updates::cleanup(&string_arg(&mut arguments));
-            run_window(Some(string_arg(&mut arguments)))
-        }
-        #[cfg(feature = "dev-tools")]
-        "--screenshot" => {
-            let path = arguments
-                .next()
-                .context("Expected a screenshot output path")?;
-            let screen = string_arg(&mut arguments);
-            let scale = string_arg(&mut arguments);
-            let scale = if scale.is_empty() { 1. } else { scale.parse()? };
-            let appearance = parse_appearance(&mut arguments)?;
-            let sample = string_arg(&mut arguments);
-            let sample = (!sample.is_empty())
-                .then(|| sample.parse::<f32>())
-                .transpose()?;
-            screenshot(&PathBuf::from(path), &screen, scale, appearance, sample)
-        }
-        "--demo" => {
-            let appearance = parse_appearance(&mut arguments)?;
-            let _gdi = GdiPlus::start()?;
-            let window = create_window()?;
-            let mut app = preview(window, "progress", appearance)?;
-            app.launch = Launch::Demo;
-            app.place(null());
-            run_message_loop(app)
-        }
-        #[cfg(feature = "dev-tools")]
-        "--render-diagnostics" => {
-            let path = arguments
-                .next()
-                .context("Expected a diagnostics output path")?;
-            run_diagnostics(path.into())
-        }
-        "--emulated-head-unit" => {
-            let emulator = crate::adb::emulator::Head::fresh()?;
-            run_window_with(None, Some(emulator))
-        }
-        "" => run_window(None),
-        _ => bail!("Unknown arguments"),
-    }
-}
-
-/// Tells the operator why the program ended. The release build has no
-/// console, so without a message box a window that fails to open, or an
-/// update that could not be applied, would simply never appear. The developer
-/// harnesses run unattended and keep to stderr, where a box would hang them.
-pub fn report_failure(error: &anyhow::Error) {
-    let message = format!("{error:#}");
-    eprintln!("{message}");
-    let harness = std::env::args_os()
-        .nth(1)
-        .is_some_and(|action| action == "--screenshot" || action == "--render-diagnostics");
-    if harness {
-        return;
-    }
-    unsafe {
-        MessageBoxW(
-            null_mut(),
-            wide(&message).as_ptr(),
-            wide("EZ-6 APK Setup").as_ptr(),
-            MB_OK | MB_ICONERROR,
-        )
-    };
-}
-
-pub(super) fn string_arg(arguments: &mut impl Iterator<Item = std::ffi::OsString>) -> String {
-    arguments
-        .next()
-        .and_then(|value| value.to_str().map(str::to_owned))
-        .unwrap_or_default()
-}
-
-pub(super) fn parse_appearance(
-    arguments: &mut impl Iterator<Item = std::ffi::OsString>,
-) -> Result<(Language, Theme)> {
-    let language = match string_arg(arguments).as_str() {
-        "" | "en" => Language::English,
-        "ru" => Language::Russian,
-        _ => bail!("Expected a language of en or ru"),
-    };
-    let theme = match string_arg(arguments).as_str() {
-        "" | "graphite" => Theme::Graphite,
-        "amber" => Theme::Amber,
-        _ => bail!("Expected a theme of graphite or amber"),
-    };
-    Ok((language, theme))
-}
-
 pub(super) fn run_window(update_failure: Option<String>) -> Result<()> {
     run_window_with(update_failure, None)
+}
+
+pub(super) fn run_demo(appearance: (Language, Theme)) -> Result<()> {
+    let _gdi = GdiPlus::start()?;
+    let window = create_window()?;
+    let mut app = preview(window, "progress", appearance)?;
+    app.launch = Launch::Demo;
+    app.place(null());
+    run_message_loop(app)
 }
 
 /// The window, optionally with an emulated head unit in place of a car. The
@@ -177,10 +68,11 @@ pub(super) fn run_window_with(
 }
 
 #[cfg(feature = "dev-tools")]
-pub(super) fn run_diagnostics(path: PathBuf) -> Result<()> {
+pub(super) fn run_diagnostics(path: PathBuf, show_splash: bool) -> Result<()> {
     let _gdi = GdiPlus::start()?;
     let window = create_window()?;
     let mut app = preview(window, "populated", (Language::English, Theme::Graphite))?;
+    app.settings.show_splash_on_launch = show_splash;
     app.animate = true;
     app.place(null());
     app.diagnostic = Some(RenderDiagnostic {
@@ -196,7 +88,7 @@ pub(super) fn run_diagnostics(path: PathBuf) -> Result<()> {
 
 pub(super) fn create_window() -> Result<HWND> {
     let instance = unsafe { GetModuleHandleW(null()) };
-    let class = wide(CLASS);
+    let class = instance::window_class();
     let title = wide("EZ-6 APK Setup, Language & Time Zone");
     // MAKEINTRESOURCEW for the icon embedded by winresource.
     let icon = std::ptr::without_provenance(1);

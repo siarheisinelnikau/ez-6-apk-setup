@@ -123,6 +123,10 @@ impl App {
                 self.settings.check_on_startup = !self.settings.check_on_startup;
                 self.edit_settings();
             }
+            Action::StartupSplash => {
+                self.settings.show_splash_on_launch = !self.settings.show_splash_on_launch;
+                self.edit_settings();
+            }
             Action::UpdateCheck => self.check_update(),
             Action::UpdateInstall => self.install_update(),
             Action::Vin(_) => {}

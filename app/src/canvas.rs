@@ -443,16 +443,7 @@ impl Canvas {
         }
     }
 
-    pub fn raster(
-        &self,
-        image: &RasterImage,
-        source: Area,
-        destination: Area,
-        opacity: Option<f32>,
-    ) {
-        if opacity.is_some_and(|alpha| alpha <= 0.) {
-            return;
-        }
+    pub fn raster(&self, image: &RasterImage, source: Area, destination: Area) {
         let source_x = source.x.round() as i32;
         let source_y = source.y.round() as i32;
         let source_width = source.right().round() as i32 - source_x;
@@ -461,94 +452,32 @@ impl Canvas {
         let y = (destination.y * self.scale).round() as i32;
         let width = (destination.right() * self.scale).round() as i32 - x;
         let height = (destination.bottom() * self.scale).round() as i32 - y;
+        // SAFETY: both DCs stay valid for the blit. A successful GdipGetDC is paired with
+        // GdipReleaseDC, and the target's stretch mode and brush origin are restored.
         unsafe {
             let mut target = null_mut();
             if GdipGetDC(self.graphics, &mut target) != 0 {
                 return;
             }
-            if let Some(alpha) = opacity {
-                AlphaBlend(
-                    target,
-                    x,
-                    y,
-                    width,
-                    height,
-                    image.0.dc,
-                    source_x,
-                    source_y,
-                    source_width,
-                    source_height,
-                    BLENDFUNCTION {
-                        BlendOp: AC_SRC_OVER as u8,
-                        BlendFlags: 0,
-                        SourceConstantAlpha: (alpha.clamp(0., 1.) * 255.).round() as u8,
-                        AlphaFormat: AC_SRC_ALPHA as u8,
-                    },
-                );
-            } else {
-                let previous = SetStretchBltMode(target, HALFTONE);
-                let mut origin = windows_sys::Win32::Foundation::POINT::default();
-                SetBrushOrgEx(target, 0, 0, &mut origin);
-                StretchBlt(
-                    target,
-                    x,
-                    y,
-                    width,
-                    height,
-                    image.0.dc,
-                    source_x,
-                    source_y,
-                    source_width,
-                    source_height,
-                    SRCCOPY,
-                );
-                SetStretchBltMode(target, previous);
-                SetBrushOrgEx(target, origin.x, origin.y, null_mut());
-            }
+            let previous = SetStretchBltMode(target, HALFTONE);
+            let mut origin = windows_sys::Win32::Foundation::POINT::default();
+            SetBrushOrgEx(target, 0, 0, &mut origin);
+            StretchBlt(
+                target,
+                x,
+                y,
+                width,
+                height,
+                image.0.dc,
+                source_x,
+                source_y,
+                source_width,
+                source_height,
+                SRCCOPY,
+            );
+            SetStretchBltMode(target, previous);
+            SetBrushOrgEx(target, origin.x, origin.y, null_mut());
             GdipReleaseDC(self.graphics, target);
-        }
-    }
-
-    pub fn glow(&self, area: Area, color: Color) {
-        if color >> 24 == 0 {
-            return;
-        }
-        self.ellipse_gradient(area, color, with_opacity(color, 0.));
-    }
-
-    pub fn aperture(&self, viewport: Area, opening: Area, veil: Color) {
-        if veil >> 24 == 0 {
-            return;
-        }
-        unsafe {
-            // Both sides meet at the same shade. Draw the shared edge without antialiasing.
-            GdipSetSmoothingMode(self.graphics, SmoothingModeNone);
-            GdipResetPath(self.path);
-            GdipSetPathFillMode(self.path, FillModeAlternate);
-            GdipAddPathRectangle(self.path, viewport.x, viewport.y, viewport.w, viewport.h);
-            GdipAddPathEllipse(self.path, opening.x, opening.y, opening.w, opening.h);
-            GdipSetSolidFillColor(self.brush, veil);
-            GdipFillPath(self.graphics, self.brush.cast(), self.path);
-            GdipSetPathFillMode(self.path, FillModeWinding);
-        }
-        self.ellipse_gradient(opening, with_opacity(veil, 0.), veil);
-        unsafe { GdipSetSmoothingMode(self.graphics, SmoothingModeAntiAlias) };
-    }
-
-    fn ellipse_gradient(&self, area: Area, center: Color, edge: Color) {
-        unsafe {
-            GdipResetPath(self.path);
-            GdipAddPathEllipse(self.path, area.x, area.y, area.w, area.h);
-            let mut gradient = null_mut();
-            if GdipCreatePathGradientFromPath(self.path, &mut gradient) == 0 {
-                let mut count = 1;
-                if GdipSetPathGradientCenterColor(gradient, center) == 0
-                    && GdipSetPathGradientSurroundColorsWithCount(gradient, &edge, &mut count) == 0
-                {
-                    GdipFillPath(self.graphics, gradient.cast(), self.path);
-                }
-                GdipDeleteBrush(gradient.cast());
-            }
         }
     }
 

@@ -77,6 +77,10 @@ impl App {
                 "> Change startup update check",
                 "> Изменить проверку обновлений при запуске",
             ),
+            Action::StartupSplash => (
+                "> Change launch splash preference",
+                "> Изменить показ заставки при запуске",
+            ),
             Action::RefreshDevice => ("> Refresh head unit status", "> Обновить статус ГУ"),
             Action::AddApks => ("> Select APK files", "> Выбрать APK"),
             Action::SaveSettings => ("> Save preferences", "> Сохранить параметры"),
