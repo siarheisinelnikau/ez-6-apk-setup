@@ -6,8 +6,6 @@
 
 ![Home screen with connection checks, an APK list, and the command log](docs/screenshots/main.png)
 
-![Preferences with language, theme, and service code length controls](docs/screenshots/settings.png)
-
 *The screenshots show sample connection, file, and update states.*
 
 ## What the app does
