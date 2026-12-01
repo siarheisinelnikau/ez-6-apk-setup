@@ -871,6 +871,45 @@ fn a_cancelled_package_check_holds_the_head_unit_until_it_answers() {
     assert_eq!(app.maintenance.steps().outcome(), Outcome::Pending);
 }
 
+/// The list on the installed apps page belongs to the head unit it was read
+/// from: another one plugged in drops it, and nothing can be removed from a
+/// list that is gone.
+#[test]
+fn a_different_head_unit_drops_the_list_and_refuses_removal() {
+    let mut app = with_saved_vin();
+    app.page = Page::Installed;
+    app.adb = Some(adb::Adb {
+        path: PathBuf::from("adb-that-is-never-started.exe"),
+    });
+    app.device = Device::Ready("first".to_owned());
+    app.removal.inventory = Some(removal::Inventory {
+        target: removal::Target {
+            serial: "first".to_owned(),
+            user: 0,
+        },
+        packages: vec![removal::Package {
+            name: "com.example.sample".to_owned(),
+            version: 1,
+            base: "/data/app/example/base.apk".to_owned(),
+        }],
+    });
+    app.removal.selected.insert(0);
+
+    app.apply(Event::DeviceScan(Ok(Device::Ready("second".to_owned()))));
+    app.perform(Action::InstalledRemove);
+
+    assert!(app
+        .removal
+        .inventory
+        .as_ref()
+        .is_none_or(|data| data.target.serial == "second"));
+    assert!(app.removal.selected.is_empty());
+    assert!(!matches!(
+        app.removal.phase,
+        Phase::Confirming | Phase::Running { .. }
+    ));
+}
+
 #[test]
 fn closing_during_a_removal_closes_once_the_batch_has_reported() {
     let mut app = with_saved_vin();

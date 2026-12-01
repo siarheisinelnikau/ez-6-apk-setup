@@ -282,6 +282,209 @@ pub(crate) mod tests {
         }
     }
 
+    /// A string pool as aapt writes it: UTF-16 by default, UTF-8 when asked,
+    /// with each string's length in the short or the long form its size
+    /// calls for.
+    fn string_pool(strings: &[&str], utf8: bool) -> Vec<u8> {
+        let mut offsets = Vec::new();
+        let mut data = Vec::new();
+        for string in strings {
+            offsets.extend((data.len() as u32).to_le_bytes());
+            if utf8 {
+                for length in [string.chars().count(), string.len()] {
+                    if length < 0x80 {
+                        data.push(length as u8);
+                    } else {
+                        data.extend([0x80 | (length >> 8) as u8, length as u8]);
+                    }
+                }
+                data.extend(string.as_bytes());
+                data.push(0);
+            } else {
+                let units: Vec<u16> = string.encode_utf16().collect();
+                if units.len() < 0x8000 {
+                    data.extend((units.len() as u16).to_le_bytes());
+                } else {
+                    data.extend((0x8000 | (units.len() >> 16) as u16).to_le_bytes());
+                    data.extend((units.len() as u16).to_le_bytes());
+                }
+                data.extend(units.iter().flat_map(|unit| unit.to_le_bytes()));
+                data.extend([0, 0]);
+            }
+        }
+        while data.len() % 4 != 0 {
+            data.push(0);
+        }
+        let count = strings.len() as u32;
+        let header: Vec<u8> = [count, 0, if utf8 { 0x100 } else { 0 }, 28 + count * 4, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        offsets.extend(data);
+        chunk(1, &header, &offsets)
+    }
+
+    /// One `<manifest>` element (string 0) with the given attributes, as
+    /// `(namespace, name, data type, data)`, after `preamble` chunks.
+    fn manifest_with(
+        pool: Vec<u8>,
+        preamble: &[Vec<u8>],
+        attributes: &[(u32, u32, u8, u32)],
+    ) -> Vec<u8> {
+        let mut children = pool;
+        for extra in preamble {
+            children.extend(extra);
+        }
+        let mut element = Vec::new();
+        element.extend(u32::MAX.to_le_bytes());
+        element.extend(0_u32.to_le_bytes());
+        for value in [20_u16, 20, attributes.len() as u16, 0, 0, 0] {
+            element.extend(value.to_le_bytes());
+        }
+        for &(namespace, name, value_type, value) in attributes {
+            for field in [namespace, name, u32::MAX] {
+                element.extend(field.to_le_bytes());
+            }
+            element.extend([8, 0, 0, value_type]);
+            element.extend(value.to_le_bytes());
+        }
+        children.extend(chunk(0x0102, &[0; 8], &element));
+        chunk(3, &[], &children)
+    }
+
+    const MANIFEST_STRINGS: [&str; 9] = [
+        "manifest",
+        "package",
+        "com.example.sample",
+        "versionName",
+        "2.0",
+        "versionCode",
+        "http://schemas.android.com/apk/res/android",
+        "versionCodeMajor",
+        "android",
+    ];
+    const NS: u32 = 6;
+
+    /// What aapt2 writes before the element: the resource ID map and the
+    /// `xmlns:android` declaration. The reader has to step over both.
+    fn aapt_preamble() -> Vec<Vec<u8>> {
+        let resource_map: Vec<u8> = [0x0101_021b_u32, 0x0101_021c]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let namespace: Vec<u8> = [8_u32, NS].into_iter().flat_map(u32::to_le_bytes).collect();
+        vec![
+            chunk(0x0180, &[], &resource_map),
+            chunk(0x0100, &[0; 8], &namespace),
+        ]
+    }
+
+    #[test]
+    fn a_utf16_manifest_as_aapt_writes_it_is_read() {
+        let manifest = manifest_with(
+            string_pool(&MANIFEST_STRINGS, false),
+            &aapt_preamble(),
+            &[
+                (u32::MAX, 1, 0x03, 2),
+                (NS, 3, 0x03, 4),
+                (NS, 5, 0x10, 123),
+                (NS, 7, 0x10, 2),
+            ],
+        );
+        let metadata = manifest::read(&manifest).unwrap();
+        assert_eq!(metadata.package, "com.example.sample");
+        assert_eq!(metadata.version_name.as_deref(), Some("2.0"));
+        // versionCodeMajor is the upper half of the long version code.
+        assert_eq!(metadata.version_code, Some((2 << 32) | 123));
+    }
+
+    #[test]
+    fn long_strings_use_the_long_length_form_in_both_encodings() {
+        let name = format!("{}.sample", "a".repeat(200));
+        // UTF-8 keeps a length in at most 15 bits; UTF-16 goes up to 31, and
+        // its long form starts at 32768 characters.
+        for (utf8, length) in [(true, 300), (false, 40_000)] {
+            let version = "9".repeat(length);
+            let mut strings = MANIFEST_STRINGS.to_vec();
+            strings[2] = &name;
+            strings[4] = &version;
+            let manifest = manifest_with(
+                string_pool(&strings, utf8),
+                &[],
+                &[(u32::MAX, 1, 0x03, 2), (NS, 3, 0x03, 4), (NS, 5, 0x10, 1)],
+            );
+            let metadata =
+                manifest::read(&manifest).unwrap_or_else(|error| panic!("utf8={utf8}: {error:#}"));
+            assert_eq!(metadata.package, name);
+            assert_eq!(metadata.version_name.as_deref(), Some(version.as_str()));
+        }
+    }
+
+    #[test]
+    fn a_version_code_written_as_text_or_a_reference_is_handled() {
+        let mut strings = MANIFEST_STRINGS.to_vec();
+        strings[4] = "456";
+        let as_text = manifest_with(
+            string_pool(&strings, false),
+            &[],
+            &[(u32::MAX, 1, 0x03, 2), (NS, 5, 0x03, 4)],
+        );
+        assert_eq!(manifest::read(&as_text).unwrap().version_code, Some(456));
+        // A reference into the resources table cannot be resolved from the
+        // manifest alone, so the version stays unknown rather than wrong.
+        let as_reference = manifest_with(
+            string_pool(&strings, false),
+            &[],
+            &[(u32::MAX, 1, 0x03, 2), (NS, 5, 0x01, 0x7f0a_0001)],
+        );
+        assert_eq!(manifest::read(&as_reference).unwrap().version_code, None);
+    }
+
+    /// Any byte of the manifest may be damaged; the reader answers with an
+    /// error or a value, never with a panic that would take the window down.
+    #[test]
+    fn a_damaged_manifest_never_panics() {
+        let manifest = manifest_with(
+            string_pool(&MANIFEST_STRINGS, false),
+            &aapt_preamble(),
+            &[(u32::MAX, 1, 0x03, 2), (NS, 3, 0x03, 4), (NS, 5, 0x10, 123)],
+        );
+        for index in 0..manifest.len() {
+            for value in [0x00, 0x7f, 0x80, 0xff] {
+                let mut damaged = manifest.clone();
+                damaged[index] = value;
+                let _ = manifest::read(&damaged);
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_that_is_not_an_apk_says_why() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let folder = std::env::temp_dir().join(format!("ez6-apk-{}-{stamp}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let renamed = folder.join("sample.zip");
+        std::fs::write(&renamed, sample_apk()).unwrap();
+        let empty = folder.join("empty.apk");
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        zip.start_file("classes.dex", SimpleFileOptions::default())
+            .unwrap();
+        std::fs::write(&empty, zip.finish().unwrap().into_inner()).unwrap();
+
+        let not_apk = Apk::from_path(renamed);
+        let no_manifest = Apk::from_path(empty);
+        std::fs::remove_dir_all(&folder).unwrap();
+
+        assert!(not_apk.metadata.is_err());
+        let error = no_manifest.metadata.as_ref().err().unwrap();
+        assert!(error.contains("AndroidManifest.xml"), "{error}");
+        let report = PackageReport::compare(std::slice::from_ref(&no_manifest), BTreeMap::new());
+        assert_eq!(report.status(&no_manifest), Installed::Unknown);
+    }
+
     #[test]
     fn manifest_requires_a_valid_android_package_name() {
         for package in ["android", "com.Example_2.sample"] {

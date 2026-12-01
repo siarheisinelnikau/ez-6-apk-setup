@@ -537,18 +537,47 @@ mod tests {
         reason = "a test reports a problem by panicking, and unwrap is the shortest way to say which assertion failed"
     )]
     use super::*;
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
 
     struct TestDevice {
         removed: Cell<bool>,
         pulls: Cell<usize>,
         deny_backup: bool,
         wrong_checksum: bool,
+        /// What `adb devices` reports; the batch must only touch "fixture".
+        attached: RefCell<Device>,
+        /// The installed versionCode of the sample package.
+        version: Cell<u64>,
+        /// What `pm uninstall` answers.
+        uninstall_answer: &'static str,
+        /// What `pm list packages <name>` answers after the uninstall.
+        listed_after_removal: &'static str,
+        uninstalls: Cell<usize>,
+        /// Whether the batch is expected to have copied both APK files before
+        /// it uninstalls anything.
+        backup_expected: bool,
+    }
+
+    impl Default for TestDevice {
+        fn default() -> Self {
+            Self {
+                removed: Cell::new(false),
+                pulls: Cell::new(0),
+                deny_backup: false,
+                wrong_checksum: false,
+                attached: RefCell::new(Device::Ready("fixture".to_owned())),
+                version: Cell::new(123),
+                uninstall_answer: "Success",
+                listed_after_removal: "",
+                uninstalls: Cell::new(0),
+                backup_expected: true,
+            }
+        }
     }
 
     impl PackageDevice for TestDevice {
         fn device(&self, _: &mut impl FnMut(String)) -> Result<Device> {
-            Ok(Device::Ready("fixture".to_owned()))
+            Ok(self.attached.borrow().clone())
         }
 
         fn checked_command(
@@ -563,10 +592,10 @@ mod tests {
                     if self.removed.get() {
                         Ok(String::new())
                     } else {
-                        Ok(
-                            "package:/data/app/example/base.apk=com.example.sample versionCode:123"
-                                .to_owned(),
-                        )
+                        Ok(format!(
+                            "package:/data/app/example/base.apk=com.example.sample versionCode:{}",
+                            self.version.get()
+                        ))
                     }
                 }
                 ["-s", "fixture", "shell", "pm", "path", "--user", "10", "com.example.sample"] => {
@@ -589,16 +618,15 @@ mod tests {
                 }
                 ["-s", "fixture", "shell", "pm", "uninstall", "--user", "10", "--versionCode", "123", "com.example.sample"] =>
                 {
-                    if !self.deny_backup {
+                    if !self.deny_backup && self.backup_expected {
                         assert_eq!(self.pulls.get(), 2, "Both APK files must be copied first");
                     }
-                    self.removed.set(true);
-                    Ok("Success".to_owned())
+                    self.uninstalls.set(self.uninstalls.get() + 1);
+                    self.removed.set(self.uninstall_answer == "Success");
+                    Ok(self.uninstall_answer.to_owned())
                 }
-                ["-s", "fixture", "shell", "pm", "list", "packages", "--user", "10", "com.example.sample"]
-                    if self.removed.get() =>
-                {
-                    Ok(String::new())
+                ["-s", "fixture", "shell", "pm", "list", "packages", "--user", "10", "com.example.sample"] => {
+                    Ok(self.listed_after_removal.to_owned())
                 }
                 _ => panic!("Unexpected command {args:?}"),
             }
@@ -616,10 +644,9 @@ mod tests {
     #[test]
     fn failed_backup_blocks_uninstall_until_the_user_explicitly_omits_backup() {
         let device = TestDevice {
-            removed: Cell::new(false),
-            pulls: Cell::new(0),
             deny_backup: true,
             wrong_checksum: false,
+            ..TestDevice::default()
         };
         let data = inventory(&device, "fixture", &mut |_| {}).unwrap();
         let root = test_backup_root("failure");
@@ -657,10 +684,9 @@ mod tests {
     #[test]
     fn backup_keeps_base_and_split_apks_before_verified_removal() {
         let device = TestDevice {
-            removed: Cell::new(false),
-            pulls: Cell::new(0),
             deny_backup: false,
             wrong_checksum: false,
+            ..TestDevice::default()
         };
         let data = inventory(&device, "fixture", &mut |_| {}).unwrap();
         let root = test_backup_root("success");
@@ -691,10 +717,9 @@ mod tests {
     #[test]
     fn a_valid_apk_with_the_wrong_checksum_blocks_removal_and_cleans_the_batch() {
         let device = TestDevice {
-            removed: Cell::new(false),
-            pulls: Cell::new(0),
             deny_backup: false,
             wrong_checksum: true,
+            ..TestDevice::default()
         };
         let data = inventory(&device, "fixture", &mut |_| {}).unwrap();
         let root = test_backup_root("wrong-checksum");
@@ -716,10 +741,9 @@ mod tests {
     #[test]
     fn cancelling_after_a_copy_cleans_the_batch_without_removing_the_app() {
         let device = TestDevice {
-            removed: Cell::new(false),
-            pulls: Cell::new(0),
             deny_backup: false,
             wrong_checksum: false,
+            ..TestDevice::default()
         };
         let data = inventory(&device, "fixture", &mut |_| {}).unwrap();
         let root = test_backup_root("cancelled");
@@ -742,6 +766,136 @@ mod tests {
         assert!(!device.removed.get());
         assert!(fs::read_dir(&root).unwrap().next().is_none());
         fs::remove_dir(root).unwrap();
+    }
+
+    /// A batch without backups, run against `device` for the list read
+    /// before anything about it changed.
+    fn remove_without_backup(device: &TestDevice, before: impl FnOnce(&TestDevice)) -> Batch {
+        let data = inventory(device, "fixture", &mut |_| {}).unwrap();
+        before(device);
+        run_batch(
+            device,
+            &data.target,
+            &data.packages,
+            None,
+            &AtomicBool::new(false),
+            |_, _, _| {},
+            |_| {},
+        )
+    }
+
+    /// The list was read from one head unit; whatever is plugged in when the
+    /// batch starts has to be that one, alone, or nothing is removed.
+    #[test]
+    fn another_device_than_the_one_listed_removes_nothing() {
+        for attached in [
+            Device::Ready("other".to_owned()),
+            Device::Multiple,
+            Device::Offline,
+            Device::Disconnected,
+        ] {
+            let device = TestDevice {
+                backup_expected: false,
+                ..TestDevice::default()
+            };
+            let batch = remove_without_backup(&device, |device| {
+                *device.attached.borrow_mut() = attached.clone();
+            });
+            assert_eq!(device.uninstalls.get(), 0, "{attached:?}");
+            assert_eq!(batch.removed, 0);
+            assert!(
+                batch
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("no longer the only authorized device")),
+                "{attached:?}: {:?}",
+                batch.error
+            );
+        }
+    }
+
+    /// The backup was taken from the head unit that was listed; if another one
+    /// is plugged in before the removal, the removal does not happen.
+    #[test]
+    fn a_device_swapped_after_the_backup_removes_nothing() {
+        let device = TestDevice::default();
+        let data = inventory(&device, "fixture", &mut |_| {}).unwrap();
+        let root = test_backup_root("swapped");
+        let batch = run_batch(
+            &device,
+            &data.target,
+            &data.packages,
+            Some(&root),
+            &AtomicBool::new(false),
+            |_, _, _| {},
+            |line| {
+                if line.starts_with("< APK backups verified") {
+                    *device.attached.borrow_mut() = Device::Ready("other".to_owned());
+                }
+            },
+        );
+        assert_eq!(device.uninstalls.get(), 0);
+        assert_eq!(batch.removed, 0);
+        assert!(batch.error.is_some());
+        let completed = batch.backup.unwrap();
+        fs::remove_dir_all(completed).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn a_package_updated_since_it_was_listed_is_not_removed() {
+        let device = TestDevice {
+            backup_expected: false,
+            ..TestDevice::default()
+        };
+        let batch = remove_without_backup(&device, |device| device.version.set(124));
+        assert_eq!(device.uninstalls.get(), 0);
+        assert!(
+            batch
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("selected packages changed")),
+            "{:?}",
+            batch.error
+        );
+    }
+
+    #[test]
+    fn a_removal_counts_only_once_android_confirms_it() {
+        let refused = TestDevice {
+            backup_expected: false,
+            uninstall_answer: "Failure [DELETE_FAILED_INTERNAL_ERROR]",
+            ..TestDevice::default()
+        };
+        let batch = remove_without_backup(&refused, |_| {});
+        assert_eq!(batch.removed, 0);
+        assert!(batch
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("did not confirm removal")));
+
+        let still_listed = TestDevice {
+            backup_expected: false,
+            listed_after_removal: "package:com.example.sample",
+            ..TestDevice::default()
+        };
+        let batch = remove_without_backup(&still_listed, |_| {});
+        assert_eq!(batch.removed, 0);
+        assert!(batch
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("Could not verify removal")));
+
+        // A package whose name only starts with the removed one is another
+        // application, not a sign that the removal failed.
+        let neighbour = TestDevice {
+            backup_expected: false,
+            listed_after_removal: "package:com.example.sample.plugin",
+            ..TestDevice::default()
+        };
+        let batch = remove_without_backup(&neighbour, |_| {});
+        assert_eq!(batch.removed, 1, "{:?}", batch.error);
+        assert!(batch.error.is_none());
     }
 
     #[test]
