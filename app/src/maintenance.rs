@@ -91,6 +91,12 @@ impl StepKind {
                 "The installer helper is verified.",
                 "Компонент установки проверен.",
             )),
+            // Nothing approves the files in a live run; the version check
+            // decided which ones need installing.
+            (Self::Transfer, Outcome::Pending) => Some((
+                "Waiting to transfer the APKs that need installing.",
+                "Готовим к передаче APK, которые нужно установить.",
+            )),
             _ => None,
         }
     }
@@ -339,21 +345,40 @@ impl Progress {
         self.current().map(|i| STEPS[i].kind)
     }
 
-    /// Steps the run does not have to do anything about any more: completed,
-    /// already in place, skipped, and the firmware stages the live workflow
-    /// stepped over because it does not need them.
-    pub fn completed(self) -> usize {
-        self.outcomes
-            .iter()
-            .enumerate()
-            .filter(|(step, outcome)| {
-                outcome.succeeded() || (**outcome == Outcome::Unavailable && *step < self.index)
-            })
-            .count()
+    /// The steps this run lists, in order: every step of the demo, and of a
+    /// live run the ones it can do. The firmware stages a live run never
+    /// performs are not shown as four rows that can only ever read
+    /// "Unavailable".
+    pub fn shown(self) -> Vec<usize> {
+        (0..STEPS.len())
+            .filter(|&step| self.outcomes[step] != Outcome::Unavailable)
+            .collect()
     }
 
+    /// The number a step is listed under, counting only the shown steps.
+    pub fn number(self, step: usize) -> usize {
+        self.shown()
+            .iter()
+            .position(|&shown| shown == step)
+            .map_or(step + 1, |position| position + 1)
+    }
+
+    /// How far along the shown steps the run is.
     pub fn fraction(self) -> f32 {
-        self.completed() as f32 / STEPS.len() as f32
+        let shown = self.shown();
+        let done = shown
+            .iter()
+            .filter(|&&step| self.outcomes[step].succeeded())
+            .count();
+        done as f32 / shown.len().max(1) as f32
+    }
+
+    /// How many of the shown steps are done, for "Completed n/m".
+    pub fn shown_completed(self) -> usize {
+        self.shown()
+            .into_iter()
+            .filter(|&step| self.outcomes[step].succeeded())
+            .count()
     }
 
     pub fn sync_vin(&mut self, ready: bool) -> bool {
@@ -524,7 +549,7 @@ mod tests {
         let mut progress = Progress::default();
         for index in 0..STEPS.len() {
             assert_eq!(progress.current(), Some(index));
-            assert_eq!(progress.completed(), index);
+            assert_eq!(progress.shown_completed(), index);
             assert!(!progress.advance());
             assert!(progress.mark(Outcome::Failure));
             assert!(!progress.advance());
@@ -535,7 +560,7 @@ mod tests {
                 assert!(progress.advance());
             }
             assert!(progress.mark(Outcome::Success));
-            assert_eq!(progress.completed(), index + 1);
+            assert_eq!(progress.shown_completed(), index + 1);
             assert!(progress.advance());
         }
         assert_eq!(progress.current(), None);
@@ -661,7 +686,7 @@ mod tests {
         assert!(progress.mark(Outcome::Failure));
         assert!(progress.show_summary());
         assert_eq!(progress.current(), Some(SUMMARY));
-        assert!(progress.completed() < STEPS.len());
+        assert!(progress.shown_completed() < progress.shown().len());
         progress.reset_files();
         assert_eq!(progress.current(), Some(APK_READ));
         assert_eq!(progress.status(INVENTORY), Outcome::Pending);
@@ -672,7 +697,7 @@ mod tests {
         let mut progress = Progress::live();
         // The firmware stages are not needed, but they are still ahead of the
         // run, so they do not count as completed yet.
-        assert_eq!(progress.completed(), 0);
+        assert_eq!(progress.shown_completed(), 0);
         progress.sync_vin(true);
         while progress.current() != Some(INVENTORY) {
             assert!(progress.mark(Outcome::Success));
@@ -713,7 +738,9 @@ mod tests {
         assert_eq!(progress.current(), None);
         // The four firmware stages were stepped over as not needed, so the
         // run finishes with every stage accounted for.
-        assert_eq!(progress.completed(), STEPS.len());
+        assert_eq!(progress.shown_completed(), progress.shown().len());
+        // The four firmware stages a live run never performs are not listed.
+        assert_eq!(progress.shown().len(), STEPS.len() - 4);
         assert_eq!(progress.fraction(), 1.);
     }
 

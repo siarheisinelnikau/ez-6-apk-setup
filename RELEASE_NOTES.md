@@ -1,5 +1,7 @@
 ## Unreleased
 
+- A live run lists only the thirteen steps it performs: the head unit restart, the reconnection, the installer API check and the approval check, which only the demo rehearses, are no longer shown as four rows that can only ever read "Unavailable". Steps are numbered and counted among those shown, and the transfer step no longer speaks of "approved" files nothing approved.
+
 - The developer harnesses `--screenshot` and `--render-diagnostics` are no longer part of the release EXE; they are built with `--features dev-tools`.
 
 - The **Enter code** dialog is gone: the code typed or pasted into it was only drawn back and cleared when the dialog closed. The calculated codes on the home card, which a click copies, are what the engineering menu needs; the code length stays in Preferences.

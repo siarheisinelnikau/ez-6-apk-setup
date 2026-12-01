@@ -77,8 +77,8 @@ impl Draw<'_> {
             &format!(
                 "{} {}/{}",
                 self.t("Completed", "Пройдено"),
-                progress.completed(),
-                STEPS.len()
+                progress.shown_completed(),
+                progress.shown().len()
             ),
             13,
             true,
@@ -88,11 +88,14 @@ impl Draw<'_> {
         self.progress(A::new(x, y + 83., width, 5.), motion.completion);
 
         let index = inspected.or(progress.current()).unwrap_or(STEPS.len() - 1);
-        let start = index / PROGRESS_ROWS * PROGRESS_ROWS;
-        for (step_index, step) in STEPS.iter().enumerate().skip(start).take(PROGRESS_ROWS) {
+        let shown = progress.shown();
+        let position = shown.iter().position(|&step| step == index).unwrap_or(0);
+        let start = position / PROGRESS_ROWS * PROGRESS_ROWS;
+        for (row_index, &step_index) in shown.iter().enumerate().skip(start).take(PROGRESS_ROWS) {
+            let step = &STEPS[step_index];
             let row = A::new(
                 x,
-                y + 107. + (step_index - start) as f32 * 53.,
+                y + 107. + (row_index - start) as f32 * 53.,
                 STEP_LIST_WIDTH,
                 47.,
             );
@@ -118,7 +121,7 @@ impl Draw<'_> {
             self.surround(row.inset(2., 2.), 7., action);
             let badge = A::new(row.x + 10., row.y + 11., 24., 24.);
             self.canvas.panel(badge, 6., blend(tone, fill, 52), None);
-            self.text(badge, &(step_index + 1).to_string(), 12, true, tone, Center);
+            self.text(badge, &(row_index + 1).to_string(), 12, true, tone, Center);
             self.text(
                 A::new(row.x + 44., row.y + 4., row.w - 53., 19.),
                 self.t(step.name.0, step.name.1),
@@ -138,8 +141,8 @@ impl Draw<'_> {
             self.hit(action, row);
         }
 
-        if STEPS.len() > PROGRESS_ROWS {
-            let back = start.saturating_sub(PROGRESS_ROWS);
+        if shown.len() > PROGRESS_ROWS {
+            let back = shown[start.saturating_sub(PROGRESS_ROWS)];
             let forward = start + PROGRESS_ROWS;
             self.button(
                 A::new(x, y + 427., 36., 31.),
@@ -151,10 +154,10 @@ impl Draw<'_> {
             );
             self.button(
                 A::new(x + STEP_LIST_WIDTH - 36., y + 427., 36., 31.),
-                Action::ProgressInspect(forward.min(STEPS.len() - 1)),
+                Action::ProgressInspect(shown[forward.min(shown.len() - 1)]),
                 "→",
                 false,
-                forward < STEPS.len(),
+                forward < shown.len(),
                 14,
             );
             self.text(
@@ -162,7 +165,7 @@ impl Draw<'_> {
                 &format!(
                     "{} / {}",
                     start / PROGRESS_ROWS + 1,
-                    STEPS.len().div_ceil(PROGRESS_ROWS)
+                    shown.len().div_ceil(PROGRESS_ROWS)
                 ),
                 12,
                 false,
@@ -281,8 +284,10 @@ impl Draw<'_> {
                 ),
                 p.accent,
             ),
-            Outcome::Pending if selected_current && installing => (step.pending, p.accent),
-            Outcome::Pending => (step.pending, p.muted),
+            Outcome::Pending if selected_current && installing => {
+                (live.unwrap_or(step.pending), p.accent)
+            }
+            Outcome::Pending => (live.unwrap_or(step.pending), p.muted),
             Outcome::Success | Outcome::AlreadyPresent if live.is_some() => {
                 (live.unwrap_or(step.success), p.good)
             }
@@ -747,8 +752,8 @@ impl Draw<'_> {
             let meta = format!(
                 "{mode}{} {}/{} · {status}",
                 self.t("Step", "Этап"),
-                index + 1,
-                STEPS.len()
+                progress.number(index),
+                progress.shown().len()
             );
             self.text(
                 A::new(42., CURRENT_CARD.y + 7., text_width, 18.),
