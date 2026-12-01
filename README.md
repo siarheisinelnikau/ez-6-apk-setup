@@ -97,13 +97,29 @@ Failure [INSTALL_FAILED_INTERNAL_ERROR]
 adb shell ls -l /data/local/tmp/InstallHelper.dex
 ```
 
-Чтобы пересобрать встроенный файл, запустите `scripts/build-helper.ps1` с JDK и Android SDK с Build-Tools. Для ручной сборки передайте `d8` все классы, включая обработчик результата сессии:
+Чтобы пересобрать встроенный файл, запустите `scripts/build-helper.ps1`: он соберёт `docs/InstallHelper.java` и сам запишет результат в `app/Assets/helper/InstallHelper.dex`. Нужны JDK и Android SDK с Build-Tools и хотя бы одним `platforms\android-NN` — для компиляции требуется `android.jar`. SDK скрипт находит сам, версии можно указать явно:
 
 ```powershell
-.\scripts\build-helper.ps1
-javac --release 8 -cp android.jar -d classes docs\InstallHelper.java
-d8 --release --lib android.jar --min-api 29 --output dex classes\InstallHelper.class 'classes\InstallHelper$SessionResult.class'
-adb push dex\classes.dex /data/local/tmp/InstallHelper.dex
+./scripts/build-helper.ps1
+./scripts/build-helper.ps1 -BuildTools 35.0.0 -Platform android-35
+```
+
+Ручная сборка делает то же самое. `d8` лежит в `build-tools\<версия>` и в PATH его обычно нет, а параметр `--output` принимает уже созданный каталог. Передать нужно все скомпилированные классы — и `InstallHelper$SessionResult.class`, и анонимные `InstallHelper$1.class`:
+
+```powershell
+$sdk = 'C:\Android\Sdk'; $jar = "$sdk\platforms\android-35\android.jar"
+javac --release 8 -Xlint:-options -cp $jar -d classes docs\InstallHelper.java
+New-Item -ItemType Directory dex | Out-Null
+& "$sdk\build-tools\35.0.0\d8.bat" --release --lib $jar --min-api 29 --output dex (Get-ChildItem classes -Filter *.class -Recurse).FullName
+Copy-Item dex\classes.dex app\Assets\helper\InstallHelper.dex
+```
+
+Встроенный dex собран Build-Tools 35.0.0. Более новый `d8` даёт эквивалентный, но не побайтово одинаковый файл — сверять пересборку с тем, что лежит в репозитории, стоит с `-BuildTools 35.0.0`.
+
+Загружать dex на ГУ руками нужно только чтобы проверить его на прошивке до сборки в EXE:
+
+```powershell
+adb push app\Assets\helper\InstallHelper.dex /data/local/tmp/InstallHelper.dex
 adb shell chmod 644 /data/local/tmp/InstallHelper.dex
 ```
 
@@ -204,16 +220,22 @@ adb logcat -d -v time | Select-String -Pattern 'Integrity check passed|PACKAGE_A
 В демо можно пройти анимированные этапы подготовки, перезапуска, повторного подключения, передачи APK, установки и проверки результата. Этапы перезапуска и повторного подключения отражают первую установку нового пакета: после перезагрузки ГУ USB возвращается в режим Host, и связь восстанавливают заново. Для каждого этапа можно посмотреть успех, ошибку и повтор. Демо использует примерные данные.
 
 ```powershell
-.\EZ6APKSetup-v0.2.0.exe --demo ru graphite
+.\EZ6APKSetup-vВЕРСИЯ.exe --demo ru graphite
 ```
 
 Если нужно пройти настоящие этапы установки, но ГУ под рукой нет, можно запустить утилиту с эмулятором ГУ. Отвечает он на команды установки: авторизация оболочки, проверка и передача помощника, передача APK, установка и повторная сверка версий. Остальные команды (например, удаление приложений) эмулятор не знает и честно сообщает об этом в журнале.
 
 ```powershell
-.\EZ6APKSetup-v0.2.0.exe --emulated-head-unit
+.\EZ6APKSetup-vВЕРСИЯ.exe --emulated-head-unit
 ```
 
 Кнопка **Копировать** сохраняет содержимое журнала в буфер обмена. Очистка журнала требует подтверждения.
+
+## Обновления программы
+
+Приложение само проверяет репозиторий сборки и предлагает установить только тот релиз, чья подпись сходится с ключом автора, встроенным в EXE: контрольная сумма SHA-256 сама по себе подтверждает лишь то, что загрузка не повреждена. Релиз без подписи или подписанный другим ключом не предлагается, а причина видна в журнале строкой `Update check: …`.
+
+Если на GitHub релиз есть, а обновления не приходят, значит сборка сделана без `MAZDA_EZ6_UPDATE_KEY` (в интерфейсте источник обновлений помечен как ненастроенный) либо опубликованный релиз не подписан. До тех пор EXE можно скачать со страницы релизов и запускать вместо текущего: параметры и журнал лежат в `%LOCALAPPDATA%\MazdaEZ6Installer\` и при переносе сохраняются.
 
 ## Сборка и релизы
 

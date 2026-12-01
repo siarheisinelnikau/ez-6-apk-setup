@@ -1,4 +1,4 @@
-## Unreleased
+## 0.3.0
 
 - A live run lists only the thirteen steps it performs: the head unit restart, the reconnection, the installer API check and the approval check, which only the demo rehearses, are no longer shown as four rows that can only ever read "Unavailable". Steps are numbered and counted among those shown, and the transfer step no longer speaks of "approved" files nothing approved.
 
@@ -19,6 +19,8 @@
 - **Any** code length offers the twelve-character code when a model prefix is set, and the eight-character one without it.
 - A short custom password is masked in the log only where it stands as a word, so a password of `1` no longer turns every `1` in the log into `*****`.
 - `scripts/prepare-adb.ps1` runs in Windows PowerShell 5.1 and prints the checksum it found on a mismatch; `scripts/build-helper.ps1` picks the newest Build-Tools by version, not by name. Pull requests to `main` run the format, lint and test checks.
+- `scripts/build-helper.ps1` takes a Build-Tools or platform version (`-BuildTools 35.0.0`) as readily as a directory, and names the toolchain that wrote the dex: the bundled file comes from Build-Tools 35.0.0, and a newer `d8` builds an equivalent file of a different size. The manual build quoted in both READMEs now runs as written, and says what the script really needs and where its result lands.
+- `build.rs` rebuilds the executable when `MAZDA_EZ6_RELEASE_REPOSITORY` changes, as it already did for `MAZDA_EZ6_UPDATE_KEY`; changing it had been keeping the repository baked into the old EXE. Dependabot proposes crate upgrades next to the pinned actions, and the README says in plain terms what an update needs to be offered at all.
 
 ## 0.2.0
 

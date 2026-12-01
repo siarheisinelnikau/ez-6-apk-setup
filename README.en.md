@@ -97,13 +97,29 @@ The utility is already on the head unit. Check it:
 adb shell ls -l /data/local/tmp/InstallHelper.dex
 ```
 
-To rebuild the bundled file, run `scripts/build-helper.ps1` with a JDK and an Android SDK with Build-Tools. The build passes every compiled class to `d8`, including the session callback:
+To rebuild the bundled file, run `scripts/build-helper.ps1`: it compiles `docs/InstallHelper.java` and writes the result straight to `app/Assets/helper/InstallHelper.dex`. A JDK and an Android SDK with Build-Tools and at least one `platforms\android-NN` are required — compiling needs `android.jar`. The script finds the SDK itself; the versions can be named explicitly:
 
 ```powershell
-.\scripts\build-helper.ps1
-javac --release 8 -cp android.jar -d classes docs\InstallHelper.java
-d8 --release --lib android.jar --min-api 29 --output dex classes\InstallHelper.class 'classes\InstallHelper$SessionResult.class'
-adb push dex\classes.dex /data/local/tmp/InstallHelper.dex
+./scripts/build-helper.ps1
+./scripts/build-helper.ps1 -BuildTools 35.0.0 -Platform android-35
+```
+
+A manual build does the same thing by hand. `d8` lives in `build-tools\<version>` and is usually not on `PATH`, and `--output` takes a directory that already exists. Every compiled class has to be passed — `InstallHelper$SessionResult.class` and the anonymous `InstallHelper$1.class` included:
+
+```powershell
+$sdk = 'C:\Android\Sdk'; $jar = "$sdk\platforms\android-35\android.jar"
+javac --release 8 -Xlint:-options -cp $jar -d classes docs\InstallHelper.java
+New-Item -ItemType Directory dex | Out-Null
+& "$sdk\build-tools\35.0.0\d8.bat" --release --lib $jar --min-api 29 --output dex (Get-ChildItem classes -Filter *.class -Recurse).FullName
+Copy-Item dex\classes.dex app\Assets\helper\InstallHelper.dex
+```
+
+The bundled dex was built with Build-Tools 35.0.0. A newer `d8` produces an equivalent file that is not byte-identical, so compare a rebuild against what the repository holds with `-BuildTools 35.0.0`.
+
+Uploading the dex to the head unit by hand is only needed to test it on the firmware before it is built into the EXE:
+
+```powershell
+adb push app\Assets\helper\InstallHelper.dex /data/local/tmp/InstallHelper.dex
 adb shell chmod 644 /data/local/tmp/InstallHelper.dex
 ```
 
@@ -204,18 +220,24 @@ The shell password is stored as plain text in `%LOCALAPPDATA%\MazdaEZ6Installer\
 The demo animates preparation, restart, reconnection, APK transfer, installation, and verification. The restart and reconnection steps mirror the first installation of a new package: after the head unit reboots, USB returns to Host mode and the connection is restored. Each step can show a success, a failure, or a retry using sample data.
 
 ```powershell
-.\EZ6APKSetup-v0.2.0.exe --demo en graphite
+.\EZ6APKSetup-vVERSION.exe --demo en graphite
 ```
 
 To walk the real installation steps without a head unit, start the installer against an emulated one. It answers the commands of the installation workflow — shell authorization, checking and uploading the installer helper, transferring an APK, installing it, and reading the versions back — and reports the commands it was never taught, such as removing applications, in the command log.
 
 ```powershell
-.\EZ6APKSetup-v0.2.0.exe --emulated-head-unit
+.\EZ6APKSetup-vVERSION.exe --emulated-head-unit
 ```
 
 ![Maintenance steps and command log](docs/screenshots/progress.png)
 
 **Copy** sends the contents of the command log to the clipboard. Clearing the log requires confirmation.
+
+## Program updates
+
+The application checks the repository that built it and offers only a release whose signature verifies against the publisher's key built into the EXE: the SHA-256 checksum on its own only proves that a download arrived intact. A release with no signature, or one signed by another key, is not offered, and the reason reaches the command log as an `Update check: …` line.
+
+When GitHub lists a release and no update is offered, the executable was built without `MAZDA_EZ6_UPDATE_KEY` — the interface then reports the update source as unconfigured — or the published release was never signed. Until that is fixed, download the EXE from the release page and run it in place of the current one: settings and the command log live in `%LOCALAPPDATA%\MazdaEZ6Installer\` and survive the swap.
 
 ## Build and release
 
