@@ -869,6 +869,17 @@ fn capture_file() -> Result<fs::File> {
         .open(temp_path("adb-output"))?)
 }
 
+/// A device the adb server reaches over the network rather than the cable:
+/// `adb connect` targets (`host:port`), wireless debugging found over mDNS
+/// (`adb-…._adb-tls-connect._tcp`), and the Android emulators on this PC.
+/// The head unit is only ever plugged in, and the adb server is shared with
+/// every other tool on the PC, so a device it can reach any other way is
+/// somebody else's — and would otherwise be handed the shell password, the
+/// helper and the APKs, or make the one plugged in look ambiguous.
+fn reached_over_network(serial: &str) -> bool {
+    serial.contains(':') || serial.contains("._adb") || serial.starts_with("emulator-")
+}
+
 fn select_device(output: &str) -> Result<Device> {
     let mut lines = output.lines();
     lines
@@ -884,7 +895,7 @@ fn select_device(output: &str) -> Result<Device> {
         else {
             continue;
         };
-        if serial.ends_with(':') || serial == "*" {
+        if serial.ends_with(':') || serial == "*" || reached_over_network(serial) {
             continue;
         }
         let mut fields = rest.split_whitespace();
@@ -1155,6 +1166,18 @@ mod tests {
         );
         assert_eq!(scan("(no serial number) device"), Device::Offline);
         assert_eq!(scan(""), Device::Disconnected);
+        // Only the cable counts: whatever else the shared adb server reaches
+        // is neither the head unit nor a reason to call it ambiguous.
+        assert_eq!(
+            scan(
+                "192.168.1.20:5555 device product:x model:Pixel\n\
+                 adb-1A2B3C-xyz._adb-tls-connect._tcp device\n\
+                 emulator-5554 device\n\
+                 ez6 device product:j90a"
+            ),
+            Device::Ready("ez6".to_owned())
+        );
+        assert_eq!(scan("[::1]:5555 device"), Device::Disconnected);
         assert!(select_device("error: could not start server").is_err());
     }
 
