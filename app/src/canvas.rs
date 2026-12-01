@@ -2,10 +2,9 @@
 //! Desktop Radio project (GPLv3) and trimmed to what the installer needs.
 
 use anyhow::{bail, ensure, Result};
-use std::{
-    collections::HashMap, ffi::c_void, os::windows::ffi::OsStrExt, path::Path, ptr::null_mut,
-    result::Result::Ok,
-};
+use std::{collections::HashMap, ffi::c_void, ptr::null_mut, result::Result::Ok};
+#[cfg(feature = "dev-tools")]
+use std::{os::windows::ffi::OsStrExt, path::Path};
 use windows_sys::Win32::{
     Graphics::{Gdi::*, GdiPlus::*},
     System::LibraryLoader::GetModuleHandleW,
@@ -268,6 +267,9 @@ impl Surface {
         }
     }
 
+    /// Writes the surface to a PNG, for `--screenshot` (the `dev-tools`
+    /// feature).
+    #[cfg(feature = "dev-tools")]
     pub fn save_png(&self, path: &Path) -> Result<()> {
         const PIXEL_FORMAT_32BPP_RGB: i32 = 0x22009;
         const PNG_ENCODER: windows_sys::core::GUID =

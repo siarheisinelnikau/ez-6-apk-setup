@@ -52,11 +52,15 @@ use crate::{
 
 use clipboard::{escape_log_field, stamp, write_clipboard_text};
 use mode::{Launch, Mode};
-use screenshots::{preview, screenshot};
+use screenshots::preview;
+#[cfg(feature = "dev-tools")]
+use screenshots::screenshot;
 use startup::{animations_enabled, pick_apks};
+#[cfg(feature = "dev-tools")]
+use state::RenderStats;
 use state::{
     AdbCheck, Animation, ClipboardWrite, Dialog, Events, Maintenance, Motion, PackageRequest,
-    PendingLogCopy, RenderDiagnostic, RenderStats, StartupReveal,
+    PendingLogCopy, RenderDiagnostic, StartupReveal,
 };
 
 mod actions;

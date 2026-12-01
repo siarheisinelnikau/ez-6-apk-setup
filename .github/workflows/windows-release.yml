@@ -44,6 +44,11 @@ jobs:
         run: cargo fmt --manifest-path app/Cargo.toml --check
       - name: Lints
         run: cargo clippy --manifest-path app/Cargo.toml --all-targets --locked -- -D warnings
+      - name: Lints of the developer harnesses
+        # Left out of the release, still held to the same lints so they do
+        # not rot unseen. A step of its own: in a multi-line pwsh step only
+        # the last command's exit code fails the step.
+        run: cargo clippy --manifest-path app/Cargo.toml --all-targets --locked --features dev-tools -- -D warnings
       - name: Test
         run: cargo test --manifest-path app/Cargo.toml --locked
       - name: Build

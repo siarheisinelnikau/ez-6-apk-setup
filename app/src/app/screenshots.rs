@@ -298,6 +298,7 @@ pub(super) fn demo_case(screen: &str) -> Result<Progress> {
     Ok(progress)
 }
 
+#[cfg(feature = "dev-tools")]
 pub(super) fn screenshot(
     path: &std::path::Path,
     screen: &str,

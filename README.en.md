@@ -227,6 +227,8 @@ cargo test --manifest-path app/Cargo.toml --locked
 cargo build --manifest-path app/Cargo.toml --release --locked
 ```
 
+The developer harnesses — `--screenshot <png> <screen>` and `--render-diagnostics <json>` — are left out of the release and are built with `--features dev-tools`.
+
 GitHub Actions runs the tests and builds `EZ6APKSetup-vVERSION.exe` with a SHA-256 checksum. A tag matching the version in `Cargo.toml` creates a draft release. The updater uses the repository that built the executable. Set the Actions variable `MAZDA_EZ6_RELEASE_REPOSITORY` to override it, or set the same environment variable at build time for a local build. Use `owner/repository` format.
 
 For private releases, launch the application with `MAZDA_EZ6_RELEASE_TOKEN` in its process environment. Use a fine-grained GitHub token restricted to the release repository with read-only **Contents** permission. The token is read at runtime. Public release repositories support anonymous checks and downloads.
