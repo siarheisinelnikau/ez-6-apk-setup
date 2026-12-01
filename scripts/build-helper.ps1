@@ -20,6 +20,15 @@ if (-not $Sdk -or -not (Test-Path -LiteralPath $Sdk -PathType Container)) {
     throw 'No Android SDK found. Pass -Sdk <path>.'
 }
 
+# -BuildTools and -Platform take a version ('35.0.0', 'android-35') as readily
+# as a directory, so the README can quote a command that fits on one line.
+if ($BuildTools -and $BuildTools -notmatch '[\\/]') {
+    $BuildTools = Join-Path (Join-Path $Sdk 'build-tools') $BuildTools
+}
+if ($Platform -and $Platform -notmatch '[\\/]') {
+    $Platform = Join-Path (Join-Path $Sdk 'platforms') $Platform
+}
+
 if (-not $BuildTools) {
     # Newest version first, and a release ahead of its own release candidates.
     # Sorting the names as text would put 9.0.0 above 35.0.0 and 35.0.0-rc1
@@ -65,7 +74,14 @@ try {
     $built = Join-Path $dex 'classes.dex'
     if (-not (Test-Path -LiteralPath $built -PathType Leaf)) { throw 'd8 produced no classes.dex' }
     Copy-Item -LiteralPath $built -Destination $destination -Force
-    Write-Output ("Installed {0} ({1} bytes)" -f $destination, (Get-Item -LiteralPath $destination).Length)
+    # The bytes of a dex belong to the toolchain that made them, so a rebuild
+    # that differs from the committed file can be read without guessing which
+    # d8 wrote it.
+    Write-Output ('Built {0} ({1} bytes) with d8 from build-tools {2} and platform {3}' -f `
+        $destination,
+        (Get-Item -LiteralPath $destination).Length,
+        (Split-Path -Leaf $BuildTools),
+        (Split-Path -Leaf $Platform))
 } finally {
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
 }
