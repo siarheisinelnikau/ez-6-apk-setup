@@ -94,7 +94,8 @@ impl App {
                 } else {
                     ru
                 };
-                self.log(format!("> {} · {title}", step + 1));
+                let number = self.maintenance.steps().number(step);
+                self.log(format!("> {number} · {title}"));
                 return;
             }
             Action::EnterVin => ("> Open VIN entry", "> Перейти к вводу VIN"),
