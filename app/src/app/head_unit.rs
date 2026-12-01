@@ -317,11 +317,18 @@ impl App {
         let Some(active) = self.maintenance.install.as_ref() else {
             return;
         };
-        if request != active.id || step != active.step {
+        if request != active.id {
             return;
         }
         let cancelled = active.cancelled.load(Ordering::Relaxed);
+        let active_step = active.step;
+        // The request is over as soon as its own answer arrives, even if the
+        // step it was asked for has moved on: leaving it standing would keep
+        // every later stage from starting.
         self.maintenance.install = None;
+        if step != active_step {
+            return;
+        }
         if let Err(error) = &result {
             self.log(format!("Install stage failed: {error}"));
         }
@@ -437,11 +444,16 @@ impl App {
         let Some(active) = self.maintenance.package_request.as_ref() else {
             return;
         };
-        let step = active.step;
-        if request != active.id || self.maintenance.steps().current() != Some(step) {
+        if request != active.id {
             return;
         }
+        let step = active.step;
+        // As with an install stage, the answer retires the request it belongs
+        // to whether or not the step is still waiting for it.
         self.maintenance.package_request = None;
+        if self.maintenance.steps().current() != Some(step) {
+            return;
+        }
         if !self.maintenance.mode.accepts_head_unit_results() {
             return;
         }

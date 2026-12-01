@@ -789,3 +789,64 @@ fn a_code_that_never_reached_the_clipboard_stays_unlit() {
     app.copy_pin(1, |_, _| ClipboardWrite::Busy);
     assert_eq!(app.copied_pin, None);
 }
+
+#[test]
+fn an_answer_for_a_step_that_moved_on_frees_the_next_stage() {
+    let mut app = with_saved_vin();
+    advance_live(&mut app, INSTALL);
+    app.maintenance.install = Some(PackageRequest::new(1, INSTALL));
+    // The version check was started again while the head unit was still
+    // installing, so the answer belongs to no step the run is waiting on.
+    app.maintenance.steps_mut().recheck_install_inventory();
+
+    app.apply(Event::InstallStage {
+        request: 1,
+        step: INSTALL,
+        result: Ok(InstallStageOutcome::Complete),
+    });
+
+    // The stage is over as far as the window is concerned: a later one has to
+    // be able to start, and a stale answer may not mark a step of its own.
+    assert!(app.maintenance.install.is_none());
+    assert_eq!(app.maintenance.steps().current(), Some(INVENTORY));
+    assert_eq!(app.maintenance.steps().status(INSTALL), Outcome::Pending);
+}
+
+#[test]
+fn closing_during_a_removal_closes_once_the_batch_has_reported() {
+    let mut app = with_saved_vin();
+    app.window = std::ptr::dangling_mut::<std::ffi::c_void>();
+    app.maintenance.adb = Some(AdbCheck::Checking {
+        step: USB_DEVICE,
+        deadline: Instant::now() + ADB_WAIT,
+        last: None,
+    });
+    let cancel = Arc::new(AtomicBool::new(false));
+    app.removal.phase = Phase::Running {
+        cancel,
+        stage: removal::Stage::Removing,
+        done: 0,
+        total: 1,
+    };
+
+    app.perform(Action::Close);
+
+    // The click asked the batch to stop and waited; it did not close.
+    assert!(app.removal.phase.cancelling());
+    assert!(matches!(
+        app.maintenance.adb,
+        Some(AdbCheck::Checking { .. })
+    ));
+
+    app.apply(Event::RemovalDone(removal::Batch {
+        removed: 0,
+        total: 1,
+        cancelled: true,
+        backup: None,
+        error: None,
+        inventory: None,
+    }));
+
+    // Nothing is running any more, so the window the operator closed goes too.
+    assert!(matches!(app.maintenance.adb, Some(AdbCheck::Cancelled)));
+}

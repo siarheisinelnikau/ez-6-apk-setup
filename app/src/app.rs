@@ -116,7 +116,10 @@ struct App {
     reading_apks: bool,
     next_package_request: u64,
     next_install_request: u64,
-    close_after_install: bool,
+    /// The operator asked to close while the head unit was still answering.
+    /// The click is remembered so the window can go away on its own once the
+    /// running operation reports back.
+    close_requested: bool,
     settings: Settings,
     settings_saved: bool,
     save_pending: bool,
@@ -255,7 +258,7 @@ impl App {
             reading_apks: false,
             next_package_request: 0,
             next_install_request: 0,
-            close_after_install: false,
+            close_requested: false,
             settings,
             settings_saved: true,
             save_pending: false,
@@ -478,9 +481,7 @@ impl App {
                 result,
             } => {
                 self.finish_install_stage(request, step, result);
-                if self.close_after_install && self.maintenance.install.is_none() {
-                    self.close();
-                }
+                self.close_once_idle();
             }
             Event::RemovalInventory(result) => self.receive_removal_inventory(result),
             Event::RemovalProgress(stage, done, total) => {
@@ -493,7 +494,10 @@ impl App {
                     };
                 }
             }
-            Event::RemovalDone(result) => self.finish_removal(result),
+            Event::RemovalDone(result) => {
+                self.finish_removal(result);
+                self.close_once_idle();
+            }
             Event::UpdateReady(result) => {
                 self.release = None;
                 self.update = match result {

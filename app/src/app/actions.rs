@@ -5,11 +5,11 @@ use super::*;
 
 impl App {
     pub(super) fn close(&mut self) {
-        if self.cancel_removal() {
-            return;
-        }
-        if self.maintenance.install.is_some() {
-            self.close_after_install = true;
+        if self.cancel_removal() || self.maintenance.install.is_some() {
+            // The head unit is still answering a command that would be wrong
+            // to walk away from, so the click becomes an instruction to close
+            // once the operation reports back.
+            self.close_requested = true;
             self.cancel_install_stage();
             return;
         }
@@ -20,6 +20,17 @@ impl App {
             self.persist();
         }
         unsafe { DestroyWindow(self.window) };
+    }
+
+    /// Closes the window that the operator already asked to close, once
+    /// nothing is left running on the head unit.
+    pub(super) fn close_once_idle(&mut self) {
+        if self.close_requested
+            && self.maintenance.install.is_none()
+            && !matches!(self.removal.phase, Phase::Running { .. })
+        {
+            self.close();
+        }
     }
 
     pub(super) fn navigate(&mut self, page: Page) {
