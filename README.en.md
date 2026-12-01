@@ -230,3 +230,11 @@ cargo build --manifest-path app/Cargo.toml --release --locked
 GitHub Actions runs the tests and builds `EZ6APKSetup-vVERSION.exe` with a SHA-256 checksum. A tag matching the version in `Cargo.toml` creates a draft release. The updater uses the repository that built the executable. Set the Actions variable `MAZDA_EZ6_RELEASE_REPOSITORY` to override it, or set the same environment variable at build time for a local build. Use `owner/repository` format.
 
 For private releases, launch the application with `MAZDA_EZ6_RELEASE_TOKEN` in its process environment. Use a fine-grained GitHub token restricted to the release repository with read-only **Contents** permission. The token is read at runtime. Public release repositories support anonymous checks and downloads.
+
+The updater installs only a release signed with the publisher's key: the SHA-256 checksum next to the EXE only proves that the download is intact. Create the key pair once and keep the private key file offline:
+
+```powershell
+./scripts/new-update-key.ps1 -PrivateKeyPath D:\keys\ez6-update.key
+```
+
+Put the printed public key into the Actions variable `MAZDA_EZ6_UPDATE_KEY` (it is built into the EXE), and the contents of the key file into the Actions secret `MAZDA_EZ6_UPDATE_SIGNING_KEY`. A tag build then signs the EXE with `scripts/sign-update.ps1` and publishes `EZ6APKSetup-vVERSION.exe.sig` next to it; without the variable and the secret the tag build fails. A build without `MAZDA_EZ6_UPDATE_KEY` reports the update source as unconfigured and offers no updates.

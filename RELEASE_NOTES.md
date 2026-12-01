@@ -1,5 +1,6 @@
 ## Unreleased
 
+- Updates are signed: a release is offered only when it carries an ECDSA P-256 signature over its version, file name and SHA-256 that verifies against the public key built into the EXE (`MAZDA_EZ6_UPDATE_KEY`). Before, anyone able to publish a release could publish a matching checksum with it. `scripts/new-update-key.ps1` creates the key pair and the release workflow signs tag builds with `scripts/sign-update.ps1`.
 - **Language, time zone** and the installed apps page enter the stored shell password themselves after a head unit reboot, as the installation already did; before, they failed with `Please enter password` until a version check had run.
 - Reopening the progress dialog, or clicking a step to look at it, no longer resumes an installation the operator stopped by closing the dialog; the stage waits for its own button.
 - An update is not downloaded while the head unit is installing, reading or removing applications, because the finished download ends the process, and an installation stage does not start while an update is downloading.
