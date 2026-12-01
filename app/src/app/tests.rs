@@ -787,6 +787,58 @@ fn an_update_is_not_started_while_the_head_unit_is_busy() {
     );
 }
 
+/// A worker that panics still answers: the window's busy state is cleared
+/// only by that answer, and a stage nobody answers for would keep the window
+/// from closing for good.
+#[test]
+fn a_worker_that_panics_still_ends_the_operation_it_was_running() -> Result<()> {
+    let app = with_saved_vin();
+    app.sender.spawn(
+        |_| panic!("the head unit answered something nobody expected"),
+        |error| Event::InstallStage {
+            request: 7,
+            step: INSTALL,
+            result: Err(error),
+        },
+    );
+    let mut events = Vec::new();
+    while events.len() < 2 {
+        events.push(app.events.recv_timeout(Duration::from_secs(5))?);
+    }
+    assert!(
+        matches!(&events[0], Event::Log(line) if line.contains("Internal error: the head unit answered")),
+        "the log has to say what happened"
+    );
+    assert!(matches!(
+        &events[1],
+        Event::InstallStage { request: 7, step: INSTALL, result: Err(error) }
+            if error.contains("answered something nobody expected")
+    ));
+    Ok(())
+}
+
+/// A cancelled package check keeps its place until its worker answers, so
+/// nothing else can start talking to the head unit while it still is.
+#[test]
+fn a_cancelled_package_check_holds_the_head_unit_until_it_answers() {
+    let mut app = with_saved_vin();
+    advance_live(&mut app, INVENTORY);
+    app.dialog = Some(Dialog::Progress);
+    app.maintenance.package_request = Some(PackageRequest::new(1, INVENTORY));
+
+    app.perform(Action::CancelProgressCheck);
+
+    assert!(app.maintenance.package_request.is_some());
+    assert!(app.head_unit_busy());
+    app.apply(Event::PackageVersions {
+        request: 1,
+        result: Err("The package check was cancelled".to_owned()),
+    });
+    assert!(app.maintenance.package_request.is_none());
+    // The cancellation is not a failed check.
+    assert_eq!(app.maintenance.steps().outcome(), Outcome::Pending);
+}
+
 #[test]
 fn closing_during_a_removal_closes_once_the_batch_has_reported() {
     let mut app = with_saved_vin();
