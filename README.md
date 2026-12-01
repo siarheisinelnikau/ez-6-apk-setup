@@ -227,6 +227,8 @@ adb logcat -d -v time | Select-String -Pattern 'Integrity check passed|PACKAGE_A
 .\EZ6APKSetup-vВЕРСИЯ.exe --emulated-head-unit
 ```
 
+![Этапы установки и журнал команд](docs/screenshots/progress.png)
+
 Кнопка **Копировать** сохраняет содержимое журнала в буфер обмена. Очистка журнала требует подтверждения.
 
 ## Обновления программы
