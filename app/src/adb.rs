@@ -77,9 +77,10 @@ impl std::fmt::Display for TimedOut {
 
 impl std::error::Error for TimedOut {}
 
-fn helper_dex() -> &'static [u8] {
-    include_bytes!("../Assets/helper/InstallHelper.dex")
-}
+/// The helper the app uploads to the head unit. A `static`, not a function
+/// around `include_bytes!`: inlined into its call sites, the bytes came out
+/// once per caller, and the executable carried two copies of them.
+static HELPER_DEX_BYTES: &[u8] = include_bytes!("../Assets/helper/InstallHelper.dex");
 const BUNDLED_FILES: &[(&str, &[u8])] = &[
     (
         "AdbWinApi.dll",
@@ -501,7 +502,7 @@ impl Adb {
             "Read the helper checksum: {}",
             redact_password(&text(&output), password)
         );
-        let expected = format!("{:x}", Sha256::digest(helper_dex()));
+        let expected = format!("{:x}", Sha256::digest(HELPER_DEX_BYTES));
         Ok(checksum_matches(
             &String::from_utf8_lossy(&output.stdout),
             HELPER_DEX,
@@ -525,7 +526,7 @@ impl Adb {
         }
         log(format!(
             "> Deploying InstallHelper.dex ({} bytes) to {HELPER_DEX}",
-            helper_dex().len()
+            HELPER_DEX_BYTES.len()
         ));
         let local = temp_path("InstallHelper");
         let result = (|| -> Result<()> {
@@ -535,7 +536,7 @@ impl Adb {
                     .create_new(true)
                     .open(&local)
                     .context("Create InstallHelper.dex in the temp folder")?;
-                staged.write_all(helper_dex())?;
+                staged.write_all(HELPER_DEX_BYTES)?;
                 staged.sync_all()?;
             }
             self.push_file(serial, &local, HELPER_DEX, log)?;
@@ -1473,7 +1474,7 @@ mod tests {
     /// rebuilt into the dex would pass that test and fail in the car.
     #[test]
     fn the_bundled_helper_dex_prints_what_the_parser_reads() {
-        let dex = helper_dex();
+        let dex = HELPER_DEX_BYTES;
         for printed in [
             HELPER_SESSION,
             HELPER_COMMITTED,

@@ -11,7 +11,7 @@
 //! than a plausible answer, because a stand-in that guesses is worse than one
 //! that admits it was never taught the command.
 
-use super::{helper_dex, Adb, HELPER_DEX};
+use super::{Adb, HELPER_DEX, HELPER_DEX_BYTES};
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -35,7 +35,7 @@ impl Head {
     /// packages` with the software it was built with, and one that answers
     /// with nothing is treated as a shell that never authorized.
     pub fn fresh() -> Result<Self> {
-        let checksum = format!("{:x}", Sha256::digest(helper_dex()));
+        let checksum = format!("{:x}", Sha256::digest(HELPER_DEX_BYTES));
         let script = SCRIPT
             .replace("@@SERIAL@@", SERIAL)
             .replace("@@HELPER@@", HELPER_DEX)
