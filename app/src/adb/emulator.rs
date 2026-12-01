@@ -1,0 +1,212 @@
+//! A head unit made of a batch file.
+//!
+//! `Head` is written into a folder of its own and answers the command lines
+//! the installer sends, so the live workflow can be walked through without a
+//! car: the same stand-in the tests put in place of `adb` is what
+//! `--emulated-head-unit` starts. The folder is the head unit's memory —
+//! whether the shell was authorized, which helper it holds, which packages
+//! are installed and at which version — and it goes away with the emulator.
+//!
+//! Every command the head unit does not know ends in a failure code rather
+//! than a plausible answer, because a stand-in that guesses is worse than one
+//! that admits it was never taught the command.
+
+use super::{helper_dex, Adb, HELPER_DEX};
+use anyhow::{Context, Result};
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// The serial the emulated head unit answers to, and the only one `adb
+/// devices` reports: a command sent to another head unit fails loudly instead
+/// of being answered by the wrong one.
+const SERIAL: &str = "EMULATOR";
+
+/// A running emulated head unit. Dropping it forgets everything it held.
+pub struct Head {
+    dir: PathBuf,
+}
+
+impl Head {
+    /// A head unit as it comes to the shop: the installer helper is missing
+    /// and none of the applications the installer knows about are installed,
+    /// but it is not empty — a real head unit always answers `pm list
+    /// packages` with the software it was built with, and one that answers
+    /// with nothing is treated as a shell that never authorized.
+    pub fn fresh() -> Result<Self> {
+        let checksum = format!("{:x}", Sha256::digest(helper_dex()));
+        let script = SCRIPT
+            .replace("@@SERIAL@@", SERIAL)
+            .replace("@@HELPER@@", HELPER_DEX)
+            .replace("@@CHECKSUM@@", &checksum);
+        let head = Self::create(&script)?;
+        for folder in ["state", "pushed", "installed"] {
+            fs::create_dir(head.dir.join(folder)).context("Prepare the emulated head unit")?;
+        }
+        for (package, version) in [("com.mazda.vehicle", "1"), ("com.mazda.settings", "31")] {
+            fs::write(
+                head.dir.join("installed").join(format!("{package}.apk")),
+                format!("{version}\r\n"),
+            )
+            .context("Install the head unit's own software")?;
+        }
+        Ok(head)
+    }
+
+    /// The `adb` the installer should talk to.
+    pub fn adb(&self) -> Adb {
+        Adb {
+            path: self.dir.join("adb.bat"),
+        }
+    }
+
+    /// A head unit whose answers are the given batch script, for the tests
+    /// that need one specific answer and nothing else.
+    #[cfg(test)]
+    pub(crate) fn scripted(script: &str) -> Result<Self> {
+        Self::create(script)
+    }
+
+    /// A head unit that answers every shell command with the given text,
+    /// standing in for the installer helper alone.
+    #[cfg(test)]
+    pub(crate) fn answering(response: &str) -> Result<Self> {
+        let head =
+            Self::scripted("if \"%~4\"==\"am\" (\n  echo 0\n  exit /b 0\n)\ntype answer.txt")?;
+        fs::write(head.dir.join("answer.txt"), response.replace('\n', "\r\n"))?;
+        Ok(head)
+    }
+
+    /// Every command line the head unit was handed, one per call.
+    #[cfg(test)]
+    pub(crate) fn calls(&self) -> String {
+        fs::read_to_string(self.dir.join("calls.txt")).unwrap_or_default()
+    }
+
+    /// Puts a file where a scripted answer can reach it, for answers too
+    /// large to write inside a command line.
+    #[cfg(test)]
+    pub(crate) fn write(&self, name: &str, contents: &[u8]) -> Result<()> {
+        fs::write(self.dir.join(name), contents).context("Write to the emulated head unit")
+    }
+
+    fn create(script: &str) -> Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "mazda-adb-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).context("Create the emulated head unit folder")?;
+        let body = format!(
+            "@echo off\r\nsetlocal enabledelayedexpansion\r\ncd /d \"%~dp0\"\r\n\
+             >>calls.txt echo %*\r\n{}\r\n",
+            script.replace('\n', "\r\n")
+        );
+        fs::write(dir.join("adb.bat"), body).context("Write the emulated head unit")?;
+        Ok(Self { dir })
+    }
+}
+
+impl Drop for Head {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// The head unit as a batch file. Arguments arrive in the order the installer
+/// builds them: `-s <serial> shell <command…>`, or `-s <serial> push <local>
+/// <remote>`. The `state`, `pushed` and `installed` folders are what the head
+/// unit remembers between commands, which is the only way to tell a head unit
+/// that was already authorized from one that was not.
+const SCRIPT: &str = r#"
+if "%~1"=="devices" goto :devices
+if "%~1"=="-s" goto :targeted
+echo unsupported: %*
+exit /b 90
+
+:devices
+echo List of devices attached
+echo @@SERIAL@@ device product:j90a model:MZ680 transport_id:1
+exit /b 0
+
+:targeted
+if not "%~2"=="@@SERIAL@@" exit /b 91
+if "%~3"=="push" goto :push
+if not "%~3"=="shell" exit /b 92
+if "%~4"=="id" goto :identity
+if "%~4"=="password" goto :authorize
+if "%~4"=="pm" goto :packages
+if "%~4"=="am" goto :user
+if "%~4"=="ls" goto :helper
+if "%~4"=="sha256sum" goto :checksum
+if "%~4"=="chmod" exit /b 0
+if "%~4"=="rm" goto :cleanup
+if "%~5"=="app_process" goto :install
+echo unsupported: %*
+exit /b 93
+
+:identity
+if exist "state\authorized" (
+  echo uid=2000^(shell^) gid=1000^(shell^) context=u:r:shell:s0
+  exit /b 0
+)
+echo Please enter password
+exit /b 1
+
+:authorize
+type nul >"state\authorized"
+echo PASSWORD IS RIGHT
+exit /b 1
+
+:packages
+if not "%~8"=="--user" exit /b 94
+if not "%~9"=="current" exit /b 95
+for %%f in ("installed\*.apk") do (
+  set /p version=<"%%f"
+  echo package:%%~nf versionCode:!version!
+)
+exit /b 0
+
+:user
+echo 0
+exit /b 0
+
+:helper
+if exist "state\helper" exit /b 0
+exit /b 1
+
+:checksum
+if not exist "state\helper" exit /b 1
+echo @@CHECKSUM@@  @@HELPER@@
+exit /b 0
+
+:push
+if not exist "%~4" exit /b 96
+if "%~5"=="@@HELPER@@" (
+  type nul >"state\helper"
+  exit /b 0
+)
+for %%f in ("%~5") do type nul >"pushed\%%~nxf"
+exit /b 0
+
+:install
+shift
+shift
+shift
+shift
+shift
+shift
+shift
+if not exist "state\helper" exit /b 97
+if not exist "pushed\%~2.apk" exit /b 98
+>"installed\%~2.apk" echo %~3
+echo session=1
+echo committed=1
+exit /b 0
+
+:cleanup
+for %%f in ("%~6") do del /q "pushed\%%~nxf" 2>nul
+exit /b 0
+"#;

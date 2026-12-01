@@ -397,89 +397,13 @@ fn sample_apk() -> (PathBuf, String, Option<u64>) {
 
 #[test]
 fn live_install_authorizes_transfers_installs_and_verifies() -> Result<()> {
-    use sha2::{Digest, Sha256};
-
-    let helper_checksum = format!(
-        "{:x}",
-        Sha256::digest(include_bytes!("../../Assets/helper/InstallHelper.dex"))
-    );
-    let head = adb::fake::Head::scripted(&format!(
-        r#"if "%~1"=="devices" goto :devices
-if not "%~1"=="-s" exit /b 91
-if not "%~2"=="SERIAL" exit /b 92
-if "%~3"=="push" goto :push
-if not "%~3"=="shell" exit /b 93
-if "%~4"=="id" goto :identity
-if "%~4"=="password" goto :authorize
-if not exist authorized exit /b 94
-if "%~4"=="pm" goto :versions
-if "%~4"=="ls" goto :helper
-if "%~4"=="sha256sum" goto :checksum
-if "%~4"=="chmod" goto :helper
-if "%~4"=="am" goto :user
-if "%~5"=="app_process" goto :install
-if "%~4"=="rm" goto :cleanup
-exit /b 95
-:devices
-echo List of devices attached
-echo SERIAL device
-exit /b 0
-:identity
-if not exist authorized (
-  echo Please enter password
-  exit /b 1
-)
-echo uid=2000^(shell^)
-exit /b 0
-:authorize
-if not "%~5"=="fixture" exit /b 96
-type nul >authorized
-echo PASSWORD IS RIGHT for fixture
-exit /b 1
-:versions
-if not "%~8"=="--user" exit /b 97
-if not "%~9"=="current" exit /b 98
-echo package:android versionCode:31
-if exist installed echo package:com.example.sample versionCode:1
-exit /b 0
-:helper
-if not exist helper exit /b 1
-exit /b 0
-:checksum
-if not exist helper exit /b 1
-echo {helper_checksum}  /data/local/tmp/InstallHelper.dex
-exit /b 0
-:push
-if not exist "%~4" exit /b 99
-if "%~5"=="/data/local/tmp/InstallHelper.dex" (
-  type nul >helper
-  exit /b 0
-)
-if not "%~5"=="/data/local/tmp/com.example.sample.apk" exit /b 100
-type nul >transferred
-exit /b 0
-:user
-echo 0
-exit /b 0
-:install
-if not exist helper exit /b 101
-if not exist transferred exit /b 102
-if not "%~8"=="/data/local/tmp/com.example.sample.apk" exit /b 103
-type nul >installed
-echo session=17
-echo committed=17
-exit /b 0
-:cleanup
-if not exist installed exit /b 104
-del transferred
-exit /b 0"#
-    ))?;
+    let head = adb::emulator::Head::fresh()?;
     let mut app = with_saved_vin();
     app.window = std::ptr::dangling_mut::<std::ffi::c_void>();
     app.animate = false;
     app.adb = Some(head.adb());
     app.settings.password = "fixture".to_owned();
-    app.maintenance.target_serial = Some("SERIAL".to_owned());
+    app.maintenance.target_serial = Some("EMULATOR".to_owned());
     let mut apk = example_apk("Sample.apk", "com.example.sample");
     apk.path = sample_apk().0;
     app.apks.push(apk);
@@ -500,7 +424,13 @@ exit /b 0"#
                 .with_context(|| format!("No result for step {step}: {}", head.calls()))?;
             app.apply(event);
         }
-        assert_eq!(app.maintenance.steps().outcome(), Outcome::Success);
+        assert_eq!(
+            app.maintenance.steps().outcome(),
+            Outcome::Success,
+            "Step {step} ended without a successful answer.\nCommands:\n{}\nLog:\n{}",
+            head.calls(),
+            app.logs.join("\n")
+        );
         app.perform(Action::ProgressNext);
     }
 
@@ -567,7 +497,7 @@ fn a_partial_install_cancel_rechecks_inventory_before_retrying() {
 
 #[test]
 fn the_install_stage_hands_the_apk_to_the_helper_on_the_head_unit() -> Result<()> {
-    let head = adb::fake::Head::answering("session=17\ncommitted=17\n")?;
+    let head = adb::emulator::Head::answering("session=17\ncommitted=17\n")?;
     let work = vec![sample_apk()];
     let mut lines = Vec::new();
     let result = install_stage(
@@ -603,8 +533,9 @@ fn the_install_stage_hands_the_apk_to_the_helper_on_the_head_unit() -> Result<()
 
 #[test]
 fn the_install_stage_fails_when_the_head_unit_rejects_the_package() -> Result<()> {
-    let head =
-        adb::fake::Head::answering("session=17\nfailed=com.example.sample 7 is not installed\n")?;
+    let head = adb::emulator::Head::answering(
+        "session=17\nfailed=com.example.sample 7 is not installed\n",
+    )?;
     let work = vec![sample_apk()];
     let error = install_stage(
         &head.adb(),
@@ -625,7 +556,7 @@ fn the_install_stage_fails_when_the_head_unit_rejects_the_package() -> Result<()
 
 #[test]
 fn an_install_stage_with_nothing_to_do_says_so_instead_of_passing() -> Result<()> {
-    let head = adb::fake::Head::answering("")?;
+    let head = adb::emulator::Head::answering("")?;
     for step in [TRANSFER, INSTALL] {
         let error = install_stage(
             &head.adb(),

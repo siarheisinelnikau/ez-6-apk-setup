@@ -18,6 +18,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
+pub mod emulator;
+
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const OUTPUT_LIMIT: u64 = 1024 * 1024;
 const BUNDLED_ADB_VERSION: &str = env!("BUNDLED_ADB_VERSION");
@@ -893,71 +895,6 @@ fn text(output: &Output) -> String {
 }
 
 #[cfg(test)]
-pub(crate) mod fake {
-    use super::Adb;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::{fs, io};
-
-    /// A stand-in for `adb` that records the command lines it was given.
-    pub struct Head {
-        dir: PathBuf,
-        calls: PathBuf,
-    }
-
-    impl Head {
-        pub fn answering(response: &str) -> io::Result<Self> {
-            let head =
-                Self::scripted("if \"%~4\"==\"am\" (\n  echo 0\n  exit /b 0\n)\ntype answer.txt")?;
-            fs::write(head.dir.join("answer.txt"), response.replace('\n', "\r\n"))?;
-            Ok(head)
-        }
-
-        pub fn scripted(script: &str) -> io::Result<Self> {
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            let dir = std::env::temp_dir().join(format!(
-                "mazda-adb-fake-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            fs::create_dir_all(&dir)?;
-            let calls = dir.join("calls.txt");
-            fs::write(
-                dir.join("adb.bat"),
-                format!(
-                    "@echo off\r\ncd /d \"%~dp0\"\r\n>>calls.txt echo %*\r\n{}\r\n",
-                    script.replace('\n', "\r\n")
-                ),
-            )?;
-            Ok(Self { dir, calls })
-        }
-
-        pub fn adb(&self) -> Adb {
-            Adb {
-                path: self.dir.join("adb.bat"),
-            }
-        }
-
-        /// Puts a file where a scripted answer can reach it, for answers too
-        /// large to write inside a command line.
-        pub fn write(&self, name: &str, contents: &[u8]) -> io::Result<()> {
-            fs::write(self.dir.join(name), contents)
-        }
-
-        /// Every command line the head unit was handed, one per call.
-        pub fn calls(&self) -> String {
-            fs::read_to_string(&self.calls).unwrap_or_default()
-        }
-    }
-
-    impl Drop for Head {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.dir);
-        }
-    }
-}
-
-#[cfg(test)]
 mod tests {
     #![expect(clippy::unwrap_used,
 // a test reports a problem by panicking, and unwrap is the shortest way to say which assertion failed
@@ -1000,7 +937,7 @@ mod tests {
 
     #[test]
     fn the_install_command_reaches_the_helper_on_the_head_unit() -> Result<()> {
-        let head = fake::Head::answering("session=17\ncommitted=17\n")?;
+        let head = emulator::Head::answering("session=17\ncommitted=17\n")?;
         let mut log = |_| {};
         let committed = head
             .adb()
@@ -1016,7 +953,7 @@ mod tests {
 
     #[test]
     fn a_package_the_head_unit_rejects_is_reported_with_the_helpers_reason() -> Result<()> {
-        let head = fake::Head::answering(
+        let head = emulator::Head::answering(
             "session=17\nfailed=com.example.sample 7 is not installed (package absent)\n",
         )?;
         let mut log = |_| {};
@@ -1035,7 +972,7 @@ mod tests {
 
     #[test]
     fn a_helper_that_never_answers_is_not_reported_as_installed() -> Result<()> {
-        let silent = fake::Head::answering("")?;
+        let silent = emulator::Head::answering("")?;
         let mut log = |_| {};
         let message = format!(
             "{:#}",
@@ -1047,7 +984,7 @@ mod tests {
         );
         assert!(message.contains("no verdict"), "{message}");
 
-        let session = fake::Head::answering("session=17\n")?;
+        let session = emulator::Head::answering("session=17\n")?;
         let message = format!(
             "{:#}",
             session
@@ -1108,7 +1045,7 @@ mod tests {
 
     #[test]
     fn installer_does_not_target_a_different_android_user() -> Result<()> {
-        let head = fake::Head::scripted("echo 10")?;
+        let head = emulator::Head::scripted("echo 10")?;
         let error = head
             .adb()
             .install_apk("SERIAL", "", "com.example.sample", 7, &mut |_| {})
@@ -1214,7 +1151,7 @@ mod tests {
     /// because the real ones are minutes long.
     #[test]
     fn a_command_that_outlives_its_timeout_is_reported_as_a_timeout() -> Result<()> {
-        let head = fake::Head::scripted("ping -n 10 127.0.0.1 >nul")?;
+        let head = emulator::Head::scripted("ping -n 10 127.0.0.1 >nul")?;
         let mut messages = Vec::new();
         let started = Instant::now();
         let error = head
@@ -1243,7 +1180,7 @@ mod tests {
     /// is waited for separately and has to give up on its own.
     #[test]
     fn a_shell_that_never_answers_is_reported_as_a_timeout() -> Result<()> {
-        let head = fake::Head::scripted("ping -n 10 127.0.0.1 >nul")?;
+        let head = emulator::Head::scripted("ping -n 10 127.0.0.1 >nul")?;
         let mut messages = Vec::new();
         let error = head
             .adb()
@@ -1272,7 +1209,7 @@ mod tests {
     /// than the limit is refused rather than appended to the log without end.
     #[test]
     fn an_answer_beyond_the_read_limit_is_refused() -> Result<()> {
-        let head = fake::Head::scripted("type flood.txt")?;
+        let head = emulator::Head::scripted("type flood.txt")?;
         head.write("flood.txt", &vec![b'x'; OUTPUT_LIMIT as usize + 1])?;
         let error = head
             .adb()

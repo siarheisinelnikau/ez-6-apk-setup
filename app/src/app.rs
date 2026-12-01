@@ -109,6 +109,11 @@ struct App {
     events: Receiver<Event>,
     release: Option<Release>,
     adb: Option<Adb>,
+    /// The emulated head unit, when the window was started with one. It owns
+    /// the folder the head unit remembers everything in, so the window owns
+    /// it: dropping it while a command is still running would pull the ground
+    /// out from under it.
+    emulator: Option<crate::adb::emulator::Head>,
     removal: removal::State,
     scanning: bool,
     opening_settings: bool,
@@ -251,6 +256,7 @@ impl App {
             events,
             release: None,
             adb: None,
+            emulator: None,
             removal: removal::State::default(),
             scanning: false,
             opening_settings: false,
