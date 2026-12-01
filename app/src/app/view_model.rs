@@ -30,7 +30,15 @@ impl App {
                 inspected_step: self.inspected_step,
                 check_cancelled: running
                     && matches!(self.maintenance.adb, Some(AdbCheck::Cancelled)),
-                package_checking: running && self.maintenance.package_request.is_some(),
+                // A cancelled check is only waiting for its worker to let go.
+                package_checking: running
+                    && self
+                        .maintenance
+                        .package_request
+                        .as_ref()
+                        .is_some_and(|request| {
+                            !request.cancelled.load(std::sync::atomic::Ordering::Relaxed)
+                        }),
                 installing: running && self.maintenance.install.is_some(),
                 package_report: running
                     .then_some(self.maintenance.package_report.as_ref())

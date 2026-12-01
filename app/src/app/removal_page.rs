@@ -33,19 +33,21 @@ impl App {
         };
         let serial = serial.clone();
         let password = self.settings.password.clone();
-        let sender = self.sender.clone();
         self.removal.phase = Phase::Loading;
         self.mark_dirty();
-        std::thread::spawn(move || {
-            let mut log = |line| sender.log(line);
-            // After a head unit reboot every shell command answers with a
-            // password prompt until the stored password is entered.
-            let result = adb
-                .authorize_shell(&serial, &password, &mut log)
-                .and_then(|()| removal::inventory(&adb, &serial, &mut log))
-                .map_err(|error| format!("{error:#}"));
-            sender.send(Event::RemovalInventory(result));
-        });
+        self.sender.spawn(
+            move |sender| {
+                let mut log = |line| sender.log(line);
+                // After a head unit reboot every shell command answers with a
+                // password prompt until the stored password is entered.
+                let result = adb
+                    .authorize_shell(&serial, &password, &mut log)
+                    .and_then(|()| removal::inventory(&adb, &serial, &mut log))
+                    .map_err(|error| format!("{error:#}"));
+                Event::RemovalInventory(result)
+            },
+            |error| Event::RemovalInventory(Err(error)),
+        );
     }
 
     pub(super) fn receive_removal_inventory(&mut self, result: Result<removal::Inventory, String>) {
@@ -139,6 +141,9 @@ impl App {
     fn can_confirm_removal(&self) -> bool {
         matches!(self.removal.phase, Phase::Idle)
             && self.maintenance.install.is_none()
+            // A package check, cancelled or not, may still be entering the
+            // shell password; a removal would race it on the head unit.
+            && self.maintenance.package_request.is_none()
             && self.adb.is_some()
             && !matches!(self.update, ui::UpdateDisplay::Downloading(_) | ui::UpdateDisplay::Restarting)
             && self.removal.inventory.as_ref().is_some_and(|data| {
@@ -187,35 +192,44 @@ impl App {
             target.user
         ));
         let password = self.settings.password.clone();
-        let sender = self.sender.clone();
-        std::thread::spawn(move || {
-            // The head unit may have rebooted since the list was read.
-            let result = match adb
-                .authorize_shell(&target.serial, &password, &mut |line| sender.log(line))
-            {
-                Ok(()) => removal::run_batch(
-                    &adb,
-                    &target,
-                    &selected,
-                    backups.as_deref(),
-                    &cancel,
-                    |stage, done, total| sender.send(Event::RemovalProgress(stage, done, total)),
-                    |line| sender.log(line),
-                ),
-                Err(error) => {
-                    sender.log(format!("< Removal stopped: {error:#}"));
-                    removal::Batch {
-                        removed: 0,
-                        total: selected.len(),
-                        cancelled: false,
-                        backup: None,
-                        error: Some(format!("{error:#}")),
-                        inventory: None,
+        let total = selected.len();
+        // A batch that stopped without reporting how far it got is reported
+        // as having removed nothing it can vouch for; the list is read again.
+        let stopped = move |error: String| removal::Batch {
+            removed: 0,
+            total,
+            cancelled: false,
+            backup: None,
+            error: Some(error),
+            inventory: None,
+        };
+        let failed = stopped;
+        self.sender.spawn(
+            move |sender| {
+                // The head unit may have rebooted since the list was read.
+                let result = match adb
+                    .authorize_shell(&target.serial, &password, &mut |line| sender.log(line))
+                {
+                    Ok(()) => removal::run_batch(
+                        &adb,
+                        &target,
+                        &selected,
+                        backups.as_deref(),
+                        &cancel,
+                        |stage, done, total| {
+                            sender.send(Event::RemovalProgress(stage, done, total))
+                        },
+                        |line| sender.log(line),
+                    ),
+                    Err(error) => {
+                        sender.log(format!("< Removal stopped: {error:#}"));
+                        stopped(format!("{error:#}"))
                     }
-                }
-            };
-            sender.send(Event::RemovalDone(result));
-        });
+                };
+                Event::RemovalDone(result)
+            },
+            move |error| Event::RemovalDone(failed(error)),
+        );
         self.mark_dirty();
     }
 

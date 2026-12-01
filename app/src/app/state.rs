@@ -166,4 +166,44 @@ impl Events {
             unsafe { PostMessageW(self.window as HWND, WAKE, 0, 0) };
         }
     }
+
+    /// Runs `work` on a thread of its own and sends the event it returns.
+    ///
+    /// The window clears its "busy" state — a scan, an installation stage, a
+    /// removal — only when that event arrives, and refuses to close while an
+    /// installation is busy. A worker that panicked and never answered would
+    /// leave the window waiting for good, with nothing in the log to say why.
+    /// So a panic, or a thread that could not be started, is turned into the
+    /// event `failed` builds from its message, after the message is logged.
+    pub(super) fn spawn(
+        &self,
+        work: impl FnOnce(&Events) -> Event + Send + 'static,
+        failed: impl Fn(String) -> Event + Clone + Send + 'static,
+    ) {
+        let events = self.clone();
+        let fallback = failed.clone();
+        let started = std::thread::Builder::new().spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&events)));
+            let event = outcome.unwrap_or_else(|panic| {
+                let message = panic_message(panic.as_ref());
+                events.log(format!("< Internal error: {message}"));
+                failed(message)
+            });
+            events.send(event);
+        });
+        if let Err(error) = started {
+            let message = format!("Could not start a worker thread: {error}");
+            self.log(format!("< {message}"));
+            self.send(fallback(message));
+        }
+    }
+}
+
+/// What a panic said, when it said it as text.
+fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|message| (*message).to_owned())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "a worker thread stopped unexpectedly".to_owned())
 }

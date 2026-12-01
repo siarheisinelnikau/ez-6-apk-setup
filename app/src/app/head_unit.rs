@@ -89,23 +89,23 @@ impl App {
         self.scanning = true;
         self.device_notice = None;
         self.mark_dirty();
-        let sender = self.sender.clone();
         let adb = self.adb.clone();
-        std::thread::spawn(move || {
-            let mut log = |entry| sender.log(entry);
-            let adb = match adb {
-                Some(adb) => Some(adb),
-                None => {
-                    let adb = adb::locate(&mut log);
-                    sender.send(Event::AdbClientChecked(adb.clone()));
-                    adb
-                }
-            };
-            let device = adb.map_or(Ok(Device::Unavailable), |adb| adb.device(&mut log));
-            sender.send(Event::DeviceScan(
-                device.map_err(|error| format!("{error:#}")),
-            ));
-        });
+        self.sender.spawn(
+            move |sender| {
+                let mut log = |entry| sender.log(entry);
+                let adb = match adb {
+                    Some(adb) => Some(adb),
+                    None => {
+                        let adb = adb::locate(&mut log);
+                        sender.send(Event::AdbClientChecked(adb.clone()));
+                        adb
+                    }
+                };
+                let device = adb.map_or(Ok(Device::Unavailable), |adb| adb.device(&mut log));
+                Event::DeviceScan(device.map_err(|error| format!("{error:#}")))
+            },
+            |error| Event::DeviceScan(Err(error)),
+        );
     }
 
     pub(super) fn finish_adb_check(&mut self) {
@@ -213,10 +213,16 @@ impl App {
         }
     }
 
+    /// Asks the running package check to stop. Like an installation stage,
+    /// the request stays until its worker answers: freeing it at once let a
+    /// new check, a stage or a removal start while the old worker was still
+    /// entering the shell password, and two password exchanges then raced on
+    /// the head unit.
     pub(super) fn cancel_package_check(&mut self) {
-        if let Some(request) = self.maintenance.package_request.take() {
-            request.cancelled.store(true, Ordering::Relaxed);
-            self.mark_dirty();
+        if let Some(request) = self.maintenance.package_request.as_ref() {
+            if !request.cancelled.swap(true, Ordering::Relaxed) {
+                self.mark_dirty();
+            }
         }
     }
 
@@ -296,19 +302,27 @@ impl App {
         let cancelled = Arc::clone(&pending.cancelled);
         self.maintenance.install = Some(pending);
         self.mark_dirty();
-        let sender = self.sender.clone();
-        std::thread::spawn(move || {
-            let mut log = |entry: String| sender.log(entry);
-            let result = install_stage(&adb, &serial, &password, step, &work, &cancelled, &mut log)
-                .map_err(|error| format!("{error:#}"));
-            // The result is always reported: the running adb command has to
-            // finish before the next stage may start.
-            sender.send(Event::InstallStage {
+        // The result is always reported, a panic included: the running adb
+        // command has to finish before the next stage may start, and the
+        // window does not close while a stage is running.
+        self.sender.spawn(
+            move |sender| {
+                let mut log = |entry: String| sender.log(entry);
+                let result =
+                    install_stage(&adb, &serial, &password, step, &work, &cancelled, &mut log)
+                        .map_err(|error| format!("{error:#}"));
+                Event::InstallStage {
+                    request,
+                    step,
+                    result,
+                }
+            },
+            move |error| Event::InstallStage {
                 request,
                 step,
-                result,
-            });
-        });
+                result: Err(error),
+            },
+        );
     }
 
     pub(super) fn finish_install_stage(
@@ -416,27 +430,36 @@ impl App {
         let cancelled = Arc::clone(&pending.cancelled);
         self.maintenance.package_request = Some(pending);
         self.mark_dirty();
-        let sender = self.sender.clone();
-        std::thread::spawn(move || {
-            if cancelled.load(Ordering::Relaxed) {
-                return;
-            }
-            let mut log = |entry| sender.log(entry);
-            let device = adb.device(&mut log);
-            if cancelled.load(Ordering::Relaxed) {
-                return;
-            }
-            let result = match device {
-                Ok(Device::Ready(found)) if found == serial => adb
-                    .installed_versions(&serial, &password, &mut log)
-                    .map_err(|error| format!("{error:#}")),
-                Ok(device) => Err(format!(
-                    "The selected head unit is unavailable. ADB: {device:?}"
-                )),
-                Err(error) => Err(format!("{error:#}")),
-            };
-            sender.send(Event::PackageVersions { request, result });
-        });
+        // A cancelled check still answers, so the request is freed only once
+        // nothing of it is left talking to the head unit.
+        self.sender.spawn(
+            move |sender| {
+                let stopped = || Err("The package check was cancelled".to_owned());
+                if cancelled.load(Ordering::Relaxed) {
+                    return Event::PackageVersions {
+                        request,
+                        result: stopped(),
+                    };
+                }
+                let mut log = |entry| sender.log(entry);
+                let device = adb.device(&mut log);
+                let result = match device {
+                    _ if cancelled.load(Ordering::Relaxed) => stopped(),
+                    Ok(Device::Ready(found)) if found == serial => adb
+                        .installed_versions(&serial, &password, &mut log)
+                        .map_err(|error| format!("{error:#}")),
+                    Ok(device) => Err(format!(
+                        "The selected head unit is unavailable. ADB: {device:?}"
+                    )),
+                    Err(error) => Err(format!("{error:#}")),
+                };
+                Event::PackageVersions { request, result }
+            },
+            move |error| Event::PackageVersions {
+                request,
+                result: Err(error),
+            },
+        );
     }
 
     pub(super) fn finish_package_check(
@@ -451,10 +474,14 @@ impl App {
             return;
         }
         let step = active.step;
+        let cancelled = active.cancelled.load(Ordering::Relaxed);
         // As with an install stage, the answer retires the request it belongs
         // to whether or not the step is still waiting for it.
         self.maintenance.package_request = None;
-        if self.maintenance.steps().current() != Some(step) {
+        self.mark_dirty();
+        // A cancelled check is only reporting that it has let go of the head
+        // unit; whatever it read is no longer what anyone asked for.
+        if cancelled || self.maintenance.steps().current() != Some(step) {
             return;
         }
         if !self.maintenance.mode.accepts_head_unit_results() {

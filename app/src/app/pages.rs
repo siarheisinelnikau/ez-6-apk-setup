@@ -211,13 +211,13 @@ impl App {
         self.hot = None;
         self.hits.clear();
         self.mark_dirty();
-        let sender = self.sender.clone();
-        std::thread::spawn(move || {
-            let result = adb.open_settings(&serial, &password, &mut |entry| sender.log(entry));
-            sender.send(Event::DeviceSettings(
-                result.map_err(|error| format!("{error:#}")),
-            ));
-        });
+        self.sender.spawn(
+            move |sender| {
+                let result = adb.open_settings(&serial, &password, &mut |entry| sender.log(entry));
+                Event::DeviceSettings(result.map_err(|error| format!("{error:#}")))
+            },
+            |error| Event::DeviceSettings(Err(error)),
+        );
     }
 
     pub(super) fn add_apks(&mut self, paths: Result<Vec<PathBuf>>) {
@@ -258,11 +258,12 @@ impl App {
         self.reset_package_steps();
         self.sync_apk_step();
         self.mark_dirty();
-        let sender = self.sender.clone();
-        std::thread::spawn(move || {
-            let files = files.into_iter().map(Apk::from_path).collect();
-            sender.send(Event::ApkFiles(files));
-        });
+        // A file that brought the reader down is left out of the list; the
+        // log says why, and the list stops waiting for it.
+        self.sender.spawn(
+            move |_| Event::ApkFiles(files.into_iter().map(Apk::from_path).collect()),
+            |_| Event::ApkFiles(Vec::new()),
+        );
     }
 
     pub(super) fn sync_apk_step(&mut self) {
@@ -291,11 +292,10 @@ impl App {
         }
         self.update = UpdateDisplay::Checking;
         self.log_text("> Check for updates", "> Проверить обновления");
-        let sender = self.sender.clone();
-        std::thread::spawn(move || {
-            let result = updates::check().map_err(|error| format!("{error:#}"));
-            sender.send(Event::UpdateReady(result));
-        });
+        self.sender.spawn(
+            |_| Event::UpdateReady(updates::check().map_err(|error| format!("{error:#}"))),
+            |error| Event::UpdateReady(Err(error)),
+        );
     }
 
     /// Whether a worker is talking to the head unit right now.
@@ -344,14 +344,14 @@ impl App {
             "> Download and install update",
             "> Скачать и установить обновление",
         );
-        let sender = self.sender.clone();
-        std::thread::spawn(move || {
-            let result = updates::download(&release, |percent| {
-                sender.send(Event::UpdateProgress(percent));
-            });
-            sender.send(Event::UpdateDone(
-                result.map_err(|error| format!("{error:#}")),
-            ));
-        });
+        self.sender.spawn(
+            move |sender| {
+                let result = updates::download(&release, |percent| {
+                    sender.send(Event::UpdateProgress(percent));
+                });
+                Event::UpdateDone(result.map_err(|error| format!("{error:#}")))
+            },
+            |error| Event::UpdateDone(Err(error)),
+        );
     }
 }
