@@ -20,7 +20,7 @@ impl Handle {
     /// Drop, and never used afterwards.
     fn new(value: *mut c_void) -> Result<Self> {
         if value.is_null() {
-            return Err(io::Error::last_os_error().into());
+            return Err(last_error().into());
         }
         Ok(Self(value as usize))
     }
@@ -121,8 +121,10 @@ impl Response {
                 0,
                 0,
             )
-        })?;
-        check(unsafe { WinHttpReceiveResponse(request.as_ptr(), null_mut()) })?;
+        })
+        .with_context(|| format!("Send the request to {hostname}"))?;
+        check(unsafe { WinHttpReceiveResponse(request.as_ptr(), null_mut()) })
+            .with_context(|| format!("Read the answer from {hostname}"))?;
         let mut status = 0_u32;
         let mut bytes = 4;
         check(unsafe {
@@ -193,8 +195,59 @@ impl Read for Response {
 
 fn check(ok: i32) -> io::Result<()> {
     if ok == 0 {
-        Err(io::Error::last_os_error())
+        Err(last_error())
     } else {
         Ok(())
+    }
+}
+
+/// The last error of the calling thread. WinHTTP codes are not in the system
+/// message table, so `io::Error` alone would print "FormatMessageW() returned
+/// error 317" in their place; the ones a user can act on are spelled out.
+fn last_error() -> io::Error {
+    let error = io::Error::last_os_error();
+    match error.raw_os_error().and_then(winhttp_message) {
+        Some(message) => io::Error::other(format!(
+            "{message} (WinHTTP error {})",
+            error.raw_os_error().unwrap_or_default()
+        )),
+        None => error,
+    }
+}
+
+fn winhttp_message(code: i32) -> Option<&'static str> {
+    Some(match u32::try_from(code).ok()? {
+        ERROR_WINHTTP_TIMEOUT => "The server did not answer in time",
+        ERROR_WINHTTP_NAME_NOT_RESOLVED => {
+            "The server name could not be resolved; check the network connection"
+        }
+        ERROR_WINHTTP_CANNOT_CONNECT => "Could not connect to the server",
+        ERROR_WINHTTP_CONNECTION_ERROR => "The connection to the server was reset",
+        ERROR_WINHTTP_INVALID_SERVER_RESPONSE => "The server sent an invalid answer",
+        ERROR_WINHTTP_SECURE_FAILURE | ERROR_WINHTTP_SECURE_CHANNEL_ERROR => {
+            "The secure connection failed (TLS certificate or protocol)"
+        }
+        ERROR_WINHTTP_AUTODETECTION_FAILED => "The proxy settings could not be detected",
+        ERROR_WINHTTP_OPERATION_CANCELLED => "The request was cancelled",
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_failures_read_as_words_not_as_a_failed_lookup() {
+        assert_eq!(
+            winhttp_message(12007),
+            Some("The server name could not be resolved; check the network connection")
+        );
+        assert_eq!(
+            winhttp_message(12002),
+            Some("The server did not answer in time")
+        );
+        assert_eq!(winhttp_message(5), None);
+        assert_eq!(winhttp_message(-1), None);
     }
 }

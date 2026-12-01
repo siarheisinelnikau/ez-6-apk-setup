@@ -298,11 +298,42 @@ impl App {
         });
     }
 
+    /// Whether a worker is talking to the head unit right now.
+    pub(super) fn head_unit_busy(&self) -> bool {
+        self.maintenance.install.is_some()
+            || self.maintenance.package_request.is_some()
+            || self.opening_settings
+            || matches!(
+                self.removal.phase,
+                crate::removal::Phase::Running { .. } | crate::removal::Phase::Loading
+            )
+    }
+
+    /// Whether an update is being downloaded or is about to replace this
+    /// process, which no new head unit command may outlive.
+    pub(super) fn update_in_progress(&self) -> bool {
+        matches!(
+            self.update,
+            UpdateDisplay::Downloading(_) | UpdateDisplay::Restarting
+        )
+    }
+
     pub(super) fn install_update(&mut self) {
         if !matches!(
             self.update,
             UpdateDisplay::Available(_) | UpdateDisplay::InstallFailed
         ) {
+            return;
+        }
+        // A finished download ends this process, and with it any command the
+        // head unit is still running for us: an installation would be left
+        // unverified, a removal without its cleanup.
+        if self.head_unit_busy() {
+            self.log_text(
+                "< Wait for the head unit to finish the current operation, then update.",
+                "< Дождитесь, пока ГУ завершит текущую операцию, затем обновите.",
+            );
+            self.mark_dirty();
             return;
         }
         let Some(release) = self.release.clone() else {

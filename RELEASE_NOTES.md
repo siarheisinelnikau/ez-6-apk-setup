@@ -1,3 +1,15 @@
+## Unreleased
+
+- **Language, time zone** and the installed apps page enter the stored shell password themselves after a head unit reboot, as the installation already did; before, they failed with `Please enter password` until a version check had run.
+- Reopening the progress dialog, or clicking a step to look at it, no longer resumes an installation the operator stopped by closing the dialog; the stage waits for its own button.
+- An update is not downloaded while the head unit is installing, reading or removing applications, because the finished download ends the process, and an installation stage does not start while an update is downloading.
+- Network errors of the update check read as words ("The server name could not be resolved…") and name the host, instead of `FormatMessageW() returned error 317`.
+- A failure that ends the program — a window that cannot open, an update that cannot be applied, an unknown command-line argument — is shown in a message box; the release build has no console to print it to.
+- A shell password or code prefix edited by hand in `settings.json` is held to the limits of the Preferences fields; a password with a line break would have been sent to the shell as two lines.
+- **Any** code length offers the twelve-character code when a model prefix is set, and the eight-character one without it.
+- A short custom password is masked in the log only where it stands as a word, so a password of `1` no longer turns every `1` in the log into `*****`.
+- `scripts/prepare-adb.ps1` runs in Windows PowerShell 5.1 and prints the checksum it found on a mismatch; `scripts/build-helper.ps1` picks the newest Build-Tools by version, not by name. Pull requests to `main` run the format, lint and test checks.
+
 ## 0.2.0
 
 - Live APK installation: the app deploys InstallHelper to `/data/local/tmp`, transfers the selected APKs, installs them through a `PackageInstaller` session, and verifies the installed versions.

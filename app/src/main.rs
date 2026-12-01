@@ -2,9 +2,10 @@
 //! unit over ADB, and opens the head unit's own settings for the language and
 //! the time zone.
 //!
-//! The crate is a binary with no console: a failure is reported through the
-//! exit code and whatever the window managed to log, so nothing in here is
-//! allowed to panic on an answer from the head unit.
+//! The crate is a binary with no console: a failure that ends the process is
+//! reported in a message box and through the exit code, everything else
+//! through the window's log, so nothing in here is allowed to panic on an
+//! answer from the head unit.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -23,7 +24,7 @@ mod updates;
 
 fn main() -> std::process::ExitCode {
     if let Err(error) = app::run() {
-        eprintln!("{error:#}");
+        app::report_failure(&error);
         return std::process::ExitCode::FAILURE;
     }
     std::process::ExitCode::SUCCESS

@@ -22,18 +22,9 @@ pub fn run() -> Result<()> {
             let key = encode(&arguments[1])?;
             let pid: u32 = encode(&arguments[2])?.parse()?;
             let hash = encode(&arguments[3])?;
-            let outcome = updates::apply(&installed, &key, pid, &hash);
-            if let Err(error) = &outcome {
-                unsafe {
-                    MessageBoxW(
-                        null_mut(),
-                        wide(&format!("{error:#}")).as_ptr(),
-                        wide("EZ-6 APK Setup Update").as_ptr(),
-                        MB_OK | MB_ICONERROR,
-                    )
-                };
-            }
-            outcome
+            // A failure is shown by `report_failure`, like any other that
+            // ends the process.
+            updates::apply(&installed, &key, pid, &hash)
         }
         "--cleanup-update" => {
             updates::cleanup(&string_arg(&mut arguments));
@@ -81,6 +72,29 @@ pub fn run() -> Result<()> {
     }
 }
 
+/// Tells the operator why the program ended. The release build has no
+/// console, so without a message box a window that fails to open, or an
+/// update that could not be applied, would simply never appear. The developer
+/// harnesses run unattended and keep to stderr, where a box would hang them.
+pub fn report_failure(error: &anyhow::Error) {
+    let message = format!("{error:#}");
+    eprintln!("{message}");
+    let harness = std::env::args_os()
+        .nth(1)
+        .is_some_and(|action| action == "--screenshot" || action == "--render-diagnostics");
+    if harness {
+        return;
+    }
+    unsafe {
+        MessageBoxW(
+            null_mut(),
+            wide(&message).as_ptr(),
+            wide("EZ-6 APK Setup").as_ptr(),
+            MB_OK | MB_ICONERROR,
+        )
+    };
+}
+
 pub(super) fn string_arg(arguments: &mut impl Iterator<Item = std::ffi::OsString>) -> String {
     arguments
         .next()
@@ -119,9 +133,13 @@ pub(super) fn run_window_with(
     let window = create_window()?;
     let mut app = App::new(window, Settings::default());
     match crate::model::load_settings() {
-        Ok(Some(settings)) => {
+        Ok(Some(mut settings)) => {
+            let notes = settings.repair();
             app.settings = settings;
             app.load_vin();
+            for note in notes {
+                app.log(note.to_owned());
+            }
         }
         Ok(None) => {}
         Err(error) => {

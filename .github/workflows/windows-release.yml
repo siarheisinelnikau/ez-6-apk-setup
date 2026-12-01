@@ -4,10 +4,20 @@ on:
   push:
     branches: [main]
     tags: ['v*']
+  # Format, lints and tests gate a pull request before it reaches main. The
+  # release draft below only ever runs for a pushed tag.
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # A newer push to the same branch makes an older run pointless; a tag build
+  # is a release and is never cancelled.
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
   build:

@@ -76,7 +76,7 @@ mod state;
 mod tests;
 mod view_model;
 
-pub use startup::run;
+pub use startup::{report_failure, run};
 
 const CLASS: &str = "MazdaEZ6Installer.Window";
 const WAKE: u32 = WM_APP + 1;
@@ -326,12 +326,13 @@ impl App {
     fn refresh_pins(&mut self, date: time::Date) {
         self.pin_date = date;
         // An "any length" preference is about accepting a code somebody else
-        // issued; the code this car's own menu asks for is the short one.
+        // issued; the code this car's own menu asks for follows the firmware
+        // the prefix stands for.
         let length = self
             .settings
             .code_length
             .exact()
-            .unwrap_or(pin::BASE_LENGTH);
+            .unwrap_or_else(|| pin::length_for_prefix(&self.settings.prefix));
         self.pins = pin::pins(date, &self.settings.prefix, self.vin_value(), length);
     }
 
