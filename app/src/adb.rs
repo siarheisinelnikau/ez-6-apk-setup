@@ -860,7 +860,7 @@ const HELPER_FAILED: &str = "failed=";
 const HELPER_UNCONFIRMED: &str = "unconfirmed=";
 
 /// The helper prints `session=<id>` when it has created the installer session
-/// and `committed=<id>` after Android confirms that same session and version.
+/// and `committed=<id>` once the package manager reports the requested version.
 fn parse_committed_session(output: &str) -> Result<u64> {
     if let Some(reason) = parse_failure(output) {
         bail!("{reason}");

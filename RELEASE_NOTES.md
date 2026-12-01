@@ -21,6 +21,7 @@
 - `scripts/prepare-adb.ps1` runs in Windows PowerShell 5.1 and prints the checksum it found on a mismatch; `scripts/build-helper.ps1` picks the newest Build-Tools by version, not by name. Pull requests to `main` run the format, lint and test checks.
 - `scripts/build-helper.ps1` takes a Build-Tools or platform version (`-BuildTools 35.0.0`) as readily as a directory, and names the toolchain that wrote the dex: the bundled file comes from Build-Tools 35.0.0, and a newer `d8` builds an equivalent file of a different size. The manual build quoted in both READMEs now runs as written, and says what the script really needs and where its result lands.
 - `build.rs` rebuilds the executable when `MAZDA_EZ6_RELEASE_REPOSITORY` changes, as it already did for `MAZDA_EZ6_UPDATE_KEY`; changing it had been keeping the repository baked into the old EXE. Dependabot proposes crate upgrades next to the pinned actions, and the README says in plain terms what an update needs to be offered at all.
+- InstallHelper reads its answer back from the package manager instead of watching the system for it. The global `PackageInstaller` session callback and its handler thread are gone, so the only thing the helper leaves registered in Android is the session it created itself — `commit()` refuses to run without an `IntentSender`, so it is handed a broadcast nobody listens for. A session Android closed without the requested version now answers `failed=` after a five second grace, rather than the wait running to its end; the bundled dex is rebuilt from the changed source.
 
 ## 0.2.0
 

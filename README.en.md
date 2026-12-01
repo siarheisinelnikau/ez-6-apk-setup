@@ -102,7 +102,7 @@ To rebuild the bundled file, run `scripts/build-helper.ps1`: it compiles `docs/I
 ./scripts/build-helper.ps1 -BuildTools 35.0.0 -Platform android-35
 ```
 
-A manual build does the same thing by hand. `d8` lives in `build-tools\<version>` and is usually not on `PATH`, and `--output` takes a directory that already exists. Every compiled class has to be passed — `InstallHelper$SessionResult.class` and the anonymous `InstallHelper$1.class` included:
+A manual build does the same thing by hand. `d8` lives in `build-tools\<version>` and is usually not on `PATH`, and `--output` takes a directory that already exists. Every class `javac` produces has to be passed — today that is a single `InstallHelper.class`, but anonymous classes such as `InstallHelper$1.class` must not be dropped, so the command below takes everything in `classes`:
 
 ```powershell
 $sdk = 'C:\Android\Sdk'; $jar = "$sdk\platforms\android-35\android.jar"
@@ -146,7 +146,7 @@ Upload both the utility and the APKs to `/data/local/tmp` on the head unit only.
 adb shell 'CLASSPATH=/data/local/tmp/InstallHelper.dex app_process /system/bin InstallHelper /data/local/tmp/app.apk <package> <versionCode>'
 ```
 
-Success prints `session=…` and `committed=…` with the same session ID. Android must confirm that session and the package manager must report the requested version. To verify the installed package independently:
+Success prints `session=…` and `committed=…` with the same session ID: the helper waits until the package manager reports the requested version. To verify the installed package independently:
 
 ```powershell
 adb shell 'pm list packages -3'
@@ -207,8 +207,8 @@ Notes:
 | `System server has no access to read file … fuse` | The APK is in `/sdcard` | Move it to `/data/local/tmp` |
 | `INSTALL_FAILED_VERSION_DOWNGRADE` | The APK is older than the installed version | Uninstall the app, then install again |
 | `session=…` printed but no package | The package name or `versionCode` passed to the utility is wrong — that is what it waits for | Re-check the values from `aapt dump badging`, retry |
-| `failed=…` | The helper could not stage the APK or Android reported a failed session | Read the helper response and the head unit log |
-| `unconfirmed=…` | The final session result or the expected version could not be verified | Check installed versions before retrying |
+| `failed=…` | The helper could not stage the APK, or Android closed the session without the requested version | Read the helper response and the head unit log |
+| `unconfirmed=…` | The requested version had not appeared by the end of the wait | Check installed versions before retrying |
 | Service PIN rejected | The code is tied to the head unit's date | Enter the code for the current date |
 
 The shell password is stored as plain text in `%LOCALAPPDATA%\MazdaEZ6Installer\settings.json`.

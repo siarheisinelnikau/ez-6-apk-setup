@@ -102,7 +102,7 @@ adb shell ls -l /data/local/tmp/InstallHelper.dex
 ./scripts/build-helper.ps1 -BuildTools 35.0.0 -Platform android-35
 ```
 
-Ручная сборка делает то же самое. `d8` лежит в `build-tools\<версия>` и в PATH его обычно нет, а параметр `--output` принимает уже созданный каталог. Передать нужно все скомпилированные классы — и `InstallHelper$SessionResult.class`, и анонимные `InstallHelper$1.class`:
+Ручная сборка делает то же самое. `d8` лежит в `build-tools\<версия>` и в PATH его обычно нет, а параметр `--output` принимает уже созданный каталог. Передавать нужно все классы, которые соберёт `javac` — сейчас это один `InstallHelper.class`, но анонимные вида `InstallHelper$1.class` терять нельзя, поэтому ниже берётся всё из `classes`:
 
 ```powershell
 $sdk = 'C:\Android\Sdk'; $jar = "$sdk\platforms\android-35\android.jar"
@@ -146,7 +146,7 @@ adb shell chmod 644 /data/local/tmp/InstallHelper.dex
 adb shell 'CLASSPATH=/data/local/tmp/InstallHelper.dex app_process /system/bin InstallHelper /data/local/tmp/app.apk <пакет> <versionCode>'
 ```
 
-При успехе `session=…` и `committed=…` содержат один и тот же номер сессии. Android должен подтвердить успех этой сессии, а менеджер пакетов — запрошенную версию. Установленный пакет можно сверить отдельно:
+При успехе `session=…` и `committed=…` содержат один и тот же номер сессии: помощник добивается, чтобы менеджер пакетов начал показывать запрошенную версию. Установленный пакет можно сверить отдельно:
 
 ```powershell
 adb shell 'pm list packages -3'
@@ -207,8 +207,8 @@ adb logcat -d -v time | Select-String -Pattern 'Integrity check passed|PACKAGE_A
 | `System server has no access to read file … fuse` | APK лежит в `/sdcard` | Перенести в `/data/local/tmp` |
 | `INSTALL_FAILED_VERSION_DOWNGRADE` | APK старее установленной версии | Удалить приложение, поставить заново |
 | `session=…` есть, пакета нет | Неверно указаны имя пакета или `versionCode` — утилита ждёт именно их | Сверить данные из `aapt dump badging`, повторить установку |
-| `failed=…` | Помощник не смог подготовить APK или Android сообщил о сбое сессии | Посмотрите ответ помощника и журнал ГУ |
-| `unconfirmed=…` | Не удалось подтвердить результат сессии или ожидаемую версию | Сверьте установленные версии перед повтором |
+| `failed=…` | Помощник не смог подготовить APK, либо Android закрыл сессию, не установив запрошенную версию | Посмотрите ответ помощника и журнал ГУ |
+| `unconfirmed=…` | Запрошенная версия так и не появилась за отведённое время | Сверьте установленные версии перед повтором |
 | Сервисный код не принят | Код привязан к дате на экране ГУ | Ввести код для текущей даты |
 
 Пароль оболочки хранится в открытом виде в `%LOCALAPPDATA%\MazdaEZ6Installer\settings.json`.

@@ -4,8 +4,6 @@ import android.content.Intent;
 import android.content.pm.PackageInstaller;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
-import android.os.Handler;
-import android.os.HandlerThread;
 import android.os.Looper;
 import android.os.SystemClock;
 
@@ -25,9 +23,13 @@ import java.io.OutputStream;
  *
  * The Windows app reads the session and terminal verdict from stdout.
  *   session=<id>       a PackageInstaller session was created
- *   committed=<id>     this session succeeded and its version was verified
- *   failed=<text>      staging failed or Android reported a failed session
- *   unconfirmed=<text> Android did not confirm the requested installation
+ *   committed=<id>     the requested version is installed
+ *   failed=<text>      staging failed, or Android closed the session without it
+ *   unconfirmed=<text> the requested version was not seen before the wait ended
+ *
+ * The outcome is read back from the package manager. The helper registers no
+ * session callback and receives no broadcast; commit() is handed an IntentSender
+ * only because it refuses to commit without one.
  */
 public class InstallHelper {
     /** The commit is asynchronous; how long to wait for the package before
@@ -37,6 +39,10 @@ public class InstallHelper {
      *  The Windows app allows two per MiB for the copy and this wait. */
     private static final long INSTALL_MS_PER_MIB = 1_000L;
     private static final long POLL_INTERVAL_MS = 500L;
+    /** Android does not close the session and publish the package in one
+     *  step, so the requested version is still waited for this long after the
+     *  session has been closed. */
+    private static final long SESSION_CLOSED_GRACE_MS = 5_000L;
 
     public static void main(String[] args) {
         try {
@@ -97,14 +103,8 @@ public class InstallHelper {
         System.out.println("session=" + sessionId);
         System.out.flush();
 
-        HandlerThread callbacks = new HandlerThread("InstallHelper-result");
-        callbacks.start();
-        SessionResult result = new SessionResult(sessionId);
         boolean submitted = false;
-        boolean registered = false;
         try {
-            installer.registerSessionCallback(result, new Handler(callbacks.getLooper()));
-            registered = true;
             try (PackageInstaller.Session session = installer.openSession(sessionId)) {
                 try (FileInputStream in = new FileInputStream(apkPath);
                         OutputStream out = session.openWrite("base.apk", 0, -1)) {
@@ -117,8 +117,11 @@ public class InstallHelper {
                     session.fsync(out);
                 }
 
-                // commit needs an IntentSender. SessionCallback supplies the
-                // result without registering a broadcast receiver.
+                // commit() insists on an IntentSender to report to and has no
+                // overload without one, so it is handed a broadcast nobody
+                // listens for. The answer is read back from the package
+                // manager below; apart from the session this process created,
+                // the helper leaves nothing registered in the system.
                 PendingIntent pending = PendingIntent.getBroadcast(
                         shellCtx,
                         sessionId,
@@ -128,22 +131,36 @@ public class InstallHelper {
                 submitted = true;
             }
 
-            // Version polling independently checks the installed state. It
-            // cannot prove that this particular session succeeded.
+            // The commit is asynchronous, so the requested version is waited
+            // for rather than assumed. Android closes the session once it has
+            // finished with it, and a session it closed without leaving the
+            // requested version behind was refused: waiting longer will not
+            // change that answer.
             long deadline = SystemClock.elapsedRealtime() + INSTALL_TIMEOUT_MS
                     + new File(apkPath).length() / (1024 * 1024) * INSTALL_MS_PER_MIB;
             long installed;
+            long closedAt = 0;
             for (;;) {
-                if (Boolean.FALSE.equals(result.success)) {
-                    System.out.println("failed=Android reported failure for session " + sessionId);
-                    return;
-                }
                 installed = versionCode(pm, name);
-                if (Boolean.TRUE.equals(result.success) && installed == versionCode) {
+                if (installed == versionCode) {
                     System.out.println("committed=" + sessionId);
                     return;
                 }
-                long remaining = deadline - SystemClock.elapsedRealtime();
+                long now = SystemClock.elapsedRealtime();
+                if (installer.getSessionInfo(sessionId) == null) {
+                    if (closedAt != 0 && now - closedAt >= SESSION_CLOSED_GRACE_MS) {
+                        System.out.println("failed=Android closed session " + sessionId
+                                + " without " + name + " version " + versionCode + " ("
+                                + (installed < 0 ? "package absent" : "observed version " + installed) + ")");
+                        return;
+                    }
+                    if (closedAt == 0) {
+                        closedAt = now;
+                    }
+                } else {
+                    closedAt = 0;
+                }
+                long remaining = deadline - now;
                 if (remaining <= 0) {
                     break;
                 }
@@ -152,7 +169,7 @@ public class InstallHelper {
             System.out.println("unconfirmed=session " + sessionId + " for " + name
                     + " version " + versionCode + " ("
                     + (installed < 0 ? "package absent at last check" : "observed version " + installed)
-                    + ", " + (result.success == null ? "no session result" : "version not verified") + ")");
+                    + ")");
         } catch (Throwable e) {
             if (!submitted) {
                 throw e;
@@ -167,16 +184,7 @@ public class InstallHelper {
             } catch (RuntimeException e) {
                 System.err.println("Abandoning session: " + e);
             } finally {
-                try {
-                    if (registered) {
-                        installer.unregisterSessionCallback(result);
-                    }
-                } catch (RuntimeException e) {
-                    System.err.println("Unregistering session callback: " + e);
-                } finally {
-                    callbacks.quitSafely();
-                    System.out.flush();
-                }
+                System.out.flush();
             }
         }
     }
@@ -191,23 +199,4 @@ public class InstallHelper {
         }
     }
 
-    private static final class SessionResult extends PackageInstaller.SessionCallback {
-        private final int expectedSession;
-        volatile Boolean success;
-
-        SessionResult(int expectedSession) {
-            this.expectedSession = expectedSession;
-        }
-
-        @Override public void onCreated(int sessionId) {}
-        @Override public void onBadgingChanged(int sessionId) {}
-        @Override public void onActiveChanged(int sessionId, boolean active) {}
-        @Override public void onProgressChanged(int sessionId, float progress) {}
-
-        @Override public void onFinished(int sessionId, boolean success) {
-            if (sessionId == expectedSession) {
-                this.success = success;
-            }
-        }
-    }
 }
