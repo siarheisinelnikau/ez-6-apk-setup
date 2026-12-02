@@ -1,23 +1,39 @@
-# EZ‑6 APK Setup
+# EZ‑6 APK Setup, Language & Time Zone
 
 [Русская версия](README.md)
 
-This Windows app installs APKs on the Mazda EZ‑6 head unit and opens its language and time zone settings. APK installation was tested on firmware `V1.2.18.58`.
-
-**Use at your own risk.**
-
-## How to use
-
-1. Run `EZ6APKSetup-vVERSION.exe` on a Windows x64 PC.
-2. Enter the last four digits of your VIN. Connect the PC to the head unit with a USB‑A to USB‑A diagnostic data cable with the power line disconnected. Enable [USB Device mode](docs/DEVICE_MODE.md) and wait for the app to connect.
-3. To install apps, select **Add APKs…**, choose the files, and open **Maintenance steps…**. Review the list and select **Install**.
-4. To change the language or time zone, select **Language, time zone** and make your changes on the head unit screen.
-
-![Main screen with connection status, APK list, and command log](docs/screenshots/main.png)
-
-![Maintenance steps and command log](docs/screenshots/progress.png)
-
 ![Startup screen with a Mazda EZ‑6 and a laptop](docs/screenshots/startup.png)
+
+![Home screen with connection checks, an APK list, and the command log](docs/screenshots/main.png)
+
+Open **Preferences** and clear **Show splash screen on launch** to go straight to the workspace. Launching the application again brings the existing window forward.
+
+*The screenshots use sample connection and file data.*
+
+## What the app does
+
+> **Disclaimer.** The utility touches the firmware as little as possible: APK files are installed into `/data` with the built-in `PackageInstaller`, and the system partitions, the bootloader, and the head unit settings stay untouched. Even so, the author accepts no responsibility for any consequences of using this software — including firmware faults, data loss, or unexpected head unit behaviour. Use it at your own risk.
+
+The main use for this Windows utility is installing third-party APKs on the Mazda EZ‑6 head unit. The workflow was tested on firmware `V1.2.18.58`. The app checks the USB connection, reads the APK manifests and compares them with the installed packages, deploys the installer helper to the head unit, transfers the selected APKs, and installs them with the built-in `PackageInstaller`. It also opens Android Settings on the car's screen. The command log on the right shows the commands and the head unit's responses; the animated demo walks through the same stages with sample data.
+
+**Language and time zone.** Select **Language, time zone** in the app, then choose the language and time zone in the head unit's built-in Android Settings. An authorized ADB connection is enough. Changing these settings requires no firmware flashing, APK transfer, or restart.
+
+**APK files.** Choose the files on your PC. The app reads their manifests and shows which packages already match the requested version, which have a different version, and which are missing. The additional installation steps depend on the head unit firmware: the demo illustrates them with sample data, and the full manual workflow is described below in **Manual steps without EZ‑6 APK Setup**.
+
+## Requirements
+
+- A Windows x64 PC or laptop.
+- A USB‑A to USB‑A diagnostic data cable.
+- The service code issued for your head unit, which you enter in the head unit's service menu. From the last four VIN digits the app shows a calculated code for yesterday, today, and tomorrow on the head unit's clock (UTC+8); clicking a code copies it. Set the prefix and the code length of your firmware in **Preferences**: an empty prefix and 8 characters for the EZ-6 before OS 3.0, `C385` or `C385_MCA` and 12 characters for OS 3.1 and newer. The formula and worked examples are in the Russian setup guide. See [USB Device mode](docs/DEVICE_MODE.md).
+
+Run the standalone EXE. It includes `adb.exe`, `AdbWinApi.dll`, and `AdbWinUsbApi.dll`. The app extracts them to its directory under `%LOCALAPPDATA%` when it first needs ADB.
+
+## Using the app
+
+1. Enter the last four VIN digits. A saved VIN completes this step. The calculated service codes for yesterday, today, and tomorrow on the head unit's clock appear beside them.
+2. Connect the PC using the diagnostic cable and switch USB from **Host** to **Device** in the head unit's service menu, entering your issued service code if prompted. The app starts its bundled ADB and waits for one device with the `device` status. You can cancel the wait and retry. The ADB shell password is stored in preferences (the default is `*2@#Shell`) and is supplied by the app for head unit commands; if a command still answers `Please enter password` after a reboot, enter the password manually once — the authorization holds until the next reboot.
+3. Select **Language, time zone** and make your changes on the head unit screen.
+4. To compare versions, choose **Add APKs…** and open **Maintenance steps**. The app reads APK manifests on the PC, confirms the same head unit is connected, and compares package names and version codes. Matching versions are marked as already installed. When something needs to be installed or updated, press **Install**: the app checks the installer helper, transfers the APKs, installs them, and compares the versions again.
 
 ## Manual steps without EZ‑6 APK Setup
 
@@ -200,6 +216,54 @@ Notes:
 | Service PIN rejected | The code is tied to the head unit's date | Enter the code for the current date |
 
 The shell password is stored as plain text in `%LOCALAPPDATA%\MazdaEZ6Installer\settings.json`.
+
+## Demo and command log
+
+The demo animates preparation, restart, reconnection, APK transfer, installation, and verification. The restart and reconnection steps mirror the first installation of a new package: after the head unit reboots, USB returns to Host mode and the connection is restored. Each step can show a success, a failure, or a retry using sample data.
+
+```powershell
+.\EZ6APKSetup-vVERSION.exe --demo en graphite
+```
+
+To walk the real installation steps without a head unit, start the installer against an emulated one. It answers the commands of the installation workflow — shell authorization, checking and uploading the installer helper, transferring an APK, installing it, and reading the versions back — and reports the commands it was never taught, such as removing applications, in the command log.
+
+```powershell
+.\EZ6APKSetup-vVERSION.exe --emulated-head-unit
+```
+
+![Maintenance steps and command log](docs/screenshots/progress.png)
+
+**Copy** sends the contents of the command log to the clipboard. Clearing the log requires confirmation.
+
+## Program updates
+
+The app checks the repository that built it. Before offering an update, it verifies the signature over the version, executable name, and SHA-256 checksum against the publisher key built into the EXE. The downloaded executable must match that verified checksum. The previous executable is kept until the new version confirms startup, so it can be restored if startup fails.
+
+If the update check fails, see the `Update check: …` entry in the command log. A build without `MAZDA_EZ6_UPDATE_KEY` labels the update source as unconfigured. For manual updates, download the EXE from the release page and replace the current one. Settings and logs are stored in `%LOCALAPPDATA%\MazdaEZ6Installer\`.
+
+## Build and release
+
+Use Rust 1.88 or newer, PowerShell 7, and the Windows MSVC toolchain; `rust-toolchain.toml` pins the version CI builds and lints with, and rustup installs it with `rustup toolchain install`. The first step downloads a pinned ADB version, verifies the archive's SHA‑256 checksum, and prepares the files to embed in the EXE.
+
+```powershell
+./scripts/prepare-adb.ps1
+cargo test --manifest-path app/Cargo.toml --locked
+cargo build --manifest-path app/Cargo.toml --release --locked
+```
+
+Build with `--features dev-tools` to use `--screenshot <png> <screen>` and `--render-diagnostics <json> [--no-splash]`. Release builds omit both tools.
+
+GitHub Actions runs the tests and builds `EZ6APKSetup-vVERSION.exe` with a SHA-256 checksum. The tests verify the recorded hashes of the helper source and bundled DEX before packaging. A tag matching the version in `Cargo.toml` creates a draft release. The updater uses the repository that built the executable. Set the Actions variable `MAZDA_EZ6_RELEASE_REPOSITORY` to override it, or set the same environment variable at build time for a local build. Use `owner/repository` format.
+
+For private releases, launch the application with `MAZDA_EZ6_RELEASE_TOKEN` in its process environment. Use a fine-grained GitHub token restricted to the release repository with read-only **Contents** permission. The token is read at runtime. Public release repositories support anonymous checks and downloads.
+
+The updater installs only a release signed with the publisher's key: the SHA-256 checksum next to the EXE only proves that the download is intact. Create the key pair once and keep the private key file offline:
+
+```powershell
+./scripts/new-update-key.ps1 -PrivateKeyPath D:\keys\ez6-update.key
+```
+
+Put the printed public key into the Actions variable `MAZDA_EZ6_UPDATE_KEY` (it is built into the EXE), and the contents of the key file into the Actions secret `MAZDA_EZ6_UPDATE_SIGNING_KEY`. A tag build then signs the EXE with `scripts/sign-update.ps1` and publishes `EZ6APKSetup-vVERSION.exe.sig` next to it; without the variable and the secret the tag build fails. A build without `MAZDA_EZ6_UPDATE_KEY` reports the update source as unconfigured and offers no updates.
 
 ## Apps for the head unit
 
