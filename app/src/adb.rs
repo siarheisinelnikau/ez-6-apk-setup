@@ -560,13 +560,32 @@ impl Adb {
                 staged.sync_all()?;
             }
             self.push_file(serial, &local, unlock::SCRIPT, log)?;
-            let output = self.shell(
+            // A script that outlives its wait is not automatically a failure:
+            // it may have switched the property before the shell went quiet,
+            // and the read-back below — not the script's exit — is the
+            // verdict. Everything the script printed before the timeout is
+            // kept as the cross-check it was always meant to be.
+            let output = match self.shell(
                 serial,
                 &["sh", unlock::SCRIPT],
                 password,
                 UNLOCK_TIMEOUT,
                 log,
-            )?;
+            ) {
+                Ok(output) => output,
+                Err(error) => match error.downcast::<TimedOut>() {
+                    Ok(timed_out) => {
+                        log(
+                            "< The unlock script outlived its wait — the read-back decides"
+                                .to_owned(),
+                        );
+                        timed_out.output
+                    }
+                    Err(error) => {
+                        return Err(error).context("Run the unlock script on the head unit");
+                    }
+                },
+            };
             let answer = text(&output);
             // The property is read again by its own command, not taken from
             // what the script printed: a script that died halfway still prints
@@ -1774,6 +1793,105 @@ exit /b 0
             panic!("a refusal must be reported as one, got {state:?}");
         };
         assert!(reason.contains("Permission denied"), "{reason}");
+        Ok(())
+    }
+
+    /// When the script itself reports that the system shell never answered,
+    /// the blocked unlock names it: the reason in the log is the script's own
+    /// note, not a bare "it did not work".
+    #[test]
+    fn a_blocked_unlock_carries_the_scripts_own_reason() -> Result<()> {
+        let head = emulator::Head::scripted(
+            r#"if "%~4"=="id" (
+  echo uid=2000^(shell^)
+  exit /b 0
+)
+if "%~4"=="getprop" (
+  echo true
+  exit /b 0
+)
+if "%~4"=="settings" (
+  echo null
+  exit /b 0
+)
+if "%~4"=="sh" (
+  echo note=the system shell on port 4321 failed to switch the property
+  echo prop=true
+  echo setting=null
+  exit /b 0
+)
+exit /b 0
+"#, 
+        )?;
+        let mut log = Vec::new();
+        let state = head
+            .adb()
+            .unlock_installs("EMULATOR", "fixture", &mut |entry| log.push(entry))?;
+        let UnlockState::Blocked(reason) = state else {
+            panic!("a silent listener must be reported as one, got {state:?}");
+        };
+        assert!(
+            reason.contains("failed to switch the property"),
+            "{reason}"
+        );
+        Ok(())
+    }
+
+    /// A script that outlives its wait is decided by the read-back, not by
+    /// the timeout: the head unit switched the property before the shell went
+    /// quiet, so the unlock counts even though the script never exited.
+    #[test]
+    fn an_unlock_script_that_outlives_its_wait_is_decided_by_the_read_back() -> Result<()> {
+        // The property reads on until the script raises the flag, then off; the
+        // script prints its verdict and hangs past the unlock wait.
+        let head = emulator::Head::scripted(
+            r#"if "%~1"=="devices" goto :devices
+if "%~3"=="push" exit /b 0
+if "%~4"=="id" goto :id
+if "%~4"=="getprop" goto :getprop
+if "%~4"=="settings" goto :settings
+if "%~4"=="sh" goto :sh
+exit /b 0
+
+:devices
+echo List of devices attached
+echo EMULATOR device
+exit /b 0
+
+:id
+echo uid=2000^(shell^)
+exit /b 0
+
+:getprop
+if exist "unlocked.flag" (
+  echo false
+) else (
+  echo true
+)
+exit /b 0
+
+:settings
+echo null
+exit /b 0
+
+:sh
+echo prop=false
+echo setting=null
+type nul >"unlocked.flag"
+ping -n 92 127.0.0.1 >nul
+exit /b 0
+"#, 
+        )?;
+        let mut log = Vec::new();
+        let state = head
+            .adb()
+            .unlock_installs("EMULATOR", "fixture", &mut |entry| log.push(entry))?;
+        assert_eq!(state, UnlockState::Unlocked, "{state:?}");
+        assert!(
+            log.iter()
+                .any(|line| line.contains("outlived its wait")),
+            "the timeout is reported, not swallowed: {log:?}"
+        );
         Ok(())
     }
 

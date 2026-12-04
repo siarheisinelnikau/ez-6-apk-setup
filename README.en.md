@@ -103,6 +103,8 @@ After the script, the property is read back by its **own** `getprop` command rat
 
 **Nothing restarts on its own.** Applying the property takes a framework restart (`ctl.restart zygote`), which sends USB back to Host on this head unit. So it is asked for only once an installation has been refused while the property already reads `false` — which means the install service is still running on the value it read at its own startup. After the restart, restore USB Device and run the stage again.
 
+**When a command in the script does not go through, the unlock names it.** Both `toybox nc` connection attempts carry a ten-second timeout, so a listener that never answers holds the script for ten seconds at most instead of forever. If the property still reads `true` afterwards, the script prints a `note=` line saying the system shell failed to switch it, and that line becomes the reason of the `Blocked` result — never a bare "it did not work". A script that outlives the ninety-second wait is not automatically a failure either: the property is read back with its own `getprop`, and when it reads `false` with a clean setting, the unlock counts. The verdict is always the read-back, not the script's exit, and every line of the script is idempotent, so re-running the stage is safe whatever happened the first time.
+
 ### How the app installs
 
 The app installs with a plain `adb shell pm install -r` — the way MazdaUnlock, the utility this workflow was proved on, installs. An earlier version of this program bundled a Java helper (`InstallHelper.dex`) that drove the `PackageInstaller` API by hand; once the property above reads `false` it buys nothing, and the helper was dropped along with its build script.

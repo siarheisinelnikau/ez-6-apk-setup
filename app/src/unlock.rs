@@ -119,10 +119,12 @@ monkey -p com.android.settings -c android.intent.category.LAUNCHER 1 >/dev/null 
 sleep 2
 
 # Through the raised shell: the property an ordinary shell may not write, then
-# the same property read back. `-w` keeps a listener that never answered from
-# holding the script; the fallback runs a listener without that option.
+# the same property read back. Both attempts carry `-w 10`, so a listener that
+# never answers — the connection that does not go through — holds the script
+# for ten seconds at most instead of forever, and the property read-back below
+# reports it as the blocked unlock it is.
 printf 'id\nsetprop %s %s\ngetprop %s\nexit\n' "$PROPERTY" "$OFF" "$PROPERTY" \
-  | toybox nc -w 10 127.0.0.1 "$PORT" || toybox nc 127.0.0.1 "$PORT"
+  | toybox nc -w 10 127.0.0.1 "$PORT" || toybox nc -w 10 127.0.0.1 "$PORT"
 sleep 1
 
 # Nothing is left armed: the setting is deleted, and deleted again when the
@@ -132,6 +134,14 @@ settings delete global "$SETTINGS"
 if [ "$(settings get global "$SETTINGS")" != "null" ]; then
   settings delete global "$SETTINGS"
   sleep 1
+fi
+
+# A blocked unlock has to name itself. When the property still reads on, the
+# system shell never switched it — the listener never answered, or SELinux
+# refused the write — and the log gets a reason instead of silence. The word
+# "failed" is what the reader of this answer scans for.
+if [ "$(getprop $PROPERTY)" != "$OFF" ]; then
+  echo "note=the system shell on port $PORT failed to switch $PROPERTY to $OFF"
 fi
 
 echo "prop=$(getprop $PROPERTY)"
@@ -157,6 +167,10 @@ pub fn reported<'a>(output: &'a str, key: &str) -> Option<&'a str> {
 
 #[cfg(test)]
 mod tests {
+    #![expect(
+        clippy::expect_used,
+        reason = "a test reports a problem by panicking, and expect is the shortest way to say which assertion failed"
+    )]
     use super::*;
     use anyhow::Result;
 
@@ -239,6 +253,33 @@ mod tests {
             "{script}"
         );
         assert!(script.contains(r#"echo "setting=$(settings get global "$SETTINGS")""#));
+    }
+
+    /// A blocked unlock names itself: when the property still reads on, the
+    /// script says the system shell failed to switch it, and the word "failed"
+    /// is what the reader of the answer scans for. The note is printed only in
+    /// that case, so a successful unlock stays silent.
+    #[test]
+    fn a_blocked_unlock_names_the_shell_that_did_not_answer() {
+        let script = script();
+        assert!(
+            script.contains(
+                r#"if [ "$(getprop $PROPERTY)" != "$OFF" ]; then"#
+            ),
+            "the note is guarded by the property still reading on: {script}"
+        );
+        assert!(
+            script.contains("failed to switch $PROPERTY to $OFF"),
+            "the note carries the word the reader scans for: {script}"
+        );
+        // The note precedes the verdict lines, so it is part of the answer.
+        let note = script
+            .find("note=the system shell")
+            .expect("the note line is present");
+        let verdict = script
+            .find(r#"echo "prop="#)
+            .expect("the verdict line is present");
+        assert!(note < verdict, "the note is printed before the verdict");
     }
 
     /// The property is applied by restarting the framework, which drops USB.

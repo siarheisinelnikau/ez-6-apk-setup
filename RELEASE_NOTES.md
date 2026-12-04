@@ -10,6 +10,8 @@
 
 - An unlock reports what happened rather than claiming success. The property is read back with its own `getprop` after the script, a disagreement with the script's own answer is logged, and a property that refuses to change is reported with what the head unit said — `Permission denied` and the rest — instead of a bare "it did not work". A head unit whose property already reads `false` is planted with nothing at all.
 
+- A command in the unlock script that does not go through is handled without a guess. Both `toybox nc` attempts carry a ten-second timeout, so a listener that never answers holds the script for ten seconds at most; when the property still reads on, the script prints a `note=` line naming the failure and that line becomes the `Blocked` reason. A script that outlives the ninety-second wait is decided by the read-back rather than by its exit: a property that reads `false` with a clean setting still counts as unlocked. The verdict is always the read-back, and every line is idempotent, so re-running the stage is safe.
+
 - The framework restart is asked for on a refusal only. `ctl.restart zygote` applies the property and drops USB back to Host, so nothing performs it on the way to a working installation: when a package is rejected while the property already reads `false`, the head unit is restarted, the log says to restore USB Device, and the stage is run again.
 
 - Every throwable InstallHelper catches is reported on stdout. The stack traces and the reason `setInstallerPackageName` failed went to stderr, which the window never reads, so a rejected session arrived as a verdict with no cause; they are `note=` lines now, and a test fails on any reason printed to stderr.
