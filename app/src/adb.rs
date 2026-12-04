@@ -386,7 +386,7 @@ impl Adb {
         Ok(())
     }
 
-    /// Resolve a unique cable connection and bind install commands to its ADB transport.
+    /// Resolve the unique approved USB connection and return its current ADB transport ID.
     pub fn install_transport(&self, serial: &str, log: &mut impl FnMut(String)) -> Result<u64> {
         let output = self.run_with_timeout(&["devices", "-l"], Duration::from_secs(10), log)?;
         ensure!(

@@ -7,10 +7,23 @@ use anyhow::{bail, ensure, Context, Result};
 // Binary XML layout: AOSP libs/androidfw/include/androidfw/ResourceTypes.h.
 const XML: u16 = 0x0003;
 const STRING_POOL: u16 = 0x0001;
+const RESOURCE_MAP: u16 = 0x0180;
 const START_ELEMENT: u16 = 0x0102;
 const NO_STRING: u32 = u32::MAX;
 const ANDROID_NS: &str = "http://schemas.android.com/apk/res/android";
 const SPLITS_REQUIRED: &str = "This APK declares required splits. Select a complete standalone APK";
+
+// Nonzero IDs come from AOSP core/res/res/values/public-final.xml.
+const ROOT_ATTRIBUTES: [(&str, u32); 8] = [
+    ("package", 0),
+    ("split", 0),
+    ("sharedUserId", 0x0101_000b),
+    ("versionCode", 0x0101_021b),
+    ("versionName", 0x0101_021c),
+    ("versionCodeMajor", 0x0101_0576),
+    ("isSplitRequired", 0x0101_0591),
+    ("requiredSplitTypes", 0x0101_064e),
+];
 
 pub(super) fn read(bytes: &[u8]) -> Result<Metadata> {
     let xml = Chunk::read(bytes)?;
@@ -20,14 +33,40 @@ pub(super) fn read(bytes: &[u8]) -> Result<Metadata> {
     );
     let mut chunks = &xml.bytes[xml.header_size..];
     let mut pool = None;
+    let mut resource_map = None;
+    let mut nodes_started = false;
     while !chunks.is_empty() {
         let chunk = Chunk::read(chunks)?;
         match chunk.kind {
-            STRING_POOL => pool = Some(StringPool::read(&chunk)?),
+            STRING_POOL => {
+                ensure!(
+                    pool.is_none() && !nodes_started,
+                    "Misplaced or duplicate Android XML string pool"
+                );
+                pool = Some(StringPool::read(&chunk)?);
+            }
+            RESOURCE_MAP => {
+                ensure!(
+                    resource_map.is_none() && !nodes_started,
+                    "Misplaced or duplicate Android XML resource map"
+                );
+                ensure!(
+                    chunk.header_size.is_multiple_of(4) && chunk.bytes.len().is_multiple_of(4),
+                    "Invalid Android XML resource map size"
+                );
+                resource_map = Some(&chunk.bytes[chunk.header_size..]);
+            }
             START_ELEMENT => {
                 let pool = pool.context("Missing Android XML string pool")?;
-                return read_manifest(&chunk.bytes[chunk.header_size..], &pool);
+                let resource_map = resource_map.unwrap_or_default();
+                ensure!(
+                    resource_map.len() <= pool.offsets.len(),
+                    "Android XML resource map exceeds the string pool"
+                );
+                return read_manifest(&chunk.bytes[chunk.header_size..], &pool, resource_map);
             }
+            // Android reads its string pool and resource map before the first XML node.
+            0x0100..=0x017f => nodes_started = true,
             _ => {}
         }
         chunks = &chunks[chunk.bytes.len()..];
@@ -125,7 +164,7 @@ impl<'a> StringPool<'a> {
     }
 }
 
-fn read_manifest(element: &[u8], pool: &StringPool<'_>) -> Result<Metadata> {
+fn read_manifest(element: &[u8], pool: &StringPool<'_>, resource_map: &[u8]) -> Result<Metadata> {
     ensure!(
         pool.string(u32_at(element, 4)?)? == "manifest",
         "Missing Android manifest root"
@@ -147,11 +186,32 @@ fn read_manifest(element: &[u8], pool: &StringPool<'_>) -> Result<Metadata> {
     let mut version_name = None;
     let mut version_code = None;
     let mut version_major = None;
+    let mut seen = [false; ROOT_ATTRIBUTES.len()];
 
     for attribute in attributes.chunks_exact(size) {
         let namespace = u32_at(attribute, 0)?;
-        let name = pool.string(u32_at(attribute, 4)?)?;
-        if namespace == NO_STRING {
+        let namespace = (namespace != NO_STRING)
+            .then(|| pool.string(namespace))
+            .transpose()?;
+        let name_index = u32_at(attribute, 4)?;
+        let name = pool.string(name_index)?;
+        let resource_id = attribute_resource_id(resource_map, name_index)?;
+        let tracked = ROOT_ATTRIBUTES.iter().position(|&(attribute_name, id)| {
+            name == attribute_name && namespace.as_deref() == (id != 0).then_some(ANDROID_NS)
+        });
+        let agrees = match tracked {
+            Some(index) => resource_id == ROOT_ATTRIBUTES[index].1,
+            None => !ROOT_ATTRIBUTES
+                .iter()
+                .any(|&(_, id)| id != 0 && id == resource_id),
+        };
+        ensure!(agrees, "Conflicting Android manifest attribute resource ID");
+        if let Some(index) = tracked {
+            ensure!(!seen[index], "Duplicate Android manifest attribute {name}");
+            seen[index] = true;
+        }
+
+        if namespace.is_none() {
             match name.as_str() {
                 "package" => package = attribute_string(attribute, pool)?,
                 "split" => ensure!(
@@ -162,7 +222,7 @@ fn read_manifest(element: &[u8], pool: &StringPool<'_>) -> Result<Metadata> {
             }
             continue;
         }
-        if pool.string(namespace)? != ANDROID_NS {
+        if namespace.as_deref() != Some(ANDROID_NS) {
             continue;
         }
         match name.as_str() {
@@ -197,6 +257,16 @@ fn read_manifest(element: &[u8], pool: &StringPool<'_>) -> Result<Metadata> {
         version_name,
         version_code,
     })
+}
+
+fn attribute_resource_id(resource_map: &[u8], name_index: u32) -> Result<u32> {
+    let index = name_index as usize;
+    if index >= resource_map.len() / 4 {
+        return Ok(0);
+    }
+    let id = u32_at(resource_map, index * 4)?;
+    // Android T's published staged alias for requiredSplitTypes.
+    Ok(if id == 0x01df_0001 { 0x0101_064e } else { id })
 }
 
 fn attribute_string(attribute: &[u8], pool: &StringPool<'_>) -> Result<Option<String>> {

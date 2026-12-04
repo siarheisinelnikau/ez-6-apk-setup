@@ -320,6 +320,7 @@ pub(crate) mod tests {
             .flat_map(u32::to_le_bytes)
             .collect();
         let mut children = chunk(1, &header, &offsets);
+        children.extend(resource_map(&[0, 0, 0, 0x0101_021c, 0, 0x0101_021b]));
         let mut element = Vec::new();
         element.extend(u32::MAX.to_le_bytes());
         element.extend(0_u32.to_le_bytes());
@@ -478,25 +479,28 @@ pub(crate) mod tests {
     ];
     const NS: u32 = 6;
 
-    /// What aapt2 writes before the element: the resource ID map and the
-    /// `xmlns:android` declaration. The reader has to step over both.
-    fn aapt_preamble() -> Vec<Vec<u8>> {
-        let resource_map: Vec<u8> = [0x0101_021b_u32, 0x0101_021c]
-            .into_iter()
-            .flat_map(u32::to_le_bytes)
-            .collect();
+    fn resource_map(ids: &[u32]) -> Vec<u8> {
+        let payload: Vec<u8> = ids.iter().copied().flat_map(u32::to_le_bytes).collect();
+        chunk(0x0180, &[], &payload)
+    }
+
+    fn root_resource_map(additional_ids: &[u32]) -> Vec<u8> {
+        // The fixture uses zero entries for unmapped strings before a populated index.
+        let mut ids = vec![0, 0, 0, 0x0101_021c, 0, 0x0101_021b, 0, 0x0101_0576, 0];
+        ids.extend_from_slice(additional_ids);
+        resource_map(&ids)
+    }
+
+    fn android_namespace() -> Vec<u8> {
         let namespace: Vec<u8> = [8_u32, NS].into_iter().flat_map(u32::to_le_bytes).collect();
-        vec![
-            chunk(0x0180, &[], &resource_map),
-            chunk(0x0100, &[0; 8], &namespace),
-        ]
+        chunk(0x0100, &[0; 8], &namespace)
     }
 
     #[test]
     fn a_utf16_manifest_as_aapt_writes_it_is_read() {
         let manifest = manifest_with(
             string_pool(&MANIFEST_STRINGS, false),
-            &aapt_preamble(),
+            &[root_resource_map(&[]), android_namespace()],
             &[
                 (u32::MAX, 1, 0x03, 2),
                 (NS, 3, 0x03, 4),
@@ -512,6 +516,70 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn manifest_namespaces_and_version_resource_ids_must_agree() -> Result<()> {
+        let package = (u32::MAX, 1, 0x03, 2);
+        let version = (NS, 5, 0x10, 123);
+        for (resource_map, version_attribute) in [
+            (resource_map(&[]), version),
+            (resource_map(&[0, 0, 0, 0, 0, 0x0101_021c]), version),
+            (root_resource_map(&[]), (8, 5, 0x10, 123)),
+        ] {
+            let bytes = manifest_with(
+                string_pool(&MANIFEST_STRINGS, true),
+                &[resource_map],
+                &[package, version_attribute],
+            );
+            let error = manifest::read(&bytes)
+                .err()
+                .context("Accepted inconsistent manifest resource metadata")?;
+            assert!(
+                error.to_string().contains("attribute resource ID"),
+                "{error}"
+            );
+        }
+
+        let no_framework_attributes =
+            manifest_with(string_pool(&MANIFEST_STRINGS, true), &[], &[package]);
+        assert_eq!(manifest::read(&no_framework_attributes)?.version_code, None);
+        Ok(())
+    }
+
+    #[test]
+    fn manifest_rejects_ambiguous_resource_maps_and_duplicate_root_attributes() -> Result<()> {
+        let package = (u32::MAX, 1, 0x03, 2);
+        let version = (NS, 5, 0x10, 123);
+        for preamble in [
+            vec![root_resource_map(&[]), root_resource_map(&[])],
+            vec![android_namespace(), root_resource_map(&[])],
+            vec![chunk(0x0180, &[], &[0, 0, 0])],
+            vec![resource_map(&[0; 10])],
+        ] {
+            let bytes = manifest_with(
+                string_pool(&MANIFEST_STRINGS, true),
+                &preamble,
+                &[package, version],
+            );
+            let error = manifest::read(&bytes)
+                .err()
+                .context("Accepted a malformed XML resource map")?;
+            assert!(error.to_string().contains("resource map"), "{error}");
+        }
+
+        let bytes = manifest_with(
+            string_pool(&MANIFEST_STRINGS, true),
+            &[root_resource_map(&[])],
+            &[package, version, (NS, 5, 0x10, 124)],
+        );
+        let error = manifest::read(&bytes)
+            .err()
+            .context("Accepted two version attributes")?;
+        assert!(error
+            .to_string()
+            .contains("Duplicate Android manifest attribute"));
+        Ok(())
+    }
+
+    #[test]
     fn long_strings_use_the_long_length_form_in_both_encodings() {
         let name = format!("{}.sample", "a".repeat(200));
         // UTF-8 keeps a length in at most 15 bits; UTF-16 goes up to 31, and
@@ -523,7 +591,7 @@ pub(crate) mod tests {
             strings[4] = &version;
             let manifest = manifest_with(
                 string_pool(&strings, utf8),
-                &[],
+                &[root_resource_map(&[])],
                 &[(u32::MAX, 1, 0x03, 2), (NS, 3, 0x03, 4), (NS, 5, 0x10, 1)],
             );
             let metadata =
@@ -539,7 +607,7 @@ pub(crate) mod tests {
         strings[4] = "456";
         let as_text = manifest_with(
             string_pool(&strings, false),
-            &[],
+            &[root_resource_map(&[])],
             &[(u32::MAX, 1, 0x03, 2), (NS, 5, 0x03, 4)],
         );
         assert_eq!(manifest::read(&as_text).unwrap().version_code, Some(456));
@@ -547,7 +615,7 @@ pub(crate) mod tests {
         // manifest alone, so the version stays unknown rather than wrong.
         let as_reference = manifest_with(
             string_pool(&strings, false),
-            &[],
+            &[root_resource_map(&[])],
             &[(u32::MAX, 1, 0x03, 2), (NS, 5, 0x01, 0x7f0a_0001)],
         );
         assert_eq!(manifest::read(&as_reference).unwrap().version_code, None);
@@ -574,7 +642,14 @@ pub(crate) mod tests {
         ] {
             let bytes = manifest_with(
                 string_pool(&strings, false),
-                &[],
+                &[root_resource_map(&[
+                    0,
+                    0,
+                    0x0101_0591,
+                    0x0101_064e,
+                    0,
+                    0x0101_000b,
+                ])],
                 &[(u32::MAX, 1, 0x03, 2), (NS, 5, 0x10, 123), restriction],
             );
             let error = manifest::read(&bytes)
@@ -596,19 +671,27 @@ pub(crate) mod tests {
             "splitTypes",
             "abi",
         ]);
-        let bytes = manifest_with(
-            string_pool(&strings, false),
-            &[],
-            &[
-                (u32::MAX, 1, 0x03, 2),
-                (NS, 5, 0x10, 123),
-                (u32::MAX, 9, 0x03, 10),
-                (NS, 11, 0x12, 0),
-                (NS, 12, 0x03, 10),
-                (NS, 13, 0x03, 14),
-            ],
-        );
-        assert_eq!(manifest::read(&bytes)?.version_code, Some(123));
+        for required_split_types in [0x0101_064e, 0x01df_0001] {
+            let bytes = manifest_with(
+                string_pool(&strings, false),
+                &[root_resource_map(&[
+                    0,
+                    0,
+                    0x0101_0591,
+                    required_split_types,
+                    0x0101_064f,
+                ])],
+                &[
+                    (u32::MAX, 1, 0x03, 2),
+                    (NS, 5, 0x10, 123),
+                    (u32::MAX, 9, 0x03, 10),
+                    (NS, 11, 0x12, 0),
+                    (NS, 12, 0x03, 10),
+                    (NS, 13, 0x03, 14),
+                ],
+            );
+            assert_eq!(manifest::read(&bytes)?.version_code, Some(123));
+        }
         Ok(())
     }
 
@@ -618,7 +701,7 @@ pub(crate) mod tests {
     fn a_damaged_manifest_never_panics() {
         let manifest = manifest_with(
             string_pool(&MANIFEST_STRINGS, false),
-            &aapt_preamble(),
+            &[root_resource_map(&[]), android_namespace()],
             &[(u32::MAX, 1, 0x03, 2), (NS, 3, 0x03, 4), (NS, 5, 0x10, 123)],
         );
         for index in 0..manifest.len() {
