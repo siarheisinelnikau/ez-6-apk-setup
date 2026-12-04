@@ -530,6 +530,9 @@ impl Adb {
                     "< {} already reads false — the installer checks are off",
                     unlock::PROPERTY
                 ));
+                // A script left behind by an earlier blocked run is cleaned
+                // here too: the file is a delivery vehicle, not an artifact.
+                self.remove_unlock_script(serial, password, log);
                 return Ok(UnlockState::Ready);
             }
             Some(true) => log(format!(
@@ -586,6 +589,9 @@ impl Adb {
                     }
                 },
             };
+            // The script is a delivery vehicle: every run re-pushes it, so
+            // once the verdict is in the car keeps nothing of this stage.
+            self.remove_unlock_script(serial, password, log);
             let answer = text(&output);
             // The property is read again by its own command, not taken from
             // what the script printed: a script that died halfway still prints
@@ -735,7 +741,7 @@ impl Adb {
         log(format!("< Installing {package} version {version_code}"));
         let answer = self.shell(
             serial,
-            &["pm", "install", "-r", "-g", &remote],
+            &["pm", "install", "-r", &remote],
             password,
             sized_timeout(INSTALL_TIMEOUT, apk_size, INSTALL_RATE),
             log,
@@ -884,6 +890,33 @@ impl Adb {
             });
         if let Err(error) = result {
             log(format!("< Could not remove {remote}: {error:#}"));
+        }
+    }
+
+    /// Deletes the unlock script from the head unit once the stage is done
+    /// with it. The file is a delivery vehicle — every run re-pushes it — so
+    /// leaving it behind would be the one artifact this stage leaves on the
+    /// car, and a stale copy is one an operator can mistake for the source of
+    /// truth. Best effort: a script that lingers costs the car nothing.
+    fn remove_unlock_script(&self, serial: &str, password: &str, log: &mut impl FnMut(String)) {
+        let result = self
+            .shell(
+                serial,
+                &["rm", "-f", unlock::SCRIPT],
+                password,
+                SHELL_TIMEOUT,
+                log,
+            )
+            .and_then(|output| {
+                ensure!(
+                    output.status.success(),
+                    "ADB reported exit {}",
+                    output.status.code().unwrap_or(-1)
+                );
+                Ok(())
+            });
+        if let Err(error) = result {
+            log(format!("< Could not remove {}: {error:#}", unlock::SCRIPT));
         }
     }
 }
@@ -1270,7 +1303,7 @@ mod tests {
         // The expected version rides in the transferred file name, so the
         // emulated head unit can remember it; `pm install` itself stays plain.
         assert!(
-            calls.contains("shell pm install -r -g /data/local/tmp/com.example.sample-7.apk"),
+            calls.contains("shell pm install -r /data/local/tmp/com.example.sample-7.apk"),
             "{calls}"
         );
         assert!(
@@ -1753,6 +1786,12 @@ mod tests {
             .rfind(&format!("getprop {}", unlock::PROPERTY))
             .context(calls.clone())?;
         assert!(push < run && run < read, "{calls}");
+        // The script is a delivery vehicle: once the verdict is in it is
+        // removed from the head unit, after the read-back that proves it.
+        let removed = calls
+            .find(&format!("rm -f {}", unlock::SCRIPT))
+            .context(calls.clone())?;
+        assert!(run < removed, "the script outlives its run: {calls}");
         // The answer of the script is a cross-check, not the evidence.
         assert!(
             log.iter().any(|line| line.contains("prop=false")),
