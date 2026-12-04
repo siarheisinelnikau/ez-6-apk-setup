@@ -4,16 +4,17 @@
 //! the installer sends, so the live workflow can be walked through without a
 //! car: the same stand-in the tests put in place of `adb` is what
 //! `--emulated-head-unit` starts. The folder is the head unit's memory —
-//! whether the shell was authorized, which helper it holds, which packages
-//! are installed and at which version — and it goes away with the emulator.
+//! whether the shell was authorized, whether the installer was unlocked,
+//! which packages are installed and at which version — and it goes away with
+//! the emulator.
 //!
 //! Every command the head unit does not know ends in a failure code rather
 //! than a plausible answer, because a stand-in that guesses is worse than one
 //! that admits it was never taught the command.
 
-use super::{Adb, HELPER_DEX, HELPER_DEX_BYTES};
+use super::Adb;
 use anyhow::{Context, Result};
-use sha2::{Digest, Sha256};
+
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,21 +30,18 @@ pub struct Head {
 }
 
 impl Head {
-    /// A head unit as it comes to the shop: the installer helper is missing
-    /// and none of the applications the installer knows about are installed,
-    /// but it is not empty — a real head unit always answers `pm list
-    /// packages` with the software it was built with, and one that answers
-    /// with nothing is treated as a shell that never authorized.
+    /// A head unit as it comes to the shop: the installer is locked and none
+    /// of the applications the installer knows about are installed, but it is
+    /// not empty — a real head unit always answers `pm list packages` with
+    /// the software it was built with, and one that answers with nothing is
+    /// treated as a shell that never authorized.
     pub fn fresh() -> Result<Self> {
-        let checksum = format!("{:x}", Sha256::digest(HELPER_DEX_BYTES));
         let script = SCRIPT
             .replace("@@SERIAL@@", SERIAL)
-            .replace("@@HELPER@@", HELPER_DEX)
             .replace("@@PROPERTY@@", crate::unlock::PROPERTY)
             .replace("@@PROPERTY_ON@@", "true")
             .replace("@@PROPERTY_OFF@@", crate::unlock::PROPERTY_OFF)
-            .replace("@@SETTING@@", crate::unlock::SETTING)
-            .replace("@@CHECKSUM@@", &checksum);
+            .replace("@@SETTING@@", crate::unlock::SETTING);
         let head = Self::create(&script)?;
         for folder in ["state", "pushed", "installed"] {
             fs::create_dir(head.dir.join(folder)).context("Prepare the emulated head unit")?;
@@ -73,7 +71,7 @@ impl Head {
     }
 
     /// A head unit that answers every shell command with the given text,
-    /// standing in for the installer helper alone.
+    /// for the tests that need one specific answer and nothing else.
     #[cfg(test)]
     pub(crate) fn answering(response: &str) -> Result<Self> {
         let head =
@@ -93,6 +91,20 @@ impl Head {
     #[cfg(test)]
     pub(crate) fn write(&self, name: &str, contents: &[u8]) -> Result<()> {
         fs::write(self.dir.join(name), contents).context("Write to the emulated head unit")
+    }
+
+    /// The files the emulated head unit holds in a folder, for the tests that
+    /// read its memory rather than its command lines.
+    #[cfg(test)]
+    pub(crate) fn folder(&self, name: &str) -> Vec<String> {
+        fs::read_dir(self.dir.join(name))
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn create(script: &str) -> Result<Self> {
@@ -150,17 +162,15 @@ if "%~3"=="push" goto :push
 if not "%~3"=="shell" exit /b 92
 if "%~4"=="id" goto :identity
 if "%~4"=="password" goto :authorize
-if "%~4"=="pm" goto :packages
+if "%~4"=="pm" goto :pm
 if "%~4"=="am" goto :user
-if "%~4"=="ls" goto :helper
-if "%~4"=="sha256sum" goto :checksum
 if "%~4"=="chmod" exit /b 0
 if "%~4"=="rm" goto :cleanup
+if "%~4"=="logcat" goto :logcat
 if "%~4"=="getprop" goto :getprop
 if "%~4"=="settings" goto :setting
 if "%~4"=="setprop" exit /b 0
 if "%~4"=="sh" goto :unlock
-if "%~5"=="app_process" goto :install
 echo unsupported: %*
 exit /b 93
 
@@ -177,15 +187,20 @@ type nul >"state\authorized"
 echo PASSWORD IS RIGHT
 exit /b 1
 
-:packages
-if not "%~8"=="--user" exit /b 94
-if not "%~9"=="current" exit /b 95
-setlocal EnableDelayedExpansion
-for %%f in ("installed\*.apk") do (
-  set /p version=<"%%f"
-  echo package:%%~nf versionCode:!version!
+:pm
+if "%~5"=="list" (
+  if not "%~8"=="--user" exit /b 94
+  if not "%~9"=="current" exit /b 95
+  setlocal EnableDelayedExpansion
+  for %%f in ("installed\*.apk") do (
+    set /p version=<"%%f"
+    echo package:%%~nf versionCode:!version!
+  )
+  exit /b 0
 )
-exit /b 0
+if "%~5"=="install" goto :install
+echo unsupported: pm %*
+exit /b 94
 
 :user
 if "%~5"=="start" (
@@ -225,40 +240,38 @@ echo prop=@@PROPERTY_OFF@@
 echo setting=null
 exit /b 0
 
-:helper
-if exist "state\helper" exit /b 0
-exit /b 1
-
-:checksum
-if not exist "state\helper" exit /b 1
-echo @@CHECKSUM@@  @@HELPER@@
-exit /b 0
-
 :push
+rem A pushed file whose name holds a space arrives quoted: the quoted `for`
+rem keeps the file name whole, so the pushed copy lands under it.
 if not exist "%~4" exit /b 96
-if "%~5"=="@@HELPER@@" (
-  type nul >"state\helper"
-  exit /b 0
-)
 for %%f in ("%~5") do type nul >"pushed\%%~nxf"
 exit /b 0
 
 :install
-shift
-shift
-shift
-shift
-shift
-shift
-shift
-if not exist "state\helper" exit /b 97
-if not exist "pushed\%~2.apk" exit /b 98
->"installed\%~2.apk" echo %~3
-echo session=1
-echo committed=1
+rem A plain `pm install -r <apk>`: the transferred copy must be on the head
+rem unit, and the head unit then reports the package manager's own verdict.
+rem The expected version is not passed — the installed version is not known
+rem to the head unit here; the version check of the workflow decides it.
+rem The file name is read back through `for`, which strips the quotes of the
+rem command line: a batch parameter with a space in it would split `if`.
+setlocal EnableDelayedExpansion
+for %%f in ("%~8") do set "name=%%~nxf"
+if not exist "pushed\!name!" (
+  echo Failure [INSTALL_FAILED_INTERNAL_ERROR]
+  exit /b 98
+)
+>"installed\!name!" echo 1
+echo Performing Streamed Install
+echo Success
+exit /b 0
+
+:logcat
+type nul >"state\logcat"
 exit /b 0
 
 :cleanup
+rem The argument arrives quoted; `for` strips the quotes, so the copy the
+rem workflow asked to delete is the one this deletes.
 for %%f in ("%~6") do del /q "pushed\%%~nxf" 2>nul
 exit /b 0
 "#;
@@ -267,6 +280,46 @@ exit /b 0
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// A fixture path that carries spaces must not split the batch command:
+    /// the pushed copy lands whole, and a head unit that holds it answers
+    /// `pm install` the way the package manager does.
+    #[test]
+    fn a_pushed_file_with_a_space_in_its_name_installs_cleanly() -> Result<()> {
+        let head = Head::fresh()?;
+        let spaced = std::env::temp_dir().join(format!(
+            "mazda-adb-{}-fixture name with spaces.apk",
+            std::process::id()
+        ));
+        fs::write(&spaced, b"fixture")?;
+        let mut log = Vec::new();
+        head.adb().push_file("EMULATOR", &spaced, "/data/local/tmp/x.apk", &mut |line| log.push(line))?;
+        assert!(
+            head.folder("pushed").contains(&"x.apk".to_owned()),
+            "pushed: {:?}\nlog: {log:?}",
+            head.folder("pushed")
+        );
+        let answer = head.adb().shell(
+            "EMULATOR",
+            &["pm", "install", "-r", "-g", "/data/local/tmp/x.apk"],
+            "",
+            std::time::Duration::from_secs(10),
+            &mut |line| log.push(line),
+        )?;
+        assert!(
+            head.folder("pushed").contains(&"x.apk".to_owned()),
+            "pushed before the install: {:?}\nlog: {log:?}",
+            head.folder("pushed")
+        );
+        let stdout = String::from_utf8_lossy(&answer.stdout);
+        assert!(
+            stdout.contains("Success"),
+            "stdout: {stdout}\ncalls:\n{}",
+            head.calls()
+        );
+        let _ = fs::remove_file(&spaced);
+        Ok(())
+    }
 
     #[test]
     fn exclamation_marks_in_fixture_paths_and_arguments_are_preserved() -> Result<()> {

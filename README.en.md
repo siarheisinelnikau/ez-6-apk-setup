@@ -14,7 +14,7 @@ Open **Preferences** and clear **Show splash screen on launch** to go straight t
 
 > **Disclaimer.** The utility touches the firmware as little as possible: APK files are installed into `/data` with the built-in `PackageInstaller`, and the system partitions, the bootloader, and the head unit settings stay untouched. Even so, the author accepts no responsibility for any consequences of using this software — including firmware faults, data loss, or unexpected head unit behaviour. Use it at your own risk.
 
-The main use for this Windows utility is installing third-party APKs on the Mazda EZ‑6 head unit. The workflow was tested on firmware `V1.2.18.58`. The app checks the USB connection, reads the APK manifests and compares them with the installed packages, deploys the installer helper to the head unit, transfers the selected APKs, and installs them with the built-in `PackageInstaller`. It also opens Android Settings on the car's screen. The command log on the right shows the commands and the head unit's responses; the animated demo walks through the same stages with sample data.
+The main use for this Windows utility is installing third-party APKs on the Mazda EZ‑6 head unit. The workflow was tested on firmware `V1.2.18.58`. The app checks the USB connection, reads the APK manifests and compares them with the installed packages, transfers the selected APKs, and installs them with a plain `pm install` — the command the firmware itself allows once the installer is unlocked. It also opens Android Settings on the car's screen. The command log on the right shows the commands and the head unit's responses; the animated demo walks through the same stages with sample data.
 
 **Language and time zone.** Select **Language, time zone** in the app, then choose the language and time zone in the head unit's built-in Android Settings. An authorized ADB connection is enough. Changing these settings requires no firmware flashing, APK transfer, or restart.
 
@@ -33,7 +33,7 @@ Run the standalone EXE. It includes `adb.exe`, `AdbWinApi.dll`, and `AdbWinUsbAp
 1. Enter the last four VIN digits. A saved VIN completes this step. The calculated service codes for yesterday, today, and tomorrow on the head unit's clock appear beside them.
 2. Connect the PC using the diagnostic cable and switch USB from **Host** to **Device** in the head unit's service menu, entering your issued service code if prompted. The app starts its bundled ADB and waits for one device with the `device` status. You can cancel the wait and retry. The ADB shell password is stored in preferences (the default is `*2@#Shell`) and is supplied by the app for head unit commands; if a command still answers `Please enter password` after a reboot, enter the password manually once — the authorization holds until the next reboot.
 3. Select **Language, time zone** and make your changes on the head unit screen.
-4. To compare versions, choose **Add APKs…** and open **Maintenance steps**. The app reads APK manifests on the PC, confirms the same head unit is connected, and compares package names and version codes. Matching versions are marked as already installed. When something needs to be installed or updated, press **Install**: the app checks the installer helper, transfers the APKs, installs them, and compares the versions again.
+4. To compare versions, choose **Add APKs…** and open **Maintenance steps**. The app reads APK manifests on the PC, confirms the same head unit is connected, and compares package names and version codes. Matching versions are marked as already installed. When something needs to be installed or updated, press **Install**: the app checks the installer property, transfers the APKs, installs them, and compares the versions again.
 
 ## Manual steps without EZ‑6 APK Setup
 
@@ -103,43 +103,13 @@ After the script, the property is read back by its **own** `getprop` command rat
 
 **Nothing restarts on its own.** Applying the property takes a framework restart (`ctl.restart zygote`), which sends USB back to Host on this head unit. So it is asked for only once an installation has been refused while the property already reads `false` — which means the install service is still running on the value it read at its own startup. After the restart, restore USB Device and run the stage again.
 
-### The InstallHelper utility: where to get it and where to upload it
+### How the app installs
 
-The bundled `InstallHelper` uses Android's `PackageInstaller` API and polls the package manager for the requested version. The Windows app checks the active Android user before starting the helper and reads back the installed package versions separately. Installation depends on the head unit's firmware and policy.
+The app installs with a plain `adb shell pm install -r` — the way MazdaUnlock, the utility this workflow was proved on, installs. An earlier version of this program bundled a Java helper (`InstallHelper.dex`) that drove the `PackageInstaller` API by hand; once the property above reads `false` it buys nothing, and the helper was dropped along with its build script.
 
-The utility is already on the head unit. Check it:
+The Windows app checks the active Android user before installing and reads back the installed package versions separately. Installation depends on the head unit's firmware and policy.
 
-```powershell
-adb shell ls -l /data/local/tmp/InstallHelper.dex
-```
-
-To rebuild the bundled file, run `scripts/build-helper.ps1`: it compiles `docs/InstallHelper.java` and writes the result straight to `app/Assets/helper/InstallHelper.dex`. A JDK and an Android SDK with Build-Tools and at least one `platforms\android-NN` are required — compiling needs `android.jar`. The script finds the SDK itself; the versions can be named explicitly:
-
-```powershell
-./scripts/build-helper.ps1
-./scripts/build-helper.ps1 -BuildTools 35.0.0 -Platform android-35
-```
-
-A manual build does the same thing by hand. `d8` lives in `build-tools\<version>` and is usually not on `PATH`, and `--output` takes a directory that already exists. Every class `javac` produces has to be passed — today that is a single `InstallHelper.class`, but anonymous classes such as `InstallHelper$1.class` must not be dropped, so the command below takes everything in `classes`:
-
-```powershell
-$sdk = 'C:\Android\Sdk'; $jar = "$sdk\platforms\android-35\android.jar"
-javac --release 8 -Xlint:-options -cp $jar -d classes docs\InstallHelper.java
-New-Item -ItemType Directory dex | Out-Null
-& "$sdk\build-tools\35.0.0\d8.bat" --release --lib $jar --min-api 29 --output dex (Get-ChildItem classes -Filter *.class -Recurse).FullName
-Copy-Item dex\classes.dex app\Assets\helper\InstallHelper.dex
-```
-
-The bundled dex was built with Build-Tools 35.0.0. A newer `d8` produces an equivalent file that is not byte-identical, so compare a rebuild against what the repository holds with `-BuildTools 35.0.0`.
-
-Uploading the dex to the head unit by hand is only needed to test it on the firmware before it is built into the EXE:
-
-```powershell
-adb push app\Assets\helper\InstallHelper.dex /data/local/tmp/InstallHelper.dex
-adb shell chmod 644 /data/local/tmp/InstallHelper.dex
-```
-
-Upload both the utility and the APKs to `/data/local/tmp` on the head unit only. The install service cannot read files from `/sdcard`: SELinux keeps `system_server` away from shared storage, and the installation fails with `System server has no access to read file context u:object_r:fuse:s0`.
+Upload the APKs to `/data/local/tmp` on the head unit only. The install service cannot read files from `/sdcard`: SELinux keeps `system_server` away from shared storage, and the installation fails with `System server has no access to read file context u:object_r:fuse:s0`.
 
 ### Preparing APKs
 
@@ -161,10 +131,10 @@ Upload both the utility and the APKs to `/data/local/tmp` on the head unit only.
 ### Installation and verification
 
 ```powershell
-adb shell 'CLASSPATH=/data/local/tmp/InstallHelper.dex app_process /system/bin InstallHelper /data/local/tmp/app.apk <package> <versionCode>'
+adb shell pm install -r /data/local/tmp/app.apk
 ```
 
-The helper prints `session=…` when it starts a session and the legacy marker `committed=…` when it observes the requested version. These lines identify the session and report the observed version. Android's result for that specific session remains unconfirmed. To verify the installed package independently:
+The head unit answers `Success` when the package manager accepted the package. To verify the installed package independently:
 
 ```powershell
 adb shell 'pm list packages -3'
@@ -180,10 +150,10 @@ Before touching the shell, the app checks that the selected head unit is still a
 
 The package whitelist and the allowed installers are baked into the firmware (the `ro.config.adb_install_package` and `ro.config.default_app_installer` sysprops) — we never populate or change them, and a reboot does not touch them either.
 
-The helper can attempt first-time installs and updates during an authorized ADB session. The firmware makes the admission decision for each installation:
+The app attempts first-time installs and updates during an authorized ADB session. The firmware makes the admission decision for each installation:
 
 - **Updates** can be rejected for reasons such as a signature mismatch or a downgrade.
-- **First-time installs** can be declined by the firmware policy (`not support adb install <package>`). The Windows log shows the helper's report and any available package diagnostics.
+- **First-time installs** can be declined by the firmware policy (`not support adb install <package>`). The Windows log shows the head unit's answer and any available package diagnostics.
 
 The shell password after a head unit reboot is entered by the app automatically (stored in preferences, **ADB shell password**); change it there if needed.
 
@@ -226,9 +196,6 @@ Notes:
 | `not support adb install <package>` | The firmware blocks this package or installation method | Use a package and installation method approved by the firmware |
 | `System server has no access to read file … fuse` | The APK is in `/sdcard` | Move it to `/data/local/tmp` |
 | `INSTALL_FAILED_VERSION_DOWNGRADE` | The APK is older than the installed version | Uninstall the app, then install again |
-| `session=…` printed but no package | The package name or `versionCode` passed to the utility is wrong — that is what it waits for | Re-check the values from `aapt dump badging`, retry |
-| `failed=…` | The helper could not stage the APK, or Android closed the session without the requested version | Read the helper response and the head unit log |
-| `unconfirmed=…` | The requested version had not appeared by the end of the wait | Check installed versions before retrying |
 | Service PIN rejected | The code is tied to the head unit's date | Enter the code for the current date |
 
 The shell password is stored as plain text in `%LOCALAPPDATA%\MazdaEZ6Installer\settings.json`.
@@ -241,7 +208,7 @@ The demo animates preparation, restart, reconnection, APK transfer, installation
 .\EZ6APKSetup-vVERSION.exe --demo en graphite
 ```
 
-To walk the real installation steps without a head unit, start the installer against an emulated one. It answers the commands of the installation workflow — shell authorization, checking and uploading the installer helper, transferring an APK, installing it, and reading the versions back — and reports the commands it was never taught, such as removing applications, in the command log.
+To walk the real installation steps without a head unit, start the installer against an emulated one. It answers the commands of the installation workflow — shell authorization, checking the installer property, transferring an APK, installing it with `pm install`, and reading the versions back — and reports the commands it was never taught, such as removing applications, in the command log.
 
 ```powershell
 .\EZ6APKSetup-vVERSION.exe --emulated-head-unit
@@ -269,7 +236,7 @@ cargo build --manifest-path app/Cargo.toml --release --locked
 
 Build with `--features dev-tools` to use `--screenshot <png> <screen>` and `--render-diagnostics <json> [--no-splash]`. Release builds omit both tools.
 
-GitHub Actions runs the tests and builds `EZ6APKSetup-vVERSION.exe` with a SHA-256 checksum. The tests verify the recorded hashes of the helper source and bundled DEX before packaging. A tag matching the version in `Cargo.toml` creates a draft release. The updater uses the repository that built the executable. Set the Actions variable `MAZDA_EZ6_RELEASE_REPOSITORY` to override it, or set the same environment variable at build time for a local build. Use `owner/repository` format.
+GitHub Actions runs the tests and builds `EZ6APKSetup-vVERSION.exe` with a SHA-256 checksum. A tag matching the version in `Cargo.toml` creates a draft release. The updater uses the repository that built the executable. Set the Actions variable `MAZDA_EZ6_RELEASE_REPOSITORY` to override it, or set the same environment variable at build time for a local build. Use `owner/repository` format.
 
 For private releases, launch the application with `MAZDA_EZ6_RELEASE_TOKEN` in its process environment. Use a fine-grained GitHub token restricted to the release repository with read-only **Contents** permission. The token is read at runtime. Public release repositories support anonymous checks and downloads.
 

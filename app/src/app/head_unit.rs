@@ -23,17 +23,14 @@ pub(super) fn install_stage(
     match step {
         INSTALLER_CHECK => {
             adb.authorize_shell(serial, password, log)?;
-            let helper = adb.helper_ready(serial, password, log)?;
-            log(if helper {
-                format!("< {} is in place.", adb::HELPER_DEX)
-            } else {
-                format!("< {} is missing — it will be uploaded.", adb::HELPER_DEX)
-            });
             // The property the installer is governed by is read here so its
             // state is in the log before anything is planted. Reading it is
             // harmless, and an unreadable answer is not a failure: the next
-            // stage unlocks either way and reads it again.
-            match adb.install_property(serial, password, log)? {
+            // stage unlocks either way and reads it again. An already false
+            // property means the next stages have nothing to plant — the
+            // installation stage can run without an unlock.
+            let unlocked = adb.install_property(serial, password, log)?;
+            match unlocked {
                 Some(false) => log(format!(
                     "< {} reads false — the firmware checks the installer.",
                     crate::unlock::PROPERTY
@@ -47,11 +44,15 @@ pub(super) fn install_stage(
                     crate::unlock::PROPERTY
                 )),
             }
-            // The helper is in place — the deployment stage can be skipped.
-            Ok(if helper { AlreadyPresent } else { Complete })
+            // The installer already reads false — there is nothing to plant.
+            // The state is decided once: a head unit that already reads
+            // false has nothing to plant, and the unlock stage is skipped.
+            Ok(match unlocked {
+                Some(false) => AlreadyPresent,
+                _ => Complete,
+            })
         }
         INSTALLER_PREPARE => {
-            adb.deploy_helper(serial, password, log)?;
             // The firmware refuses `adb install` while this property reads
             // true, and only a system process may write it — so the head unit
             // raises its own shell for the moment. Nothing is restarted here:
@@ -90,8 +91,9 @@ pub(super) fn install_stage(
                 if cancelled.load(Ordering::Relaxed) {
                     return Ok(Cancelled);
                 }
-                // Without a versionCode there is nothing to wait for, so the
-                // helper could not tell an installed package from a rejected.
+                // Without a versionCode the version check that follows the
+                // stage has nothing to compare against, and the installation
+                // would end as an unverified claim.
                 let Some(version_code) = version_code else {
                     bail!("{package} has no versionCode — its installation cannot be verified");
                 };
@@ -99,36 +101,34 @@ pub(super) fn install_stage(
                 // the installation is timed by; a file gone since the
                 // transfer is given the base time.
                 let size = std::fs::metadata(path).map_or(0, |metadata| metadata.len());
-                let session =
-                    match adb.install_apk(serial, password, package, *version_code, size, log) {
-                        Ok(session) => session,
-                        Err(error) => {
-                            // A package the head unit refuses while the property
-                            // already reads false means the package manager is
-                            // still running on the value it read at its own
-                            // startup. Restarting is what applies it, and it is the
-                            // one command here that drops USB back to Host — so it
-                            // is asked for on a refusal only, never on the way to
-                            // an installation that works.
-                            let applied =
-                                adb.install_property(serial, password, log).ok().flatten()
-                                    == Some(false);
-                            if applied && adb.restart_framework(serial, password, log).is_ok() {
-                                log(format!(
-                                    "< The head unit was restarted so the package manager reads \
+                match adb.install_apk(serial, password, package, *version_code, size, log) {
+                    Ok(()) => {
+                        log(format!("< {package}: the head unit reported Success."));
+                        // The package manager has the APK now; the staging
+                        // copy is no longer needed.
+                        adb.remove_remote_apk(serial, password, package, log);
+                    }
+                    Err(error) => {
+                        // A package the head unit refuses while the property
+                        // already reads false means the package manager is
+                        // still running on the value it read at its own
+                        // startup. Restarting is what applies it, and it is the
+                        // one command here that drops USB back to Host — so it
+                        // is asked for on a refusal only, never on the way to
+                        // an installation that works.
+                        let applied =
+                            adb.install_property(serial, password, log).ok().flatten()
+                                == Some(false);
+                        if applied && adb.restart_framework(serial, password, log).is_ok() {
+                            log(format!(
+                                "< The head unit was restarted so the package manager reads \
                                  {prop}. Restore USB Device, then run this stage again.",
-                                    prop = crate::unlock::PROPERTY
-                                ));
-                            }
-                            return Err(error.context(format!("{package} was not installed")));
+                                prop = crate::unlock::PROPERTY
+                            ));
                         }
-                    };
-                log(format!(
-                    "< {package}: helper observed version {version_code}. Session {session} result is unconfirmed."
-                ));
-                // The helper has copied the APK into the session by the time
-                // it reports a version. The original staging copy is no longer needed.
-                adb.remove_remote_apk(serial, password, package, log);
+                        return Err(error.context(format!("{package} was not installed")));
+                    }
+                }
             }
             Ok(Complete)
         }
@@ -296,8 +296,8 @@ impl App {
                 "Этап установки: проверяем установщик…",
             ),
             INSTALLER_PREPARE => (
-                "Install stage: deploying the installer helper…",
-                "Этап установки: разворачиваем компонент установки…",
+                "Install stage: unlocking the firmware installer…",
+                "Этап установки: разблокируем установщик прошивки…",
             ),
             TRANSFER => (
                 "Install stage: transferring the selected APKs…",
@@ -429,8 +429,8 @@ impl App {
         }
         let from = self.maintenance.steps().fraction();
         let outcome = match result {
-            // The installer check also reports whether the helper is already
-            // deployed — then the deployment stage is skipped.
+            // The installer check also reports whether the property already
+            // reads false — then the unlock stage is skipped.
             Ok(InstallStageOutcome::AlreadyPresent) => Outcome::AlreadyPresent,
             Ok(InstallStageOutcome::Complete) => Outcome::Success,
             Ok(InstallStageOutcome::Cancelled) => {
@@ -459,6 +459,14 @@ impl App {
         }
         // A failed stage has just been explained by the line above; claiming it
         // finished as well would only muddy the log.
+        if matches!(step, INSTALLER_CHECK | INSTALLER_PREPARE)
+            && outcome == Outcome::AlreadyPresent
+        {
+            self.log_text(
+                "The installer is already unlocked — the stage is skipped.",
+                "Установщик уже разблокирован — этап пропускается.",
+            );
+        }
         if step == INSTALL && outcome == Outcome::Success {
             self.log_text(
                 "Checking the installed versions independently.",

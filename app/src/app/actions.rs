@@ -357,10 +357,10 @@ impl App {
             .kind()
             .is_some_and(StepKind::is_install_stage)
         {
-            // A live installation runs the environment check, the helper
-            // deployment, the transfer, and the installation. The head unit
-            // restart, the reconnection, and the approval check stay marked
-            // unavailable because they need the firmware installer API.
+            // A live installation runs the environment check, the unlock,
+            // the transfer, and the installation. The head unit restart, the
+            // reconnection, and the approval check stay marked unavailable
+            // because they need the firmware installer API.
             self.start_install_stage(step);
             return;
         }

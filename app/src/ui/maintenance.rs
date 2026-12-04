@@ -105,7 +105,8 @@ impl Draw<'_> {
             let (status, tone) =
                 self.step_status(step.kind, progress.status(step_index), active, demo);
             let action = Action::ProgressInspect(step_index);
-            let fill = if self.pressed == Some(action) {
+            let risky = step.kind.is_risky();
+            let mut fill = if self.pressed == Some(action) {
                 blend(tone, p.window, 52)
             } else if active {
                 blend(tone, p.panel, 26)
@@ -114,6 +115,12 @@ impl Draw<'_> {
             } else {
                 p.window
             };
+            // The unlock stages wear a red wash: they rewrite the firmware's
+            // payload and bounce the head unit, and the red says so before
+            // the step is even opened.
+            if risky {
+                fill = blend(p.bad, fill, 58);
+            }
             let edge = if selected {
                 blend(tone, p.outline, (145. + 40. * motion.emphasis) as u32)
             } else {
@@ -124,8 +131,9 @@ impl Draw<'_> {
             let badge = A::new(row.x + 10., row.y + 11., 24., 24.);
             self.canvas.panel(badge, 6., blend(tone, fill, 52), None);
             self.text(badge, &(row_index + 1).to_string(), 12, true, tone, Center);
+            let text_width = if risky { row.w - 53. - 46. } else { row.w - 53. };
             self.text(
-                A::new(row.x + 44., row.y + 4., row.w - 53., 19.),
+                A::new(row.x + 44., row.y + 4., text_width, 19.),
                 self.t(step.name.0, step.name.1),
                 12,
                 selected,
@@ -133,13 +141,16 @@ impl Draw<'_> {
                 Left,
             );
             self.text(
-                A::new(row.x + 44., row.y + 24., row.w - 53., 18.),
+                A::new(row.x + 44., row.y + 24., text_width, 18.),
                 status,
                 11,
                 false,
                 tone,
                 Left,
             );
+            if let Some(label) = step.kind.risky_label() {
+                self.risky_chip(A::new(row.right() - 48., row.y + 15., 42., 17.), 10, label);
+            }
             self.hit(action, row);
         }
 
@@ -217,17 +228,22 @@ impl Draw<'_> {
         let step = &STEPS[index];
         let selected_current = progress.current() == Some(index);
         let outcome = progress.status(index);
+        let risky = step.kind.is_risky();
         self.canvas.panel(detail, 12., p.raised, Some(p.outline));
         let dx = detail.x + 16.;
         let dw = detail.w - 32.;
+        let title_width = if risky { dw - 115. - 52. } else { dw - 115. };
         self.text(
-            A::new(dx, detail.y + 10., dw - 115., 27.),
+            A::new(dx, detail.y + 10., title_width, 27.),
             self.t(step.name.0, step.name.1),
             15,
             true,
             p.text,
             Left,
         );
+        if let Some(label) = step.kind.risky_label() {
+            self.risky_chip(A::new(detail.right() - 178., detail.y + 11., 46., 25.), 11, label);
+        }
         self.choice(
             A::new(detail.right() - 126., detail.y + 11., 110., 25.),
             Action::ReplayScene,
@@ -865,6 +881,15 @@ impl Draw<'_> {
                 align,
             );
         }
+    }
+
+    /// The small red marker the risky steps carry: a chip that reads
+    /// "risky" / "риск" and nothing else — the reason lives in the step's
+    /// purpose and in the log.
+    fn risky_chip(&mut self, area: A, size: u8, label: (&'static str, &'static str)) {
+        let p = self.palette;
+        self.canvas.panel(area, 5., blend(p.bad, p.raised, 46), None);
+        self.text(area, self.t(label.0, label.1), size, true, p.bad, Center);
     }
 
     fn step_status(

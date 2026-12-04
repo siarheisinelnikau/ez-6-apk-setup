@@ -391,7 +391,7 @@ fn live_install_authorizes_transfers_installs_and_verifies() -> Result<()> {
     app.adb = Some(head.adb());
     app.settings.password = "fixture".to_owned();
     app.maintenance.target_serial = Some("EMULATOR".to_owned());
-    let mut apk = example_apk("Sample.apk", "com.example.sample");
+    let mut apk = example_apk("com.example.sample.apk", "com.example.sample");
     apk.path = sample_apk().0;
     app.apks.push(apk);
     advance_live(&mut app, INVENTORY);
@@ -425,9 +425,9 @@ fn live_install_authorizes_transfers_installs_and_verifies() -> Result<()> {
     assert_eq!(app.maintenance.steps().status(INSTALL), Outcome::Success);
     assert_eq!(app.maintenance.steps().status(SUMMARY), Outcome::Success);
 
-    // The live stages now run the unlock between checking the helper and
-    // transferring: the property the firmware reads, and the payload that lets
-    // an ADB shell write it. Both commands have to reach the head unit.
+    // The live stages run the unlock between checking the property and
+    // transferring: the property the firmware reads, and the payload that
+    // lets an ADB shell write it. Both commands have to reach the head unit.
     let calls = head.calls();
     assert!(
         calls.contains(&format!("sh {}", crate::unlock::SCRIPT)),
@@ -437,6 +437,13 @@ fn live_install_authorizes_transfers_installs_and_verifies() -> Result<()> {
         calls.contains(&format!("getprop {}", crate::unlock::PROPERTY)),
         "the property was never read back:\n{calls}"
     );
+    // The install itself is the plain command MazdaUnlock runs: no helper,
+    // no session, no app_process.
+    assert!(
+        calls.contains("shell pm install -r -g /data/local/tmp/com.example.sample.apk"),
+        "the plain install never reached the head unit:\n{calls}"
+    );
+    assert!(!calls.contains("app_process"), "{calls}");
     assert!(app.maintenance.package_report.as_ref().unwrap().all_match());
     let calls = head.calls();
     assert_eq!(
@@ -500,8 +507,8 @@ fn a_partial_install_cancel_rechecks_inventory_before_retrying() {
 }
 
 #[test]
-fn the_install_stage_hands_the_apk_to_the_helper_on_the_head_unit() -> Result<()> {
-    let head = adb::emulator::Head::answering("session=17\ncommitted=17\n")?;
+fn the_install_stage_runs_the_plain_pm_install_and_cleans_up() -> Result<()> {
+    let head = adb::emulator::Head::answering("Performing Streamed Install\nSuccess\n")?;
     let work = vec![sample_apk()];
     let mut lines = Vec::new();
     let result = install_stage(
@@ -514,14 +521,14 @@ fn the_install_stage_hands_the_apk_to_the_helper_on_the_head_unit() -> Result<()
         &mut |entry| lines.push(entry),
     )?;
     assert_eq!(result, InstallStageOutcome::Complete);
-    // `cmd.exe` re-quotes arguments holding an `=`, so compare unquoted.
-    let calls = head.calls().replace('"', "");
+    let calls = head.calls();
+    // The way MazdaUnlock installs: no app_process, no helper, no session —
+    // a plain `pm install -r` of the transferred copy.
     assert!(
-        calls.contains(
-            "app_process /system/bin InstallHelper /data/local/tmp/com.example.sample.apk com.example.sample 7"
-        ),
+        calls.contains("shell pm install -r -g /data/local/tmp/com.example.sample.apk"),
         "{calls}"
     );
+    assert!(!calls.contains("app_process"), "{calls}");
     assert!(
         calls.contains("rm -f /data/local/tmp/com.example.sample.apk"),
         "{calls}"
@@ -529,7 +536,7 @@ fn the_install_stage_hands_the_apk_to_the_helper_on_the_head_unit() -> Result<()
     assert!(
         lines
             .iter()
-            .any(|line| line == "< com.example.sample: helper observed version 7. Session 17 result is unconfirmed."),
+            .any(|line| line == "< com.example.sample: the head unit reported Success."),
         "{lines:?}"
     );
     Ok(())
@@ -538,7 +545,7 @@ fn the_install_stage_hands_the_apk_to_the_helper_on_the_head_unit() -> Result<()
 #[test]
 fn the_install_stage_fails_when_the_head_unit_rejects_the_package() -> Result<()> {
     let head = adb::emulator::Head::answering(
-        "session=17\nfailed=com.example.sample 7 is not installed\n",
+        "Failure [INSTALL_FAILED_INTERNAL_ERROR]\n",
     )?;
     let work = vec![sample_apk()];
     let error = install_stage(
@@ -552,7 +559,7 @@ fn the_install_stage_fails_when_the_head_unit_rejects_the_package() -> Result<()
     )
     .err()
     .context("a package the firmware rejects must not pass the stage")?;
-    assert!(format!("{error:#}").contains("is not installed"));
+    assert!(format!("{error:#}").contains("INSTALL_FAILED_INTERNAL_ERROR"));
     // The transferred copy stays on the head unit for the next attempt.
     assert!(!head.calls().contains("rm -f"), "{}", head.calls());
     Ok(())
@@ -596,7 +603,7 @@ fn an_install_stage_with_nothing_to_do_says_so_instead_of_passing() -> Result<()
 }
 
 #[test]
-fn a_helper_version_observation_moves_the_workflow_to_the_version_check() {
+fn a_completed_installation_moves_the_workflow_to_the_version_check() {
     let mut app = with_saved_vin();
     advance_live(&mut app, INSTALL);
     app.maintenance.install = Some(PackageRequest::new(1, INSTALL));

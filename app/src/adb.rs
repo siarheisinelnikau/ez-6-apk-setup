@@ -7,8 +7,7 @@
 
 use crate::model::{data_dir, write_atomic, Device, DEFAULT_PASSWORD};
 use crate::unlock::{self, Unlock as UnlockState};
-use anyhow::{bail, ensure, Context, Result};
-use sha2::{Digest, Sha256};
+use anyhow::{ensure, Context, Result};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
@@ -32,16 +31,13 @@ const BUNDLED_ADB_VERSION: &str = env!("BUNDLED_ADB_VERSION");
 /// Shell commands time out faster than the connection checks: a lost head
 /// unit should be reported instead of blocking the stage.
 const SHELL_TIMEOUT: Duration = Duration::from_secs(15);
-/// What an installation is given before its size is counted: the helper
-/// copies the APK into the session, Android optimizes it, and the helper then
-/// waits for the version to show up (`docs/InstallHelper.java`).
+/// What an installation is given before its size is counted: the head unit
+/// copies the APK into the session, optimizes it, and publishes the package.
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(180);
 /// The slowest the head unit is expected to copy and optimize an APK, in
-/// bytes per second: two seconds per MiB on top of `INSTALL_TIMEOUT`, which
-/// leaves room for the helper's own wait of one second per MiB.
+/// bytes per second: two seconds per MiB on top of `INSTALL_TIMEOUT`.
 const INSTALL_RATE: u64 = 512 * 1024;
 
-pub const HELPER_DEX: &str = "/data/local/tmp/InstallHelper.dex";
 const REMOTE_APK_DIR: &str = "/data/local/tmp";
 /// What the unlock script is given: it sleeps twice, waits on a listener that
 /// may take ten seconds to answer, and then reads its own setting back.
@@ -59,8 +55,9 @@ fn sized_timeout(base: Duration, size: u64, bytes_per_second: u64) -> Duration {
 }
 
 /// A command that outlived its timeout, with what it had written by then:
-/// an installer that printed its verdict and then failed to exit has still
-/// answered, and that answer must not be thrown away with the process.
+/// a `pm install` the head unit started but never reported on has still
+/// said something, and that something must not be thrown away with the
+/// process.
 #[derive(Debug)]
 pub(crate) struct TimedOut {
     what: &'static str,
@@ -81,10 +78,6 @@ impl std::fmt::Display for TimedOut {
 
 impl std::error::Error for TimedOut {}
 
-/// The helper the app uploads to the head unit. A `static`, not a function
-/// around `include_bytes!`: inlined into its call sites, the bytes came out
-/// once per caller, and the executable carried two copies of them.
-static HELPER_DEX_BYTES: &[u8] = include_bytes!("../Assets/helper/InstallHelper.dex");
 const BUNDLED_FILES: &[(&str, &[u8])] = &[
     (
         "AdbWinApi.dll",
@@ -460,17 +453,6 @@ impl Adb {
         Ok(())
     }
 
-    /// `true` when the file exists in `/data/local/tmp` (or the path given).
-    pub fn file_present(
-        &self,
-        serial: &str,
-        password: &str,
-        path: &str,
-        log: &mut impl FnMut(String),
-    ) -> Result<bool> {
-        let output = self.shell(serial, &["ls", "-l", path], password, SHELL_TIMEOUT, log)?;
-        Ok(output.status.success())
-    }
 
     /// Uploads one local file with `adb push` (the transfer does not need the
     /// shell password), allowing it time for its size.
@@ -494,90 +476,6 @@ impl Adb {
         Ok(())
     }
 
-    /// `true` when the head unit already holds the bundled installer dex,
-    /// verified by its SHA-256 checksum.
-    pub fn helper_ready(
-        &self,
-        serial: &str,
-        password: &str,
-        log: &mut impl FnMut(String),
-    ) -> Result<bool> {
-        if !self.file_present(serial, password, HELPER_DEX, log)? {
-            return Ok(false);
-        }
-        let output = self.shell(
-            serial,
-            &["sha256sum", HELPER_DEX],
-            password,
-            SHELL_TIMEOUT,
-            log,
-        )?;
-        ensure!(
-            output.status.success(),
-            "Read the helper checksum: {}",
-            redact_password(&text(&output), password)
-        );
-        let expected = format!("{:x}", Sha256::digest(HELPER_DEX_BYTES));
-        Ok(checksum_matches(
-            &String::from_utf8_lossy(&output.stdout),
-            HELPER_DEX,
-            &expected,
-        ))
-    }
-
-    /// Uploads the installer dex from the bundled assets unless the head unit
-    /// already holds an identical copy.
-    pub fn deploy_helper(
-        &self,
-        serial: &str,
-        password: &str,
-        log: &mut impl FnMut(String),
-    ) -> Result<()> {
-        if self.helper_ready(serial, password, log)? {
-            log(format!(
-                "< {HELPER_DEX} already matches the bundled build — skipping the upload"
-            ));
-            return Ok(());
-        }
-        log(format!(
-            "> Deploying InstallHelper.dex ({} bytes) to {HELPER_DEX}",
-            HELPER_DEX_BYTES.len()
-        ));
-        let local = temp_path("InstallHelper");
-        let result = (|| -> Result<()> {
-            {
-                let mut staged = fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&local)
-                    .context("Create InstallHelper.dex in the temp folder")?;
-                staged.write_all(HELPER_DEX_BYTES)?;
-                staged.sync_all()?;
-            }
-            self.push_file(serial, &local, HELPER_DEX, log)?;
-            let output = self.shell(
-                serial,
-                &["chmod", "644", HELPER_DEX],
-                password,
-                SHELL_TIMEOUT,
-                log,
-            )?;
-            ensure!(
-                output.status.success(),
-                "chmod: {}",
-                redact_password(&text(&output), password)
-            );
-            ensure!(
-                self.helper_ready(serial, password, log)?,
-                "InstallHelper.dex did not match the bundled build after the upload"
-            );
-            Ok(())
-        })();
-        // The upload result is already in hand; a leftover temporary file is
-        // not worth failing an installation that worked.
-        let _ = fs::remove_file(&local);
-        result
-    }
 
     /// Reads `sys.config.app_install_disabled`, the property that decides
     /// whether the firmware checks the installer at all.
@@ -778,9 +676,12 @@ impl Adb {
         Ok(())
     }
 
-    /// Returns the session ID that accompanied the helper's version observation.
-    /// The installed version can match even when this particular session failed.
-    /// `apk_size` decides how long the installation is given.
+    /// Installs one transferred APK with a plain `pm install -r` — the way
+    /// MazdaUnlock installs, and the way the firmware allows once the
+    /// property reads false. The answer is the head unit's own `Success`
+    /// line; the installed version is verified separately by the version
+    /// check that follows the stage. `apk_size` decides how long the
+    /// installation is given.
     pub fn install_apk(
         &self,
         serial: &str,
@@ -789,7 +690,7 @@ impl Adb {
         version_code: u64,
         apk_size: u64,
         log: &mut impl FnMut(String),
-    ) -> Result<u64> {
+    ) -> Result<()> {
         let user = self.shell(
             serial,
             &["am", "get-current-user"],
@@ -809,42 +710,73 @@ impl Adb {
             current.trim()
         );
         let remote = remote_apk(package);
-        let version = version_code.to_string();
+        // The expected version never reaches the head unit — `pm install`
+        // takes no such argument — but the log names what this installation
+        // is asked to produce, so the version check can be read against it.
+        log(format!("< Installing {package} version {version_code}"));
         let answer = self.shell(
             serial,
-            &[
-                &format!("CLASSPATH={HELPER_DEX}"),
-                "app_process",
-                "/system/bin",
-                "InstallHelper",
-                &remote,
-                package,
-                &version,
-            ],
+            &["pm", "install", "-r", "-g", &remote],
             password,
             sized_timeout(INSTALL_TIMEOUT, apk_size, INSTALL_RATE),
             log,
         );
-        let output = installation_answer(answer, package, log)?;
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        // The helper reports a version observation. The shell's process exit
-        // code also cannot supply a PackageInstaller session result.
-        let result = parse_reported_version(&stdout);
-        if result.is_err() {
-            if let Some(complaint) = self.install_failure_reason(serial, password, package, log) {
-                log(format!(
-                    "< Recent head unit diagnostic for {package} (session not identified): {complaint}"
-                ));
+        let output = match answer {
+            Ok(output) => output,
+            Err(error) => {
+                // A shell that died without an answer still has what the head
+                // unit wrote before it went quiet — the verdict, or the
+                // package manager's complaint — and that is worth more than
+                // the timeout that cut the wait.
+                let detail = format!("{error:#}");
+                let (partial, timed_out) = match error.downcast::<TimedOut>() {
+                    Ok(timed_out) => (timed_out.output, true),
+                    Err(_) => (
+                        Output {
+                            status: std::process::ExitStatus::default(),
+                            stdout: Vec::new(),
+                            stderr: Vec::new(),
+                        },
+                        false,
+                    ),
+                };
+                let stdout = String::from_utf8_lossy(&partial.stdout).into_owned();
+                if timed_out && install_succeeded(&stdout) {
+                    // The head unit printed Success before the shell died:
+                    // the verdict stands, and only the wait ended with it.
+                    log(format!(
+                        "< {package}: the head unit reported Success before the shell timed out"
+                    ));
+                    self.remove_remote_apk(serial, password, package, log);
+                    return Ok(());
+                }
+                let cause = redact_password(&detail, password);
+                let reason = if stdout.trim().is_empty() {
+                    cause
+                } else {
+                    let complaint = self
+                        .install_failure_reason(serial, password, package, log)
+                        .map(|complaint| format!("{cause} — {complaint}"))
+                        .unwrap_or_else(|| format!("{cause} — {}", parse_failure(&stdout).unwrap_or_default()));
+                    complaint
+                };
+                return Err(anyhow::anyhow!("{reason}")
+                    .context(format!("Install {package}")));
             }
-        }
-        result
-            .map_err(|error| anyhow::anyhow!("{}", redact_password(&error.to_string(), password)))
-            .with_context(|| {
-                format!(
-                    "Install {package} (ADB exit {})",
-                    output.status.code().unwrap_or(-1)
-                )
-            })
+        };
+        let answer_stdout = String::from_utf8_lossy(&output.stdout);
+        ensure!(
+            output.status.success() && install_succeeded(&answer_stdout),
+            "{}",
+            redact_password(
+                &parse_failure(&answer_stdout).unwrap_or_else(|| format!(
+                    "the head unit reported no Success ({})",
+                    installer_answer(&answer_stdout).unwrap_or_else(|| "no answer".to_owned())
+                )),
+                password
+            )
+        );
+        Ok(())
     }
 
     /// The installer's own complaint about a rejected package, taken from the
@@ -909,8 +841,8 @@ impl Adb {
         self.push_file(serial, local, &remote, log)
     }
 
-    /// Deletes the staging copy after the helper reports a version, when the
-    /// APK has already been copied into the install session.
+    /// Deletes the staging copy after the package manager reported Success:
+    /// the APK has been installed, and the transfer copy has nothing to do.
     pub fn remove_remote_apk(
         &self,
         serial: &str,
@@ -940,24 +872,7 @@ fn remote_apk(package: &str) -> String {
     format!("{REMOTE_APK_DIR}/{package}.apk")
 }
 
-/// Matches one `sha256sum` line (`<64 hex digits>  <path>`) against the
-/// expected digest of the file that line reports.
-fn checksum_matches(output: &str, path: &str, expected: &str) -> bool {
-    let mut lines = output
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty());
-    let (Some(line), None) = (lines.next(), lines.next()) else {
-        return false;
-    };
-    let Some((actual, reported)) = line.split_once(char::is_whitespace) else {
-        return false;
-    };
-    actual.len() == 64
-        && actual.bytes().all(|byte| byte.is_ascii_hexdigit())
-        && actual.eq_ignore_ascii_case(expected)
-        && reported.trim_start() == path
-}
+
 
 fn parse_installed_versions(output: &str) -> Result<BTreeMap<String, u64>> {
     let mut versions = BTreeMap::new();
@@ -1063,58 +978,7 @@ fn describe_timeout(timeout: Duration) -> String {
     }
 }
 
-/// The words the installer helper prints to say how a package ended up. They
-/// are a protocol with one end in `docs/InstallHelper.java` and the other in
-/// the parser below, and a rename on either side is silent until somebody
-/// installs something, so a test reads the helper source against this list.
-const HELPER_SESSION: &str = "session=";
-const HELPER_COMMITTED: &str = "committed=";
-const HELPER_FAILED: &str = "failed=";
-const HELPER_UNCONFIRMED: &str = "unconfirmed=";
 
-/// The helper prints `session=<id>` when it has created the installer session
-/// and `committed=<id>` once the package manager reports the requested version.
-/// A matching ID associates the observation with this invocation only.
-fn parse_reported_version(output: &str) -> Result<u64> {
-    if let Some(reason) = parse_failure(output) {
-        bail!("{reason}");
-    }
-    for line in output.lines().map(str::trim) {
-        if let Some(reason) = line.strip_prefix(HELPER_UNCONFIRMED) {
-            bail!("The outcome is unconfirmed: {reason}");
-        }
-    }
-    let mut session: Option<u64> = None;
-    let mut reported: Option<u64> = None;
-    let session_id = |id: &str| {
-        id.parse::<u32>()
-            .ok()
-            .filter(|&id| id > 0 && id <= i32::MAX as u32)
-            .map(u64::from)
-            .context("InstallHelper printed an invalid session ID")
-    };
-    for line in output.lines().map(str::trim) {
-        if let Some(id) = line.strip_prefix(HELPER_SESSION) {
-            ensure!(
-                session.is_none(),
-                "InstallHelper printed multiple session IDs"
-            );
-            session = Some(session_id(id)?);
-        } else if let Some(id) = line.strip_prefix(HELPER_COMMITTED) {
-            let id = session_id(id)?;
-            ensure!(
-                session == Some(id) && reported.is_none(),
-                "InstallHelper reported a version for an unexpected session"
-            );
-            reported = Some(id);
-        }
-    }
-    match (session, reported) {
-        (_, Some(id)) => Ok(id),
-        (Some(id), None) => bail!("The outcome is unconfirmed: session {id} had no final verdict"),
-        (None, _) => bail!("The outcome is unconfirmed: InstallHelper printed no verdict"),
-    }
-}
 
 /// `true` or `false` from `getprop`, and `None` for anything else: a head unit
 /// that answers with neither has not said the property is on.
@@ -1161,54 +1025,70 @@ fn describe_blocked(answer: &str, setting: Option<&str>) -> String {
     }
 }
 
-/// The helper's answer to one installation. A helper that printed its verdict
-/// and then failed to exit has still answered: the verdict is the answer and
-/// the timeout only its epilogue. Without a verdict the outcome is unknown.
-fn installation_answer(
-    answer: Result<Output>,
-    package: &str,
-    log: &mut impl FnMut(String),
-) -> Result<Output> {
-    let error = match answer {
-        Ok(output) => return Ok(output),
-        Err(error) => error,
-    };
-    match error.downcast::<TimedOut>() {
-        Ok(timed_out) if helper_verdict(&timed_out.output.stdout) => {
-            log(format!(
-                "< {package}: the helper gave its verdict before the shell timed out"
-            ));
-            Ok(timed_out.output)
-        }
-        Ok(timed_out) => Err(anyhow::Error::new(timed_out)),
-        Err(error) => Err(error),
-    }
-    .with_context(|| format!("Install {package}: the outcome is unconfirmed"))
-}
-
-/// Whether the helper's output already holds a verdict on the session.
-fn helper_verdict(stdout: &[u8]) -> bool {
-    String::from_utf8_lossy(stdout)
+/// The answer `pm install` prints when the package manager accepted the
+/// package: the word `Success` on a line of its own, which is exactly what
+/// MazdaUnlock's own installer waits for before calling an install done.
+fn install_succeeded(stdout: &str) -> bool {
+    stdout
         .lines()
         .map(str::trim)
-        .any(|line| {
-            [HELPER_COMMITTED, HELPER_FAILED, HELPER_UNCONFIRMED]
-                .iter()
-                .any(|word| line.starts_with(word))
-        })
+        .any(|line| line.eq_ignore_ascii_case("Success"))
 }
 
-/// The installer's reason for leaving a package uninstalled, reported as
-/// `failed=<text>` instead of `committed=`.
+/// A line of the head unit's answer that is neither a verdict nor empty,
+/// reported when the answer holds no verdict at all.
+fn installer_answer(stdout: &str) -> Option<String> {
+    let line = stdout
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?
+        .to_owned();
+    (!install_succeeded(stdout)).then_some(line)
+}
+
+/// The installer's reason for leaving a package uninstalled: the `Error:`
+/// line the package manager prints, or an `INSTALL_*` reason on its own.
+/// An `Error:` line with nothing after it still counts as a rejection — the
+/// answer is then explained by the tokens of the head unit's own output.
 fn parse_failure(output: &str) -> Option<String> {
-    output
-        .lines()
-        .map(str::trim)
-        .find_map(|line| line.strip_prefix(HELPER_FAILED))
-        .map(|reason| match reason.trim() {
-            "" => "InstallHelper reported a failure without a reason".to_owned(),
-            reason => reason.to_owned(),
-        })
+    let mut reported: Option<String> = None;
+    for line in output.lines().map(str::trim) {
+        if let Some(error) = line.strip_prefix("Error:") {
+            if !error.trim().is_empty() {
+                reported = Some(error.trim().to_owned());
+            } else {
+                reported.get_or_insert_with(String::new);
+            }
+        } else if line == "Failure" {
+            reported.get_or_insert_with(String::new);
+        } else {
+            // `Failure [INSTALL_FAILED_INTERNAL_ERROR]`: the token sits
+            // inside brackets, so the line is searched as a whole.
+            if let Some((_, rest)) = line.split_once('[') {
+                let token = rest
+                    .trim_end_matches(']')
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or_default();
+                if token.starts_with("INSTALL_") {
+                    reported.get_or_insert_with(|| token.to_owned());
+                }
+            }
+            if let Some(token) = line
+                .split_whitespace()
+                .find(|token| token.starts_with("INSTALL_"))
+            {
+                reported.get_or_insert_with(|| token.to_owned());
+            }
+        }
+    }
+    reported.map(|reason| {
+        if reason.is_empty() {
+            "the head unit reported a failure".to_owned()
+        } else {
+            reason
+        }
+    })
 }
 
 /// The last log line blaming the installer for this package.
@@ -1252,8 +1132,8 @@ fn capture_file() -> Result<fs::File> {
 /// (`adb-…._adb-tls-connect._tcp`), and the Android emulators on this PC.
 /// The head unit is only ever plugged in, and the adb server is shared with
 /// every other tool on the PC, so a device it can reach any other way is
-/// somebody else's — and would otherwise be handed the shell password, the
-/// helper and the APKs, or make the one plugged in look ambiguous.
+/// somebody else's — and would otherwise be handed the shell password and
+/// the APKs, or make the one plugged in look ambiguous.
 fn reached_over_network(serial: &str) -> bool {
     serial.contains(':') || serial.contains("._adb") || serial.starts_with("emulator-")
 }
@@ -1333,60 +1213,48 @@ mod tests {
     )]
     use super::*;
 
+    /// The verdict `pm install` prints, exactly the way the package manager
+    /// does it and the way MazdaUnlock's own installer reads it.
     #[test]
-    fn a_matching_session_reports_a_version_observation() {
-        assert_eq!(
-            parse_reported_version("session=893426359\ncommitted=893426359").unwrap(),
-            893426359
+    fn the_success_verdict_is_the_package_managers_own_word() {
+        assert!(install_succeeded("Success\n"));
+        assert!(install_succeeded("Performing Streamed Install\r\nSuccess\r\n"));
+        assert!(install_succeeded("  success  \n"));
+        assert!(!install_succeeded("Failure [INSTALL_FAILED_INTERNAL_ERROR]\n"));
+        assert!(!install_succeeded(""));
+        // A word inside another word is not a verdict.
+        assert!(!install_succeeded("Unsuccessful\n"));
+    }
+
+    #[test]
+    fn the_install_command_is_the_plain_pm_install_of_the_transferred_apk() -> Result<()> {
+        let head = emulator::Head::answering("Success\n")?;
+        let mut log = Vec::new();
+        head.adb().install_apk(
+            "SERIAL",
+            "",
+            "com.example.sample",
+            7,
+            0,
+            &mut |line| log.push(line),
+        )?;
+        let calls = head.calls();
+        assert!(
+            calls.contains("shell pm install -r -g /data/local/tmp/com.example.sample.apk"),
+            "{calls}"
         );
-        assert!(parse_reported_version("session=1").is_err());
-        assert!(parse_reported_version("").is_err());
-        assert!(parse_reported_version("committed=42").is_err());
-        assert!(parse_reported_version("session=41\ncommitted=42").is_err());
-        assert!(parse_reported_version("session=42\ncommitted=42\nfailed=rejected").is_err());
-        assert!(parse_reported_version("session=42\ncommitted=42\nunconfirmed=timeout").is_err());
-    }
-
-    /// The parser above understands words, and the head unit only says them
-    /// because `InstallHelper.java` prints them. The helper is rebuilt from
-    /// that source by a script, so the source is read here: a rename on the
-    /// Java side fails a test instead of a car.
-    #[test]
-    fn the_helper_source_still_prints_what_the_parser_reads() {
-        let java = include_str!("../../docs/InstallHelper.java");
-        for printed in [
-            HELPER_SESSION,
-            HELPER_COMMITTED,
-            HELPER_FAILED,
-            HELPER_UNCONFIRMED,
-        ] {
-            assert!(
-                java.contains(&format!("println(\"{printed}")),
-                "InstallHelper.java no longer prints {printed}"
-            );
-        }
-    }
-
-    #[test]
-    fn the_install_command_reaches_the_helper_on_the_head_unit() -> Result<()> {
-        let head = emulator::Head::answering("session=17\ncommitted=17\n")?;
-        let mut log = |_| {};
-        let committed =
-            head.adb()
-                .install_apk("SERIAL", "", "com.example.sample", 7, 0, &mut log)?;
-        assert_eq!(committed, 17);
-        // `cmd.exe` re-quotes arguments holding an `=`, so compare unquoted.
-        let calls = head.calls().replace('"', "");
-        assert!(calls.contains(
-            "shell CLASSPATH=/data/local/tmp/InstallHelper.dex app_process /system/bin InstallHelper /data/local/tmp/com.example.sample.apk com.example.sample 7"
-        ), "{calls}");
+        assert!(
+            log.iter()
+                .any(|line| line == "< Installing com.example.sample version 7"),
+            "{log:?}"
+        );
         Ok(())
     }
 
     #[test]
-    fn a_package_the_head_unit_rejects_is_reported_with_the_helpers_reason() -> Result<()> {
+    fn a_package_the_head_unit_rejects_is_reported_with_the_error_line() -> Result<()> {
         let head = emulator::Head::answering(
-            "session=17\nfailed=com.example.sample 7 is not installed (package absent)\n",
+            "Failure [INSTALL_FAILED_INTERNAL_ERROR]\n",
         )?;
         let mut log = |_| {};
         let error = head
@@ -1395,15 +1263,14 @@ mod tests {
             .err()
             .context("a rejected package must not install cleanly")?;
         let message = format!("{error:#}");
-        assert!(
-            message.contains("com.example.sample 7 is not installed (package absent)"),
-            "{message}"
-        );
+        assert!(message.contains("INSTALL_FAILED_INTERNAL_ERROR"), "{message}");
         Ok(())
     }
 
+    /// A head unit that says nothing has not said Success: an empty answer
+    /// and an answer without a verdict are both a failure, never an install.
     #[test]
-    fn a_helper_that_never_answers_is_not_reported_as_installed() -> Result<()> {
+    fn an_answer_without_a_success_line_is_not_reported_as_installed() -> Result<()> {
         let silent = emulator::Head::answering("")?;
         let mut log = |_| {};
         let message = format!(
@@ -1412,31 +1279,51 @@ mod tests {
                 .adb()
                 .install_apk("SERIAL", "", "com.example.sample", 7, 0, &mut log)
                 .err()
-                .context("a silent helper must not install cleanly")?
+                .context("a silent head unit must not install cleanly")?
         );
-        assert!(message.contains("no verdict"), "{message}");
+        assert!(message.contains("no Success"), "{message}");
+        assert!(message.contains("no answer"), "{message}");
 
-        let session = emulator::Head::answering("session=17\n")?;
+        let chatter = emulator::Head::answering("Performing Streamed Install\n")?;
         let message = format!(
             "{:#}",
-            session
+            chatter
                 .adb()
-                .install_apk("SERIAL", "", "com.example.sample", 7, 0, &mut log)
+                .install_apk("SERIAL", "", "com.example.sample", 7, 0, &mut |_| {})
                 .err()
-                .context("an uncommitted session must not install cleanly")?
+                .context("an answer without a verdict must not install cleanly")?
         );
-        assert!(message.contains("no final verdict"), "{message}");
+        assert!(message.contains("Performing Streamed Install"), "{message}");
         Ok(())
     }
 
     #[test]
     fn installer_failures_are_reported_with_their_reason() {
+        // A later line wins: the head unit's own `Error:` text is the last
+        // word of the answer.
         assert_eq!(
-            parse_failure("session=17\nfailed=com.x 12 is not installed (package absent)")
+            parse_failure("Failure [INSTALL_FAILED_VERSION_DOWNGRADE]\nError: older apk")
                 .as_deref(),
-            Some("com.x 12 is not installed (package absent)")
+            Some("older apk")
         );
-        assert_eq!(parse_failure("session=17\ncommitted=17"), None);
+        // With nothing after `Error:`, the token of the answer is reported.
+        assert_eq!(
+            parse_failure("Failure [INSTALL_FAILED_VERSION_DOWNGRADE]\nError:").as_deref(),
+            Some("INSTALL_FAILED_VERSION_DOWNGRADE")
+        );
+        assert_eq!(
+            parse_failure("Performing Streamed Install\nError: INSTALL_FAILED_MISSING_SPLIT")
+                .as_deref(),
+            Some("INSTALL_FAILED_MISSING_SPLIT")
+        );
+        // A bare reason line the head unit prints without an `Error:` prefix.
+        assert_eq!(
+            parse_failure("INSTALL_FAILED_OLDER_SDK com.example.sample")
+                .as_deref(),
+            Some("INSTALL_FAILED_OLDER_SDK")
+        );
+        // A successful answer carries no reason.
+        assert_eq!(parse_failure("Success\n"), None);
         assert_eq!(
             installer_complaint(
                 "W/PackageManager: not support adb install com.x\nI/ActivityManager: idle\nE/PackageManager: INSTALL_FAILED_VERSION_DOWNGRADE for com.x",
@@ -1449,29 +1336,6 @@ mod tests {
             installer_complaint("I/ActivityManager: idle", "com.x"),
             None
         );
-    }
-
-    /// A reason the helper caught is only a reason if it reaches the log. The
-    /// Windows app prints what the shell wrote, so every caught throwable has
-    /// to be written to stdout as a `note=` line: one that goes to stderr, or
-    /// to a stack trace nobody parses, is a reason the operator never reads.
-    #[test]
-    fn every_caught_throwable_of_the_helper_reaches_the_log() {
-        let java = include_str!("../../docs/InstallHelper.java");
-        let catches = java.matches("} catch (").count();
-        let reports = java.matches("report(").count().saturating_sub(1);
-        let describes = java.matches("describe(").count().saturating_sub(1);
-        assert!(
-            catches >= 4 && reports >= 3 && describes >= 2,
-            "InstallHelper.java catches {catches} throwables but reports {reports} of them"
-        );
-        // The reports go to stdout, which is the only stream the log shows.
-        for line in java.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("System.err.println") {
-                panic!("a reason printed to stderr is never read: {trimmed}");
-            }
-        }
     }
 
     #[test]
@@ -1511,30 +1375,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn helper_checksum_output_is_verified_exactly() {
-        let digest = "a".repeat(64);
-        let line = format!("{digest}  {HELPER_DEX}");
-        assert!(checksum_matches(&line, HELPER_DEX, &digest));
-        assert!(!checksum_matches(&line, HELPER_DEX, &"b".repeat(64)));
-        // A different file, a short digest, or extra output is not a match.
-        assert!(!checksum_matches(
-            &line,
-            "/data/local/tmp/other.dex",
-            &digest
-        ));
-        assert!(!checksum_matches(
-            &format!("{:063}", 1),
-            HELPER_DEX,
-            &digest
-        ));
-        assert!(!checksum_matches(
-            &format!("{line}\n{line}"),
-            HELPER_DEX,
-            &digest
-        ));
-        assert!(!checksum_matches("Permission denied", HELPER_DEX, &digest));
-    }
 
     #[test]
     fn bundled_adb_starts_and_repairs_incomplete_files() {
@@ -1656,45 +1496,43 @@ mod tests {
         );
     }
 
-    /// A command that times out still hands over what it printed, and an
-    /// installation whose helper printed its verdict before hanging is decided
-    /// by that verdict rather than reported as unconfirmed.
+    /// A command that times out still hands over what it printed, so a
+    /// `pm install` the head unit started but never finished its report of
+    /// is decided by its own printed answer: a `Success` line is a verdict,
+    /// and anything else is not.
     #[test]
     fn a_verdict_printed_before_a_timeout_still_counts() -> Result<()> {
         // Long enough for `cmd.exe` to start and print while the other tests
         // run beside it; half a second was not, once in a dozen runs.
         const PATIENCE: Duration = Duration::from_secs(2);
-        let head = emulator::Head::scripted(&format!(
-            "echo session=17\necho committed=17\n{LATE_ANSWER}"
-        ))?;
+        let head = emulator::Head::scripted(&format!("echo Success\n{LATE_ANSWER}"))?;
         let answer = head
             .adb()
-            .shell("SERIAL", &["app_process"], "", PATIENCE, &mut |_| {});
-        let mut lines = Vec::new();
-        let output =
-            installation_answer(answer, "com.example.sample", &mut |line| lines.push(line))?;
-        assert_eq!(
-            parse_reported_version(&String::from_utf8_lossy(&output.stdout))?,
-            17
-        );
+            .shell("SERIAL", &["pm"], "", PATIENCE, &mut |_| {});
+        let output = match answer {
+            Ok(output) => output,
+            Err(error) => {
+                let detail = format!("{error:#}");
+                error
+                    .downcast::<TimedOut>()
+                    .with_context(|| format!("a late answer must still time out: {detail}"))?
+                    .output
+            }
+        };
         assert!(
-            lines
-                .iter()
-                .any(|line| line.contains("before the shell timed out")),
-            "{lines:?}"
+            install_succeeded(&String::from_utf8_lossy(&output.stdout)),
+            "the printed Success line is the verdict"
         );
 
-        let silent = emulator::Head::scripted(&format!("echo session=17\n{LATE_ANSWER}"))?;
+        let silent = emulator::Head::scripted(LATE_ANSWER)?;
         let answer = silent
             .adb()
-            .shell("SERIAL", &["app_process"], "", PATIENCE, &mut |_| {});
-        let error = installation_answer(answer, "com.example.sample", &mut |_| {})
-            .err()
-            .context("a helper with no verdict must not count as installed")?;
-        assert!(
-            format!("{error:#}").contains("outcome is unconfirmed"),
-            "{error:#}"
-        );
+            .shell("SERIAL", &["pm"], "", PATIENCE, &mut |_| {});
+        let error = match answer {
+            Ok(_) => panic!("a head unit that never answers must time out"),
+            Err(error) => error,
+        };
+        let _ = error.downcast::<TimedOut>().context("the silent head unit must time out")?;
         Ok(())
     }
 
@@ -1783,25 +1621,6 @@ mod tests {
         assert_eq!(describe_timeout(Duration::from_millis(1_500)), "1500 ms");
     }
 
-    /// The helper deployed to the head unit is the committed dex, not the
-    /// Java source the protocol test above reads. A source edit that was never
-    /// rebuilt into the dex would pass that test and fail in the car.
-    #[test]
-    fn the_bundled_helper_dex_prints_what_the_parser_reads() {
-        let dex = HELPER_DEX_BYTES;
-        for printed in [
-            HELPER_SESSION,
-            HELPER_COMMITTED,
-            HELPER_FAILED,
-            HELPER_UNCONFIRMED,
-        ] {
-            assert!(
-                dex.windows(printed.len())
-                    .any(|window| window == printed.as_bytes()),
-                "InstallHelper.dex does not contain {printed}; rebuild it with scripts/build-helper.ps1"
-            );
-        }
-    }
 
     #[test]
     fn short_passwords_are_masked_only_as_whole_words() {
@@ -1822,10 +1641,17 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_without_a_reason_still_explains_itself() {
+    fn an_error_line_without_a_reason_still_explains_itself() {
+        // `Error:` with nothing after it still names the answer as a
+        // rejection; the empty reason is replaced, not reported as text.
         assert_eq!(
-            parse_failure("session=17\nfailed=").as_deref(),
-            Some("InstallHelper reported a failure without a reason")
+            parse_failure("Failure\nError:  ").as_deref(),
+            Some("the head unit reported a failure")
+        );
+        // The failure token of the answer is the reason when there is one.
+        assert_eq!(
+            parse_failure("Failure [INSTALL_FAILED_INTERNAL_ERROR]\nError:").as_deref(),
+            Some("INSTALL_FAILED_INTERNAL_ERROR")
         );
     }
 

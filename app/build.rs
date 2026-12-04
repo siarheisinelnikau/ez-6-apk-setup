@@ -50,14 +50,6 @@ fn main() {
         );
     }
 
-    let helper = std::path::Path::new("Assets/helper/InstallHelper.dex");
-    println!("cargo:rerun-if-changed={}", helper.display());
-    assert!(
-        helper.is_file(),
-        "Missing {}. See docs/InstallHelper.java for the source.",
-        helper.display()
-    );
-
     let mut resources = winresource::WindowsResource::new();
     resources.set_manifest_file("Assets/MazdaEZ6Installer.manifest");
     resources.set_icon(APP_ICON);
