@@ -701,11 +701,11 @@ impl Adb {
         Ok(())
     }
 
-    /// Installs one transferred APK with a plain `pm install -r` — the way
-    /// MazdaUnlock installs, and the way the firmware allows once the
-    /// property reads false. The answer is the head unit's own `Success`
-    /// line; the installed version is verified separately by the version
-    /// check that follows the stage. `apk_size` decides how long the
+    /// Installs one transferred APK with `pm install -r -g`: the command the
+    /// firmware allows, re-installing over the old version while keeping its
+    /// data, and `-g` granting the manifest's runtime permissions up front —
+    /// a head unit never shows a permission dialog, so an app that needs one
+    /// would otherwise sit without it. `apk_size` decides how long the
     /// installation is given.
     pub fn install_apk(
         &self,
@@ -741,7 +741,7 @@ impl Adb {
         log(format!("< Installing {package} version {version_code}"));
         let answer = self.shell(
             serial,
-            &["pm", "install", "-r", &remote],
+            &["pm", "install", "-r", "-g", &remote],
             password,
             sized_timeout(INSTALL_TIMEOUT, apk_size, INSTALL_RATE),
             log,
@@ -1303,7 +1303,7 @@ mod tests {
         // The expected version rides in the transferred file name, so the
         // emulated head unit can remember it; `pm install` itself stays plain.
         assert!(
-            calls.contains("shell pm install -r /data/local/tmp/com.example.sample-7.apk"),
+            calls.contains("shell pm install -r -g /data/local/tmp/com.example.sample-7.apk"),
             "{calls}"
         );
         assert!(

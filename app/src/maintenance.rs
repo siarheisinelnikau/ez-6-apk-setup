@@ -73,7 +73,7 @@ impl StepKind {
 
     /// What a live run says this step does. The step table describes the
     /// firmware installer API that the demo rehearses; a live run drives the
-    /// head unit with a plain `pm install`, and names the work it can
+    /// head unit with `pm install -r -g`, and names the work it can
     /// actually point at. `None` keeps the step's own wording for both.
     pub fn live_purpose(self) -> Option<(&'static str, &'static str)> {
         match self {
@@ -90,8 +90,8 @@ impl StepKind {
                 "Передаём на ГУ APK, которые нужно установить.",
             )),
             Self::Install => Some((
-                "Install each APK with `pm install -r`.",
-                "Ставим каждый APK командой `pm install -r`.",
+                "Install each APK with `pm install -r -g`.",
+                "Ставим каждый APK командой `pm install -r -g`.",
             )),
             Self::Summary => Some((
                 "Review matches, missing apps, other versions\nand packages that could not be verified.",

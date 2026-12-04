@@ -255,7 +255,7 @@ for %%f in ("%~5") do type nul >"pushed\%%~nxf"
 exit /b 0
 
 :install
-rem A plain `pm install -r <apk>`: the transferred copy must be on the head
+rem A `pm install -r -g <apk>`: the transferred copy must be on the head
 rem unit, and the head unit then reports the package manager's own verdict.
 rem The expected version rides in the file name (`<package>-<version>.apk`);
 rem a package name carries no hyphen, so the last hyphen separates it, and
@@ -264,7 +264,7 @@ rem expected version — `pm install` takes none — the file name is the only
 rem carrier. The file name is read back through `for`, which strips the quotes
 rem of the command line: a batch parameter with a space in it would split `if`.
 setlocal EnableDelayedExpansion
-for %%f in ("%~7") do set "fn=%%~nf"
+for %%f in ("%~8") do set "fn=%%~nf"
 set "pkg=!fn!"
 set "ver=1"
 for /f "tokens=1 delims=-" %%p in ("!fn!") do set "pkg=%%p"
@@ -314,7 +314,7 @@ mod tests {
         );
         let answer = head.adb().shell(
             "EMULATOR",
-            &["pm", "install", "-r", "/data/local/tmp/x.apk"],
+            &["pm", "install", "-r", "-g", "/data/local/tmp/x.apk"],
             "",
             std::time::Duration::from_secs(10),
             &mut |line| log.push(line),

@@ -508,8 +508,8 @@ fn run_live_install(head: adb::emulator::Head, expect_unlock: bool) -> Result<()
     // no session, no app_process. The expected version rides in the
     // transferred file name so the emulated head unit can remember it.
     assert!(
-        calls.contains("shell pm install -r /data/local/tmp/com.example.sample-123.apk"),
-        "the plain install never reached the head unit:\n{calls}"
+        calls.contains("shell pm install -r -g /data/local/tmp/com.example.sample-123.apk"),
+        "the install never reached the head unit:\n{calls}"
     );
     assert!(!calls.contains("app_process"), "{calls}");
     // The head unit installed it under the clean package name, at the
@@ -599,9 +599,9 @@ fn the_install_stage_runs_the_plain_pm_install_and_cleans_up() -> Result<()> {
     assert_eq!(result, InstallStageOutcome::Complete);
     let calls = head.calls();
     // The way MazdaUnlock installs: no app_process, no helper, no session —
-    // a plain `pm install -r` of the transferred copy.
+    // a `pm install -r -g` of the transferred copy.
     assert!(
-        calls.contains("shell pm install -r /data/local/tmp/com.example.sample-7.apk"),
+        calls.contains("shell pm install -r -g /data/local/tmp/com.example.sample-7.apk"),
         "{calls}"
     );
     assert!(!calls.contains("app_process"), "{calls}");
