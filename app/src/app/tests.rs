@@ -500,6 +500,10 @@ fn live_install_waits_for_confirmation_then_streams_and_verifies() -> Result<()>
         1,
         "{calls}"
     );
+    assert!(
+        calls.contains("pm list packages --show-versioncode --user 0 com.example.sample"),
+        "{calls}"
+    );
     assert_eq!(
         calls.matches("shell pm list packages").count(),
         5,
@@ -716,6 +720,108 @@ fn a_system_package_stops_the_entire_batch_before_streaming() -> Result<()> {
     let calls = head.calls();
     assert!(calls.contains("--user 0 -s -u -a"), "{calls}");
     assert!(!calls.contains(" install "), "{calls}");
+    Ok(())
+}
+
+#[test]
+fn an_apk_in_another_profile_stops_the_whole_batch() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    let first = selected_apk(&head)?;
+    let path = head.write(
+        "other-profile.apk",
+        &crate::apk::tests::sample_apk_for("com.example.second"),
+    )?;
+    let second = crate::apk::Apk::from_path(path);
+    let work = [install_file(&first), install_file(&second)];
+    head.write(
+        "state/profiles",
+        b"Users:\r\nUserInfo{0:Owner:c13} running\r\nUserInfo{10:Private name:1030}\r\n",
+    )?;
+    head.write(
+        "state/profile-10-com.example.second",
+        b"package:com.example.second\r\n",
+    )?;
+    let mut log = Vec::new();
+    let error = install_stage(
+        &head.adb(),
+        "EMULATOR",
+        1,
+        INSTALL,
+        &work,
+        &AtomicBool::new(false),
+        &mut |line| log.push(line),
+    )
+    .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("com.example.second is installed in Android user 10"));
+    assert!(!log.join("\n").contains("Private name"));
+    let calls = head.calls();
+    assert!(
+        calls.contains("pm list packages --user 10 com.example.second"),
+        "{calls}"
+    );
+    assert!(!calls.contains(" install "), "{calls}");
+    Ok(())
+}
+
+#[test]
+fn the_approved_transport_is_checked_before_reading_the_install_inventory() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    let apk = selected_apk(&head)?;
+    head.write("state/transport", b"2\r\n")?;
+    let error = install_stage(
+        &head.adb(),
+        "EMULATOR",
+        1,
+        INSTALL,
+        &[install_file(&apk)],
+        &AtomicBool::new(false),
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("approved USB connection changed"));
+    let calls = head.calls();
+    assert!(calls.contains("-d get-serialno"), "{calls}");
+    assert!(
+        !calls.contains(" shell ") && !calls.contains(" install "),
+        "{calls}"
+    );
+    Ok(())
+}
+
+#[test]
+fn profiles_are_rechecked_before_streaming_and_partial_answers_stop_the_batch() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    let apk = selected_apk(&head)?;
+    let work = [install_file(&apk)];
+    let mut query_count = 0;
+    let error = install_stage(
+        &head.adb(),
+        "EMULATOR",
+        1,
+        INSTALL,
+        &work,
+        &AtomicBool::new(false),
+        &mut |line| {
+            if line.contains("Android profile query") {
+                query_count += 1;
+                if query_count == 1 {
+                    head.write(
+                        "state/profiles",
+                        b"Users:\r\nUserInfo{0:Owner:c13} running\r\nError: incomplete\r\n",
+                    )
+                    .unwrap();
+                }
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(query_count, 2);
+    assert!(error.to_string().contains("Invalid Android profile record"));
+    assert!(!head.calls().contains(" install "), "{}", head.calls());
     Ok(())
 }
 

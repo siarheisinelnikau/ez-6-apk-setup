@@ -35,19 +35,29 @@ pub(super) fn install_stage(
                 !work.is_empty(),
                 "No verified APKs were selected for installation"
             );
+            require_approved_transport(adb, serial, transport, log)?;
             let versions = adb.installed_versions(transport, log)?;
             let system = adb.system_packages(transport, log)?;
             // Validate the entire selection before issuing the first install.
-            let mut files = Vec::new();
+            let mut candidates = Vec::new();
             for apk in work {
                 ensure!(
                     !system.contains_key(&apk.package),
                     "{} is a system package. Installation stopped before sending any APK",
                     apk.package
                 );
-                if !needs_install(apk, &versions, log)? {
-                    continue;
+                if needs_install(apk, versions.get(&apk.package).copied(), log)? {
+                    candidates.push(apk);
                 }
+            }
+            if candidates.is_empty() {
+                return Ok(Complete);
+            }
+            let packages: Vec<_> = candidates.iter().map(|apk| apk.package.as_str()).collect();
+            adb.require_packages_outside_other_profiles(transport, &packages, log)?;
+
+            let mut files = Vec::new();
+            for apk in candidates {
                 if cancelled.load(Ordering::Relaxed) {
                     return Ok(Cancelled);
                 }
@@ -59,14 +69,17 @@ pub(super) fn install_stage(
                 if cancelled.load(Ordering::Relaxed) {
                     return Ok(Cancelled);
                 }
-                if !needs_install(apk, &adb.installed_versions(transport, log)?, log)? {
+                require_approved_transport(adb, serial, transport, log)?;
+                if !needs_install(
+                    apk,
+                    adb.installed_version(transport, &apk.package, log)?,
+                    log,
+                )? {
                     continue;
                 }
+                adb.require_packages_outside_other_profiles(transport, &[&apk.package], log)?;
                 adb.install_ready(transport, log)?;
-                ensure!(
-                    adb.install_transport(serial, log)? == transport,
-                    "The approved USB connection changed. Recheck the head unit"
-                );
+                require_approved_transport(adb, serial, transport, log)?;
                 log(format!(
                     "< Ready to install {} version {}",
                     apk.package, apk.version
@@ -83,20 +96,33 @@ pub(super) fn install_stage(
     }
 }
 
+fn require_approved_transport(
+    adb: &adb::Adb,
+    serial: &str,
+    transport: u64,
+    log: &mut impl FnMut(String),
+) -> anyhow::Result<()> {
+    ensure!(
+        adb.install_transport(serial, log)? == transport,
+        "The approved USB connection changed. Recheck the head unit"
+    );
+    Ok(())
+}
+
 fn needs_install(
     apk: &InstallFile,
-    versions: &BTreeMap<String, u64>,
+    installed_version: Option<u64>,
     log: &mut impl FnMut(String),
 ) -> anyhow::Result<bool> {
-    match versions.get(&apk.package) {
-        Some(&version) if version == apk.version => {
+    match installed_version {
+        Some(version) if version == apk.version => {
             log(format!(
                 "< {} version {} is already present",
                 apk.package, apk.version
             ));
             Ok(false)
         }
-        Some(&version) if version > apk.version => {
+        Some(version) if version > apk.version => {
             bail!(
                 "{} now has a newer version ({version}). Recheck installed apps",
                 apk.package

@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 pub mod emulator;
+mod profiles;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const OUTPUT_LIMIT: u64 = 1024 * 1024;
@@ -405,7 +406,7 @@ impl Adb {
         transport: u64,
         log: &mut impl FnMut(String),
     ) -> Result<BTreeMap<String, u64>> {
-        self.package_versions(transport, false, log)
+        self.package_versions(transport, false, None, log)
     }
 
     /// Include preloaded system packages even when hidden or uninstalled for user 0.
@@ -414,13 +415,29 @@ impl Adb {
         transport: u64,
         log: &mut impl FnMut(String),
     ) -> Result<BTreeMap<String, u64>> {
-        self.package_versions(transport, true, log)
+        self.package_versions(transport, true, None, log)
+    }
+
+    pub fn installed_version(
+        &self,
+        transport: u64,
+        package: &str,
+        log: &mut impl FnMut(String),
+    ) -> Result<Option<u64>> {
+        ensure!(
+            crate::apk::valid_package_name(package),
+            "Invalid selected Android package name"
+        );
+        let records = self.package_versions(transport, false, Some(package), log)?;
+        // Android's optional filter matches substrings, so use the exact key.
+        Ok(records.get(package).copied())
     }
 
     fn package_versions(
         &self,
         transport: u64,
         system: bool,
+        package: Option<&str>,
         log: &mut impl FnMut(String),
     ) -> Result<BTreeMap<String, u64>> {
         let mut args = vec![
@@ -434,6 +451,7 @@ impl Adb {
         if system {
             args.extend(["-s", "-u", "-a"]);
         }
+        args.extend(package);
         let output = self.shell_for(
             ["-t", &transport.to_string()],
             &args,
@@ -446,7 +464,12 @@ impl Adb {
             "Read package inventory from the authorized ADB shell: {}",
             text(&output)
         );
-        parse_installed_versions(std::str::from_utf8(&output.stdout)?)
+        let versions = parse_installed_versions(std::str::from_utf8(&output.stdout)?)?;
+        ensure!(
+            package.is_some() || !versions.is_empty(),
+            "ADB returned no installed package records"
+        );
+        Ok(versions)
     }
 
     pub fn install_ready(&self, transport: u64, log: &mut impl FnMut(String)) -> Result<()> {
@@ -624,10 +647,6 @@ fn parse_installed_versions(output: &str) -> Result<BTreeMap<String, u64>> {
             "Conflicting installed version codes"
         );
     }
-    ensure!(
-        !versions.is_empty(),
-        "ADB returned no installed package records"
-    );
     Ok(versions)
 }
 

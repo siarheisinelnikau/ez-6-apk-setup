@@ -209,12 +209,16 @@ exit /b 1
 
 :pm
 if not "%~5"=="list" exit /b 94
+if "%~6"=="users" goto :profiles
+if not "%~6"=="packages" exit /b 94
+if "%~7"=="--user" goto :profilePackages
+if not "%~7"=="--show-versioncode" exit /b 94
 if not "%~8"=="--user" exit /b 94
 if not "%~9"=="0" exit /b 95
 set "packages=installed"
 shift
 if "%~9"=="-s" goto :systemPackages
-if not "%~9"=="" exit /b 94
+set "filter=%~9"
 goto :readPackages
 
 :systemPackages
@@ -223,13 +227,32 @@ if not "%~9"=="-u" exit /b 94
 shift
 if not "%~9"=="-a" exit /b 94
 set "packages=system"
+set "filter="
 
 :readPackages
 setlocal EnableDelayedExpansion
 for %%f in ("!packages!\*.apk") do (
   set /p version=<"%%f"
-  echo package:%%~nf versionCode:!version!
+  set "name=%%~nf"
+  if not defined filter (
+    echo package:!name! versionCode:!version!
+  ) else if not "!name:%filter%=!"=="!name!" (
+    echo package:!name! versionCode:!version!
+  )
 )
+exit /b 0
+
+:profiles
+if exist "state\profiles" (
+  type "state\profiles"
+) else (
+  echo Users:
+  echo UserInfo{0:Owner:c13} running
+)
+exit /b 0
+
+:profilePackages
+if exist "state\profile-%~8-%~9" type "state\profile-%~8-%~9"
 exit /b 0
 
 :user
