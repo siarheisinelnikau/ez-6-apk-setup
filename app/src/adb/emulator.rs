@@ -36,7 +36,7 @@ impl Head {
             .replace("@@SERIAL@@", SERIAL)
             .replace("@@PROPERTY@@", super::INSTALL_POLICY);
         let head = Self::create(&script)?;
-        for folder in ["state", "fixtures", "installed"] {
+        for folder in ["state", "fixtures", "installed", "system"] {
             fs::create_dir(head.dir.join(folder)).context("Prepare the emulated head unit")?;
         }
         fs::write(head.dir.join("state/authorized"), [])?;
@@ -52,6 +52,10 @@ impl Head {
                 format!("{version}\r\n"),
             )
             .context("Install the head unit's own software")?;
+            fs::write(
+                head.dir.join("system").join(format!("{package}.apk")),
+                format!("{version}\r\n"),
+            )?;
         }
         Ok(head)
     }
@@ -197,8 +201,11 @@ exit /b 1
 if not "%~5"=="list" exit /b 94
 if not "%~8"=="--user" exit /b 94
 if not "%~9"=="0" exit /b 95
+set "packages=installed"
+shift
+if "%~9"=="-s" set "packages=system"
 setlocal EnableDelayedExpansion
-for %%f in ("installed\*.apk") do (
+for %%f in ("!packages!\*.apk") do (
   set /p version=<"%%f"
   echo package:%%~nf versionCode:!version!
 )
@@ -232,6 +239,11 @@ set "extra="
 )
 if not "%policy%"=="false" exit /b 96
 if defined extra exit /b 96
+if exist "state\user" (
+  set /p activeUser=<"state\user"
+  if errorlevel 1 exit /b 96
+)
+if defined activeUser if not "%activeUser%"=="0" exit /b 96
 if not "%~4"=="--streaming" exit /b 97
 if not "%~5"=="-r" exit /b 97
 if not "%~6"=="--user" exit /b 97
@@ -239,12 +251,19 @@ if not "%~7"=="0" exit /b 97
 if not exist "%~8" exit /b 97
 if exist "state\install-answer" (
   type "state\install-answer"
+  if exist "state\install-stderr" type "state\install-stderr" >&2
+  if exist "state\install-zero-exit" exit /b 0
   exit /b 98
 )
 for /d %%p in ("fixtures\*") do (
   for %%f in ("%%p\*.apk") do (
     fc /b "%~8" "%%f" >nul && (
       >"installed\%%~nxp.apk" echo %%~nf
+      if exist "state\install-lose-ack" (
+        del "state\install-lose-ack"
+        echo error: connection closed >&2
+        exit /b 99
+      )
       echo Performing Streamed Install
       echo Success
       exit /b 0

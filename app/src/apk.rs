@@ -4,10 +4,12 @@
 use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
 mod manifest;
@@ -175,19 +177,65 @@ impl Apk {
         }
     }
 
-    /// Keep a read handle open through the ADB command so Windows denies writing
-    /// or replacing the selected file after its digest has been checked.
-    pub fn confirm_file(path: &Path, digest: &[u8; 32]) -> Result<File> {
-        let mut file = locked_apk(path)?;
-        ensure!(
-            &apk_digest(&mut file)? == digest,
-            "The selected APK has changed. Select it again before installing"
-        );
-        Ok(file)
-    }
-
     pub fn size_text(&self, language: crate::appearance::Language) -> String {
         crate::model::format_size(self.size, language)
+    }
+}
+
+/// The verified bytes ADB opens by path. The source directory may contain a
+/// junction or be writable by another process, so ADB opens our own copy.
+pub struct InstallSnapshot {
+    folder: PathBuf,
+    path: PathBuf,
+    locked: Option<File>,
+    pub size: u64,
+}
+
+impl InstallSnapshot {
+    pub fn new(source: &Path, digest: &[u8; 32]) -> Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let mut source = locked_apk(source)?;
+        let folder = std::env::temp_dir().join(format!(
+            "ez6-install-{}-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&folder).context("Create a private temporary directory for the APK")?;
+        let mut snapshot = Self {
+            path: folder.join("selected.apk"),
+            folder,
+            locked: None,
+            size: 0,
+        };
+        let mut copy = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(&snapshot.path)
+            .context("Create the local APK snapshot")?;
+        snapshot.size = std::io::copy(&mut source, &mut copy).context("Copy the selected APK")?;
+        copy.rewind()?;
+        ensure!(
+            &apk_digest(&mut copy)? == digest,
+            "The selected APK has changed. Select it again before installing"
+        );
+        drop(copy);
+        snapshot.locked = Some(locked_apk(&snapshot.path)?);
+        Ok(snapshot)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for InstallSnapshot {
+    fn drop(&mut self) {
+        self.locked.take();
+        let _ = fs::remove_file(&self.path);
+        let _ = fs::remove_dir(&self.folder);
     }
 }
 
@@ -294,11 +342,14 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn sample_apk() -> Vec<u8> {
+        sample_apk_for("com.example.sample")
+    }
+
+    pub(crate) fn sample_apk_for(package: &str) -> Vec<u8> {
         let mut apk = ZipWriter::new(Cursor::new(Vec::new()));
         let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
         apk.start_file("AndroidManifest.xml", options).unwrap();
-        apk.write_all(&sample_manifest("com.example.sample"))
-            .unwrap();
+        apk.write_all(&sample_manifest(package)).unwrap();
         apk.finish().unwrap().into_inner()
     }
 

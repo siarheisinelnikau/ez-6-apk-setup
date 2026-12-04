@@ -82,12 +82,12 @@ impl StepKind {
     pub fn live_outcome(self, outcome: Outcome) -> Option<(&'static str, &'static str)> {
         match (self, outcome) {
             (Self::InstallerCheck, Outcome::Success) => Some((
-                "The firmware permits installation through the authorized ADB connection.",
-                "Прошивка разрешает установку через авторизованное подключение ADB.",
+                "Installer check passed. Android will verify the APK during installation.",
+                "Проверка пройдена. При установке APK проверит Android.",
             )),
             (Self::InstallerCheck, Outcome::Failure) => Some((
-                "Installation stopped. Check the command log for the firmware or connection status.",
-                "Установка остановлена. Статус прошивки или подключения указан в журнале.",
+                "Installation stopped before sending APKs. See the command log for the reason.",
+                "Установка остановлена до отправки APK. Причина указана в журнале.",
             )),
             (Self::Install, Outcome::Pending) => Some((
                 "Changes apps on the connected head unit.",
@@ -98,8 +98,8 @@ impl StepKind {
                 "Установка не подтверждена. Перед повтором сверьте приложения.",
             )),
             (Self::Install, Outcome::Success) => Some((
-                "Installation finished. The selected versions are checked separately.",
-                "Установка завершена. Выбранные версии сверяются отдельно.",
+                "The install step finished. The selected versions are checked separately.",
+                "Этап установки завершён. Выбранные версии сверяются отдельно.",
             )),
             _ => None,
         }

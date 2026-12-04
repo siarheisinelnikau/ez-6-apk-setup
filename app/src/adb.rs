@@ -367,14 +367,21 @@ impl Adb {
             matches!(select_device(listing)?, Device::Ready(found) if found == serial),
             "The selected head unit is unavailable"
         );
-        let mut ids = listing.lines().filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            if fields.next()? == serial && fields.next()? == "device" {
-                fields.find_map(|field| field.strip_prefix("transport_id:"))
-            } else {
-                None
-            }
-        });
+        let line = listing
+            .lines()
+            .find(|line| {
+                let mut fields = line.split_whitespace();
+                fields.next() == Some(serial) && fields.next() == Some("device")
+            })
+            .context("ADB did not identify this USB connection")?;
+        let fields: Vec<_> = line.split_whitespace().skip(2).collect();
+        ensure!(
+            fields.contains(&"product:j90a") && fields.contains(&"model:MZ680"),
+            "This USB device does not report the supported Mazda EZ-6 identity (j90a / MZ680)"
+        );
+        let mut ids = fields
+            .iter()
+            .filter_map(|field| field.strip_prefix("transport_id:"));
         let id = ids.next().and_then(|id| id.parse::<u64>().ok());
         ensure!(
             ids.next().is_none(),
@@ -389,23 +396,45 @@ impl Adb {
         transport: u64,
         log: &mut impl FnMut(String),
     ) -> Result<BTreeMap<String, u64>> {
+        self.package_versions(transport, false, log)
+    }
+
+    /// Include system packages even if user 0 has hidden or uninstalled them.
+    pub fn system_packages(
+        &self,
+        transport: u64,
+        log: &mut impl FnMut(String),
+    ) -> Result<BTreeMap<String, u64>> {
+        self.package_versions(transport, true, log)
+    }
+
+    fn package_versions(
+        &self,
+        transport: u64,
+        system: bool,
+        log: &mut impl FnMut(String),
+    ) -> Result<BTreeMap<String, u64>> {
+        let mut args = vec![
+            "pm",
+            "list",
+            "packages",
+            "--show-versioncode",
+            "--user",
+            "0",
+        ];
+        if system {
+            args.extend(["-s", "-u"]);
+        }
         let output = self.shell_for(
             ["-t", &transport.to_string()],
-            &[
-                "pm",
-                "list",
-                "packages",
-                "--show-versioncode",
-                "--user",
-                "0",
-            ],
+            &args,
             "",
             SHELL_TIMEOUT,
             log,
         )?;
         ensure!(
-            output.status.success() && String::from_utf8_lossy(&output.stderr).trim().is_empty(),
-            "Read installed versions from the authorized ADB shell: {}",
+            output.status.success() && output.stderr.trim_ascii().is_empty(),
+            "Read package inventory from the authorized ADB shell: {}",
             text(&output)
         );
         parse_installed_versions(std::str::from_utf8(&output.stdout)?)
@@ -559,25 +588,30 @@ fn exact_stdout(output: &Output, value: &[u8]) -> bool {
 
 fn parse_installed_versions(output: &str) -> Result<BTreeMap<String, u64>> {
     let mut versions = BTreeMap::new();
-    for line in output.lines().map(str::trim) {
-        if let Some(line) = line.strip_prefix("package:") {
-            let (name, code) = line
-                .split_once(" versionCode:")
-                .context("Installed package record has no version code")?;
-            ensure!(
-                !name.is_empty(),
-                "Installed package record has no package name"
-            );
-            let code = code
-                .trim()
-                .parse()
-                .context("Invalid installed version code")?;
-            let previous = versions.insert(name.to_owned(), code);
-            ensure!(
-                previous.is_none_or(|version| version == code),
-                "Conflicting installed version codes"
-            );
-        }
+    for line in output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        let record = line
+            .strip_prefix("package:")
+            .context("Unexpected line in Android package inventory")?;
+        let (name, code) = record
+            .split_once(" versionCode:")
+            .context("Installed package record has no version code")?;
+        ensure!(
+            crate::apk::valid_package_name(name),
+            "Invalid installed package name"
+        );
+        let code = code
+            .trim()
+            .parse()
+            .context("Invalid installed version code")?;
+        let previous = versions.insert(name.to_owned(), code);
+        ensure!(
+            previous.is_none_or(|version| version == code),
+            "Conflicting installed version codes"
+        );
     }
     ensure!(
         !versions.is_empty(),
@@ -769,10 +803,6 @@ mod tests {
     )]
     use super::*;
 
-    /// The verdict `pm install` prints, exactly the way the package manager
-    /// does it and the way MazdaUnlock's own installer reads it.
-    /// A head unit that says nothing has not said Success: an empty answer
-    /// and an answer without a verdict are both a failure, never an install.
     #[test]
     fn shell_authorization_is_detected() {
         assert!(shell_authorized("uid=2000(shell) uid=2000 gid=2000"));
@@ -897,6 +927,20 @@ mod tests {
     }
 
     #[test]
+    fn install_transport_requires_the_supported_mazda_identity() -> Result<()> {
+        let head = emulator::Head::scripted(
+            "echo List of devices attached\necho OTHER device product:phone model:Phone transport_id:1",
+        )?;
+        let error = head
+            .adb()
+            .install_transport("OTHER", &mut |_| {})
+            .unwrap_err();
+        assert!(error.to_string().contains("supported Mazda EZ-6 identity"));
+        assert_eq!(head.calls().trim(), "devices -l");
+        Ok(())
+    }
+
+    #[test]
     fn a_large_apk_is_given_time_for_streaming_and_installation() {
         let mib = 1024 * 1024;
         assert_eq!(
@@ -918,6 +962,10 @@ mod tests {
         assert_eq!(versions.get("com.example.two"), Some(&4294967297));
         assert!(parse_installed_versions("Error: a permission is required.").is_err());
         assert!(parse_installed_versions("package:com.example.one").is_err());
+        assert!(parse_installed_versions(
+            "package:com.example.one versionCode:12\nError: partial inventory"
+        )
+        .is_err());
     }
 
     // A bounded local delay. Unlike a loopback ping, it needs no network access.

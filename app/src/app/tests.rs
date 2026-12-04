@@ -295,7 +295,7 @@ fn package_check_skips_unneeded_install_steps_and_rejects_a_late_result() {
     app.perform(Action::CancelProgressCheck);
     app.apply(Event::PackageVersions {
         request: 1,
-        result: Ok(installed.clone()),
+        result: Ok((1, installed.clone())),
     });
     assert_eq!(app.maintenance.steps().outcome(), Outcome::Pending);
     assert!(app.maintenance.package_report.is_none());
@@ -303,7 +303,7 @@ fn package_check_skips_unneeded_install_steps_and_rejects_a_late_result() {
     app.maintenance.package_request = Some(PackageRequest::new(2, INVENTORY));
     app.apply(Event::PackageVersions {
         request: 2,
-        result: Ok(installed),
+        result: Ok((1, installed)),
     });
     assert_eq!(app.maintenance.steps().outcome(), Outcome::AlreadyPresent);
     app.perform(Action::ProgressNext);
@@ -351,7 +351,7 @@ fn the_live_installer_step_offers_the_install_action() -> Result<()> {
     let _graphics = GdiPlus::start()?;
     let mut app = with_saved_vin();
     app.dialog = Some(Dialog::Progress);
-    while app.maintenance.steps().current() != Some(INSTALLER_CHECK) {
+    while app.maintenance.steps().current() != Some(INSTALL) {
         if app.maintenance.steps().outcome() == Outcome::Pending {
             assert!(app.maintenance.steps_mut().mark(Outcome::Success));
         }
@@ -360,10 +360,7 @@ fn the_live_installer_step_offers_the_install_action() -> Result<()> {
 
     app.render_surface(ui::WIDTH, ui::HEIGHT, Some(1.));
 
-    assert!(app
-        .hits
-        .iter()
-        .any(|hit| hit.action == Action::CheckProgressAdb));
+    assert!(app.hits.iter().any(|hit| hit.action == Action::InstallApks));
     Ok(())
 }
 
@@ -478,7 +475,7 @@ fn live_install_waits_for_confirmation_then_streams_and_verifies() -> Result<()>
     assert!(!head.calls().contains(" install "), "{}", head.calls());
     assert!(app.maintenance.install.is_none());
 
-    app.perform(Action::CheckProgressAdb);
+    app.perform(Action::InstallApks);
     wait_for_step(&mut app, APP_CHECK, Outcome::Success)?;
     app.perform(Action::ProgressNext);
     assert_eq!(app.maintenance.steps().status(SUMMARY), Outcome::Success);
@@ -494,7 +491,7 @@ fn live_install_waits_for_confirmation_then_streams_and_verifies() -> Result<()>
     );
     assert_eq!(
         calls.matches("shell pm list packages").count(),
-        3,
+        5,
         "{calls}"
     );
     assert!(
@@ -537,7 +534,7 @@ fn a_new_transport_cannot_inherit_install_approval() -> Result<()> {
     app.maintenance.package_report = Some(PackageReport::compare(&app.apks, BTreeMap::new()));
     app.perform(Action::OpenProgress);
     head.write("state/transport", b"2\r\n")?;
-    app.perform(Action::CheckProgressAdb);
+    app.perform(Action::InstallApks);
 
     wait_for_step(&mut app, INSTALL, Outcome::Failure)?;
     assert_eq!(app.maintenance.steps().retry_start(), Some(DISCOVERY));
@@ -552,6 +549,7 @@ fn a_changed_apk_is_rejected_before_streaming() -> Result<()> {
     std::fs::write(&apk.path, b"changed after selection")?;
     let error = install_stage(
         &head.adb(),
+        "EMULATOR",
         1,
         INSTALL,
         &[install_file(&apk)],
@@ -571,6 +569,7 @@ fn cancellation_during_preflight_prevents_the_install_command() -> Result<()> {
     let cancelled = AtomicBool::new(false);
     let result = install_stage(
         &head.adb(),
+        "EMULATOR",
         1,
         INSTALL,
         &[install_file(&apk)],
@@ -642,6 +641,7 @@ fn a_rejected_install_does_not_restart_the_head_unit() -> Result<()> {
     )?;
     let error = install_stage(
         &head.adb(),
+        "EMULATOR",
         1,
         INSTALL,
         &[install_file(&apk)],
@@ -661,10 +661,141 @@ fn a_rejected_install_does_not_restart_the_head_unit() -> Result<()> {
 }
 
 #[test]
+fn a_system_package_stops_the_entire_batch_before_streaming() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    let sample = selected_apk(&head)?;
+    let system_path = head.write(
+        "built-in.apk",
+        &crate::apk::tests::sample_apk_for("com.mazda.settings"),
+    )?;
+    let system = crate::apk::Apk::from_path(system_path);
+    let work = [install_file(&sample), install_file(&system)];
+    let error = install_stage(
+        &head.adb(),
+        "EMULATOR",
+        1,
+        INSTALL,
+        &work,
+        &AtomicBool::new(false),
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("system package"));
+    assert!(!head.calls().contains(" install "), "{}", head.calls());
+    Ok(())
+}
+
+#[test]
+fn denied_policy_after_consent_stops_before_streaming() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    let mut app = live_app(&head, INVENTORY)?;
+    app.perform(Action::OpenProgress);
+    wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
+    app.perform(Action::ProgressNext);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while app.maintenance.install.is_some() {
+        let event = app
+            .events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
+        app.apply(event);
+    }
+    assert_eq!(app.maintenance.steps().current(), Some(INSTALL));
+    head.write("state/policy", b"true\r\n")?;
+    app.perform(Action::InstallApks);
+    wait_for_step(&mut app, INSTALL, Outcome::Failure)?;
+    assert!(!head.calls().contains(" install "), "{}", head.calls());
+    assert_eq!(app.maintenance.steps().retry_start(), Some(INVENTORY));
+    Ok(())
+}
+
+#[test]
+fn retry_after_a_lost_install_answer_streams_only_the_missing_apk() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    let first = selected_apk(&head)?;
+    let second_path = head.write(
+        "second.apk",
+        &crate::apk::tests::sample_apk_for("com.example.second"),
+    )?;
+    let second = crate::apk::Apk::from_path(second_path);
+    head.track_apk(&second.path, "com.example.second", 123)?;
+    let work = [install_file(&first), install_file(&second)];
+    head.write("state/install-lose-ack", b"")?;
+    let cancel = AtomicBool::new(false);
+
+    let error = install_stage(
+        &head.adb(),
+        "EMULATOR",
+        1,
+        INSTALL,
+        &work,
+        &cancel,
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("Recheck installed apps"));
+    assert_eq!(head.read("installed/com.example.sample.apk").trim(), "123");
+    assert!(head.read("installed/com.example.second.apk").is_empty());
+    assert_eq!(head.calls().matches(" install ").count(), 1);
+    let mut log = Vec::new();
+    assert_eq!(
+        install_stage(
+            &head.adb(),
+            "EMULATOR",
+            1,
+            INSTALL,
+            &work,
+            &cancel,
+            &mut |line| log.push(line)
+        )?,
+        InstallStageOutcome::Complete
+    );
+    assert!(log
+        .iter()
+        .any(|line| line.contains("com.example.sample version 123 is already present")));
+    assert_eq!(head.read("installed/com.example.second.apk").trim(), "123");
+    assert_eq!(head.calls().matches(" install ").count(), 2);
+    Ok(())
+}
+
+#[test]
+fn inconsistent_success_answers_do_not_confirm_installation() -> Result<()> {
+    for (stdout, stderr, zero_exit) in [
+        (
+            "Success\r\nFailure [INSTALL_FAILED_INTERNAL_ERROR]\r\n",
+            "",
+            true,
+        ),
+        ("Success\r\nSuccess\r\n", "", true),
+        ("Success\r\n", "error: connection reset\r\n", true),
+        ("Success\r\n", "", false),
+    ] {
+        let head = adb::emulator::Head::fresh()?;
+        let apk = selected_apk(&head)?;
+        head.write("state/install-answer", stdout.as_bytes())?;
+        if !stderr.is_empty() {
+            head.write("state/install-stderr", stderr.as_bytes())?;
+        }
+        if zero_exit {
+            head.write("state/install-zero-exit", b"")?;
+        }
+        let response = head.adb().install_apk(1, &apk.path, apk.size, &mut |_| {});
+        assert!(response.is_err(), "{stdout:?}, {stderr:?}, {zero_exit}");
+        assert_eq!(
+            head.calls().matches(" install ").count(),
+            1,
+            "{}",
+            head.calls()
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn an_empty_install_queue_is_not_reported_as_success() -> Result<()> {
     let head = adb::emulator::Head::fresh()?;
     let error = install_stage(
         &head.adb(),
+        "EMULATOR",
         1,
         INSTALL,
         &[],
@@ -783,7 +914,7 @@ fn a_package_answer_from_the_head_unit_moves_no_step_of_the_demo() {
     app.maintenance.package_request = Some(PackageRequest::new(1, VIN));
     app.apply(Event::PackageVersions {
         request: 1,
-        result: Ok(BTreeMap::new()),
+        result: Ok((1, BTreeMap::new())),
     });
     assert_eq!(app.maintenance.steps().outcome(), Outcome::Pending);
     assert!(app.maintenance.package_request.is_none());
@@ -882,7 +1013,7 @@ fn reopening_the_dialog_does_not_resume_a_stopped_installation() {
     assert!(!app.logs.iter().any(|line| line.contains("Install stage")));
 
     // The stage's own button still runs it; without a head unit it fails.
-    app.perform(Action::CheckProgressAdb);
+    app.perform(Action::InstallApks);
     assert_eq!(app.maintenance.steps().status(INSTALL), Outcome::Failure);
 }
 
@@ -920,10 +1051,10 @@ fn an_older_apk_than_the_installed_one_stops_the_version_check() {
 
     app.apply(Event::PackageVersions {
         request: 1,
-        result: Ok(BTreeMap::from([(
-            "com.example.sample".to_owned(),
-            file_version + 1,
-        )])),
+        result: Ok((
+            1,
+            BTreeMap::from([("com.example.sample".to_owned(), file_version + 1)]),
+        )),
     });
 
     assert_eq!(app.maintenance.steps().current(), Some(INVENTORY));

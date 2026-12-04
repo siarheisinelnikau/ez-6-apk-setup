@@ -21,7 +21,6 @@ pub enum Device {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InstallStageOutcome {
     Complete,
-    Ready(u64),
     Cancelled,
 }
 
@@ -47,7 +46,7 @@ pub enum Event {
     ApkFiles(Vec<crate::apk::Apk>),
     PackageVersions {
         request: u64,
-        result: Result<std::collections::BTreeMap<String, u64>, HeadUnitError>,
+        result: Result<(u64, std::collections::BTreeMap<String, u64>), HeadUnitError>,
     },
     RemovalInventory(Result<crate::removal::Inventory, String>),
     RemovalProgress(crate::removal::Stage, usize, usize),

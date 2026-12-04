@@ -386,6 +386,7 @@ impl App {
             self.maintenance.package_report = None;
             self.maintenance.adb = None;
             self.maintenance.target_serial = None;
+            self.maintenance.install_transport = None;
             self.start_motion(Motion::Step { from });
         }
     }

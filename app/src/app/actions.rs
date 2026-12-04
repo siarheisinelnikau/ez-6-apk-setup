@@ -259,11 +259,11 @@ impl App {
                 true
             }
             Action::CheckProgressAdb => {
-                if self.maintenance.steps().current() == Some(INSTALL) {
-                    self.start_install_stage(INSTALL);
-                } else {
-                    self.request_progress_check();
-                }
+                self.request_progress_check();
+                false
+            }
+            Action::InstallApks => {
+                self.start_install_stage(INSTALL);
                 false
             }
             Action::CancelProgressCheck => {
@@ -288,6 +288,7 @@ impl App {
                 if let Some(step) = self.maintenance.steps().current().filter(|_| changed) {
                     if step == DISCOVERY && self.maintenance.mode.is_live() {
                         self.maintenance.target_serial = None;
+                        self.maintenance.install_transport = None;
                         self.maintenance.package_report = None;
                     }
                     let (en, ru) = STEPS[step].name;
@@ -309,6 +310,7 @@ impl App {
                     .mode
                     .restart(self.vin_ready(), self.adb.is_some());
                 self.maintenance.target_serial = None;
+                self.maintenance.install_transport = None;
                 self.maintenance.package_report = None;
                 true
             }

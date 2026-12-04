@@ -14,20 +14,21 @@ pub(super) struct InstallFile {
 /// install may finish on the device even if the host loses its answer.
 pub(super) fn install_stage(
     adb: &adb::Adb,
+    serial: &str,
     transport: u64,
     step: usize,
     work: &[InstallFile],
     cancelled: &AtomicBool,
     log: &mut impl FnMut(String),
 ) -> anyhow::Result<InstallStageOutcome> {
-    use InstallStageOutcome::{Cancelled, Complete, Ready};
+    use InstallStageOutcome::{Cancelled, Complete};
     if cancelled.load(Ordering::Relaxed) {
         return Ok(Cancelled);
     }
     match step {
         INSTALLER_CHECK => {
             adb.install_ready(transport, log)?;
-            Ok(Ready(transport))
+            Ok(Complete)
         }
         INSTALL => {
             ensure!(
@@ -35,32 +36,37 @@ pub(super) fn install_stage(
                 "No verified APKs were selected for installation"
             );
             let versions = adb.installed_versions(transport, log)?;
+            let system = adb.system_packages(transport, log)?;
             // Validate the entire selection before issuing the first install.
             let mut files = Vec::new();
             for apk in work {
-                match versions.get(&apk.package) {
-                    Some(&version) if version == apk.version => continue,
-                    Some(&version) if version > apk.version => {
-                        bail!(
-                            "{} now has a newer version ({version}). Recheck installed apps",
-                            apk.package
-                        )
-                    }
-                    _ => {}
+                ensure!(
+                    !system.contains_key(&apk.package),
+                    "{} is a system package. Installation stopped before sending any APK",
+                    apk.package
+                );
+                if !needs_install(apk, &versions, log)? {
+                    continue;
                 }
                 if cancelled.load(Ordering::Relaxed) {
                     return Ok(Cancelled);
                 }
-                let file = crate::apk::Apk::confirm_file(&apk.path, &apk.digest)
+                let snapshot = crate::apk::InstallSnapshot::new(&apk.path, &apk.digest)
                     .with_context(|| format!("Check selected APK for {}", apk.package))?;
-                let size = file.metadata()?.len();
-                files.push((apk, file, size));
+                files.push((apk, snapshot));
             }
-            for (apk, _file, size) in files {
+            for (apk, snapshot) in files {
                 if cancelled.load(Ordering::Relaxed) {
                     return Ok(Cancelled);
+                }
+                if !needs_install(apk, &adb.installed_versions(transport, log)?, log)? {
+                    continue;
                 }
                 adb.install_ready(transport, log)?;
+                ensure!(
+                    adb.install_transport(serial, log)? == transport,
+                    "The approved USB connection changed. Recheck the head unit"
+                );
                 log(format!(
                     "< Ready to install {} version {}",
                     apk.package, apk.version
@@ -68,12 +74,35 @@ pub(super) fn install_stage(
                 if cancelled.load(Ordering::Relaxed) {
                     return Ok(Cancelled);
                 }
-                adb.install_apk(transport, &apk.path, size, log)
+                adb.install_apk(transport, snapshot.path(), snapshot.size, log)
                     .with_context(|| format!("Install {}", apk.package))?;
             }
             Ok(Complete)
         }
         other => bail!("Step {other} has no installation stage to run"),
+    }
+}
+
+fn needs_install(
+    apk: &InstallFile,
+    versions: &BTreeMap<String, u64>,
+    log: &mut impl FnMut(String),
+) -> anyhow::Result<bool> {
+    match versions.get(&apk.package) {
+        Some(&version) if version == apk.version => {
+            log(format!(
+                "< {} version {} is already present",
+                apk.package, apk.version
+            ));
+            Ok(false)
+        }
+        Some(&version) if version > apk.version => {
+            bail!(
+                "{} now has a newer version ({version}). Recheck installed apps",
+                apk.package
+            );
+        }
+        _ => Ok(true),
     }
 }
 
@@ -266,12 +295,12 @@ impl App {
         };
         let mut work = Vec::new();
         if step == INSTALL {
-            let Some(report) = self.maintenance.package_report.as_ref() else {
+            if self.maintenance.package_report.is_none() {
                 self.maintenance.steps_mut().mark(Outcome::Failure);
                 self.log("Check the installed versions before continuing.".to_owned());
                 self.mark_dirty();
                 return;
-            };
+            }
             for file in &self.apks {
                 let Some(metadata) = file.metadata.as_ref().ok().filter(|metadata| {
                     metadata
@@ -286,44 +315,32 @@ impl App {
                     self.mark_dirty();
                     return;
                 };
-                if matches!(
-                    report.status(file),
-                    crate::apk::Installed::Missing | crate::apk::Installed::Different(_)
-                ) {
-                    let (Some(version), Some(digest)) = (metadata.version_code, file.digest) else {
+                let (Some(version), Some(digest)) = (metadata.version_code, file.digest) else {
+                    self.maintenance.steps_mut().mark(Outcome::Failure);
+                    self.log(format!(
+                        "Cannot verify the selected bytes of {}.",
+                        file.name
+                    ));
+                    self.mark_dirty();
+                    return;
+                };
+                if let Some(emulator) = &self.emulator {
+                    if let Err(error) = emulator.track_apk(&file.path, &metadata.package, version) {
                         self.maintenance.steps_mut().mark(Outcome::Failure);
-                        self.log(format!(
-                            "Cannot verify the selected bytes of {}.",
-                            file.name
-                        ));
+                        self.log(format!("Prepare emulator fixture: {error:#}"));
                         self.mark_dirty();
                         return;
-                    };
-                    if let Some(emulator) = &self.emulator {
-                        if let Err(error) =
-                            emulator.track_apk(&file.path, &metadata.package, version)
-                        {
-                            self.maintenance.steps_mut().mark(Outcome::Failure);
-                            self.log(format!("Prepare emulator fixture: {error:#}"));
-                            self.mark_dirty();
-                            return;
-                        }
                     }
-                    work.push(InstallFile {
-                        path: file.path.clone(),
-                        package: metadata.package.clone(),
-                        version,
-                        digest,
-                    });
                 }
+                work.push(InstallFile {
+                    path: file.path.clone(),
+                    package: metadata.package.clone(),
+                    version,
+                    digest,
+                });
             }
         }
-        let approved_transport = if step == INSTALL {
-            self.maintenance.install_transport
-        } else {
-            self.maintenance.install_transport = None;
-            None
-        };
+        let approved_transport = self.maintenance.install_transport;
         self.next_install_request = self.next_install_request.wrapping_add(1);
         let request = self.next_install_request;
         let pending = PackageRequest::new(request, step);
@@ -340,12 +357,12 @@ impl App {
                     .install_transport(&serial, &mut log)
                     .map_err(|error| HeadUnitError::Target(format!("{error:#}")))
                     .and_then(|transport| {
-                        if step == INSTALL && approved_transport != Some(transport) {
+                        if approved_transport != Some(transport) {
                             return Err(HeadUnitError::Target(
                                 "The approved USB connection changed. Recheck the head unit".into(),
                             ));
                         }
-                        install_stage(&adb, transport, step, &work, &cancelled, &mut log)
+                        install_stage(&adb, &serial, transport, step, &work, &cancelled, &mut log)
                             .map_err(|error| HeadUnitError::Operation(format!("{error:#}")))
                     });
                 Event::InstallStage {
@@ -394,10 +411,6 @@ impl App {
         }
         let from = self.maintenance.steps().fraction();
         let outcome = match result {
-            Ok(InstallStageOutcome::Ready(transport)) => {
-                self.maintenance.install_transport = Some(transport);
-                Outcome::Success
-            }
             Ok(InstallStageOutcome::Complete) => Outcome::Success,
             Ok(InstallStageOutcome::Cancelled) => {
                 if step == INSTALL {
@@ -425,8 +438,8 @@ impl App {
         }
         if step == INSTALL && outcome == Outcome::Success {
             self.log_text(
-                "Checking the installed versions independently.",
-                "Проверяем установленные версии отдельно.",
+                "The installed versions still need independent verification.",
+                "Версии на ГУ ещё нужно сверить отдельно.",
             );
         } else if outcome != Outcome::Failure {
             self.log_text("Install stage finished.", "Этап установки завершён.");
@@ -520,6 +533,7 @@ impl App {
                     }
                     Ok(transport) => adb
                         .installed_versions(transport, &mut log)
+                        .map(|versions| (transport, versions))
                         .map_err(|error| HeadUnitError::Operation(format!("{error:#}"))),
                     Err(error) => Err(HeadUnitError::Target(format!("{error:#}"))),
                 };
@@ -535,7 +549,7 @@ impl App {
     pub(super) fn finish_package_check(
         &mut self,
         request: u64,
-        result: Result<BTreeMap<String, u64>, HeadUnitError>,
+        result: Result<(u64, BTreeMap<String, u64>), HeadUnitError>,
     ) {
         let Some(active) = self.maintenance.package_request.as_ref() else {
             return;
@@ -566,7 +580,8 @@ impl App {
         }
         let from = self.maintenance.steps().fraction();
         let outcome = match result {
-            Ok(versions) => {
+            Ok((transport, versions)) => {
+                self.maintenance.install_transport = Some(transport);
                 let report = PackageReport::compare(&self.apks, versions);
                 let outcome = match (step, report.all_match()) {
                     (INVENTORY, true) => Outcome::AlreadyPresent,
@@ -587,12 +602,12 @@ impl App {
                     .into_iter()
                     .map(|(file, package, version, installed)| if english {
                         format!(
-                            "< {}: the head unit has {package} {installed}, newer than {version} in this file. Android does not install an older version over a newer one — choose a newer APK, or remove the app on the Installed page first.",
+                            "< {}: the head unit has {package} {installed}, newer than {version} in this file. Choose an APK with a matching or newer version.",
                             escape_log_field(file)
                         )
                     } else {
                         format!(
-                            "< {}: на ГУ установлен {package} {installed}, новее версии {version} в этом файле. Android не ставит старую версию поверх новой — выберите APK новее или сначала удалите приложение на странице «Приложения на ГУ».",
+                            "< {}: на ГУ установлен {package} {installed}, новее версии {version} в этом файле. Выберите APK той же или более новой версии.",
                             escape_log_field(file)
                         )
                     })

@@ -219,6 +219,7 @@ impl Draw<'_> {
             check_cancelled,
             package_checking,
             installing,
+            stopping_install,
             package_report,
             ..
         } = view;
@@ -310,6 +311,13 @@ impl Draw<'_> {
                 ),
                 p.accent,
             ),
+            Outcome::Pending if selected_current && stopping_install => (
+                (
+                    "Stopping after the current operation.",
+                    "Останавливаемся после текущей операции.",
+                ),
+                p.warning,
+            ),
             Outcome::Pending if selected_current && installing => {
                 (live.unwrap_or(step.pending), p.accent)
             }
@@ -341,7 +349,7 @@ impl Draw<'_> {
                 ),
                 p.warning,
             ),
-            Outcome::Failure => (step.failure, p.bad),
+            Outcome::Failure => (live.unwrap_or(step.failure), p.bad),
             Outcome::Denied if adb_step => (step.failure, p.bad),
             Outcome::Denied => (
                 (
@@ -477,6 +485,8 @@ impl Draw<'_> {
             demo,
             checking,
             installing,
+            stopping_install,
+            scanning,
             package_checking,
             ..
         } = view;
@@ -618,14 +628,21 @@ impl Draw<'_> {
                 Outcome::Pending
                     if !demo && progress.kind().is_some_and(StepKind::is_install_stage) =>
                 {
-                    self.choice(
+                    self.button(
                         secondary,
-                        Action::CancelProgressCheck,
+                        if installing {
+                            Action::CancelProgressCheck
+                        } else {
+                            Action::DialogClose
+                        },
                         self.t("Cancel", "Отмена"),
                         false,
+                        !stopping_install,
                         13,
                     );
                     let label = match progress.kind() {
+                        _ if stopping_install => self.t("Stopping…", "Останавливаем…"),
+                        _ if scanning => self.t("Checking USB…", "Проверяем USB…"),
                         Some(StepKind::Install) if installing => {
                             self.t("Installing…", "Устанавливаем…")
                         }
@@ -635,10 +652,14 @@ impl Draw<'_> {
                     };
                     self.button(
                         primary,
-                        Action::CheckProgressAdb,
+                        if progress.kind() == Some(StepKind::Install) {
+                            Action::InstallApks
+                        } else {
+                            Action::CheckProgressAdb
+                        },
                         label,
                         true,
-                        !installing,
+                        !installing && !scanning,
                         13,
                     );
                 }
@@ -902,9 +923,10 @@ impl Draw<'_> {
         match outcome {
             Outcome::Pending if current => (self.t("Current", "Текущий"), p.accent),
             Outcome::Pending => (self.t("Waiting", "Ожидание"), p.muted),
-            Outcome::Success if !demo && step == StepKind::Install => {
-                (self.t("Version reported", "Версия получена"), p.muted)
-            }
+            Outcome::Success if !demo && step == StepKind::Install => (
+                self.t("Awaiting version check", "Ожидает сверки версии"),
+                p.muted,
+            ),
             Outcome::Success => (self.t("Completed", "Готово"), p.good),
             Outcome::AlreadyPresent => (self.t("Already present", "Уже установлено"), p.good),
             Outcome::Skipped => (self.t("Skipped", "Пропущено"), p.muted),

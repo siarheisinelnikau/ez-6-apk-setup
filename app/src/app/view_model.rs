@@ -40,6 +40,13 @@ impl App {
                             !request.cancelled.load(std::sync::atomic::Ordering::Relaxed)
                         }),
                 installing: running && self.maintenance.install.is_some(),
+                stopping_install: running
+                    && self
+                        .maintenance
+                        .install
+                        .as_ref()
+                        .is_some_and(|request| request.cancelled.load(Ordering::Relaxed)),
+                scanning: running && self.scanning,
                 package_report: running
                     .then_some(self.maintenance.package_report.as_ref())
                     .flatten(),
