@@ -131,7 +131,11 @@ impl Draw<'_> {
             let badge = A::new(row.x + 10., row.y + 11., 24., 24.);
             self.canvas.panel(badge, 6., blend(tone, fill, 52), None);
             self.text(badge, &(row_index + 1).to_string(), 12, true, tone, Center);
-            let text_width = if risky { row.w - 53. - 46. } else { row.w - 53. };
+            let text_width = if risky {
+                row.w - 53. - 46.
+            } else {
+                row.w - 53.
+            };
             self.text(
                 A::new(row.x + 44., row.y + 4., text_width, 19.),
                 self.t(step.name.0, step.name.1),
@@ -242,7 +246,11 @@ impl Draw<'_> {
             Left,
         );
         if let Some(label) = step.kind.risky_label() {
-            self.risky_chip(A::new(detail.right() - 178., detail.y + 11., 46., 25.), 11, label);
+            self.risky_chip(
+                A::new(detail.right() - 178., detail.y + 11., 46., 25.),
+                11,
+                label,
+            );
         }
         self.choice(
             A::new(detail.right() - 126., detail.y + 11., 110., 25.),
@@ -621,19 +629,9 @@ impl Draw<'_> {
                         Some(StepKind::Install) if installing => {
                             self.t("Installing…", "Устанавливаем…")
                         }
-                        Some(StepKind::InstallerPrepare) => {
-                            self.t("Prepare the installer", "Подготовить установщик")
-                        }
-                        Some(StepKind::InstallerRestart) => {
-                            self.t("Restart the head unit", "Перезагрузить ГУ")
-                        }
-                        Some(StepKind::InstallerVerify) => {
-                            self.t("Verify the installer", "Проверить установщик")
-                        }
-                        Some(StepKind::Admission) => self.t("Check approval", "Проверить допуск"),
-                        Some(StepKind::Transfer) => self.t("Transfer APKs", "Передать APK"),
                         Some(StepKind::Install) => self.t("Install APKs", "Установить APK"),
-                        _ => self.t("Install", "Установить"),
+                        _ if installing => self.t("Checking…", "Проверяем…"),
+                        _ => self.t("Check installer", "Проверить установщик"),
                     };
                     self.button(
                         primary,
@@ -888,7 +886,8 @@ impl Draw<'_> {
     /// purpose and in the log.
     fn risky_chip(&mut self, area: A, size: u8, label: (&'static str, &'static str)) {
         let p = self.palette;
-        self.canvas.panel(area, 5., blend(p.bad, p.raised, 46), None);
+        self.canvas
+            .panel(area, 5., blend(p.bad, p.raised, 46), None);
         self.text(area, self.t(label.0, label.1), size, true, p.bad, Center);
     }
 

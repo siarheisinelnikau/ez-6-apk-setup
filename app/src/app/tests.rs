@@ -6,7 +6,10 @@
     reason = "a test reports a problem by panicking, and unwrap is the shortest way to say which assertion failed"
 )]
 use super::*;
-use super::{head_unit::install_stage, screenshots::example_apk};
+use super::{
+    head_unit::{install_stage, InstallFile},
+    screenshots::example_apk,
+};
 use crate::maintenance::VIN;
 use crate::model::{HeadUnitError, InstallStageOutcome};
 
@@ -143,6 +146,7 @@ fn apk_log_keeps_numeric_version_and_escapes_single_line_fields() {
         path: PathBuf::from("app.apk"),
         name: "app.apk".to_owned(),
         size: 0,
+        digest: None,
         metadata: Ok(crate::apk::Metadata {
             package: "info.test\n\u{202e}".to_owned(),
             version_name: None,
@@ -374,12 +378,22 @@ fn advance_live(app: &mut App, step: usize) {
     }
 }
 
-fn sample_apk() -> (PathBuf, String, Option<u64>) {
-    (
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"),
-        "com.example.sample".to_owned(),
-        Some(7_u64),
-    )
+fn selected_apk(head: &adb::emulator::Head) -> Result<crate::apk::Apk> {
+    let path = head.write("sample APK.apk", &crate::apk::tests::sample_apk())?;
+    let apk = crate::apk::Apk::from_path(path);
+    let metadata = apk.metadata.as_ref().unwrap();
+    head.track_apk(&apk.path, &metadata.package, metadata.version_code.unwrap())?;
+    Ok(apk)
+}
+
+fn install_file(apk: &crate::apk::Apk) -> InstallFile {
+    let meta = apk.metadata.as_ref().unwrap();
+    InstallFile {
+        path: apk.path.clone(),
+        package: meta.package.clone(),
+        version: meta.version_code.unwrap(),
+        digest: apk.digest.unwrap(),
+    }
 }
 
 #[test]
@@ -409,130 +423,166 @@ fn a_device_scan_waits_for_the_head_unit_to_be_free() {
     assert!(app.scanning, "a free head unit accepts a device scan");
 }
 
-#[test]
-fn live_install_authorizes_transfers_installs_and_verifies() -> Result<()> {
-    run_live_install(adb::emulator::Head::fresh()?, true)
-}
-
-/// A head unit whose installer is already unlocked plants nothing: the
-/// property reads false at the check, both risky stages are skipped, and the
-/// run goes straight from the inventory to the transfer — the way an
-/// operator who never wants the red steps wants it.
-#[test]
-fn an_unlocked_head_unit_installs_without_the_risky_stages() -> Result<()> {
-    let head = adb::emulator::Head::fresh()?;
-    head.write("state/unlocked", b"")?;
-    run_live_install(head, false)
-}
-
-fn run_live_install(head: adb::emulator::Head, expect_unlock: bool) -> Result<()> {
-    // A real APK, so the whole round trip is honest: the manifest is read on
-    // the PC, the version rides to the head unit in the transferred file
-    // name, the emulated head unit installs it, and the version check reads
-    // the same version back.
-    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let path = std::env::temp_dir().join(format!(
-        "mazda-live-{}-{}.apk",
-        std::process::id(),
-        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    std::fs::write(&path, crate::apk::tests::sample_apk())?;
-    let apk = crate::apk::Apk::from_path(path.clone());
-    assert_eq!(apk.metadata.as_ref().unwrap().version_code, Some(123));
-
+fn live_app(head: &adb::emulator::Head, step: usize) -> Result<App> {
     let mut app = with_saved_vin();
     app.window = std::ptr::dangling_mut::<std::ffi::c_void>();
     app.animate = false;
     app.adb = Some(head.adb());
-    app.settings.password = "fixture".to_owned();
+    app.settings.password = "fixture-secret".to_owned();
     app.maintenance.target_serial = Some("EMULATOR".to_owned());
-    app.apks.push(apk);
-    advance_live(&mut app, INVENTORY);
-    app.perform(Action::OpenProgress);
+    app.apks.push(selected_apk(head)?);
+    advance_live(&mut app, step);
+    Ok(app)
+}
 
+fn wait_for_step(app: &mut App, step: usize, outcome: Outcome) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(8);
-    for step in [INVENTORY, APP_CHECK] {
-        while app.maintenance.steps().current() != Some(step)
-            || app.maintenance.steps().outcome() == Outcome::Pending
-        {
-            if app.maintenance.steps().outcome() == Outcome::Failure {
-                bail!("Workflow failed: {}\n{}", head.calls(), app.logs.join("\n"));
-            }
-            let event = app
-                .events
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .with_context(|| format!("No result for step {step}: {}", head.calls()))?;
-            app.apply(event);
+    while app.maintenance.steps().current() != Some(step)
+        || app.maintenance.steps().outcome() == Outcome::Pending
+    {
+        if app.maintenance.steps().outcome() == Outcome::Failure {
+            bail!("Unexpected workflow failure: {}", app.logs.join("\n"));
         }
-        assert_eq!(
-            app.maintenance.steps().outcome(),
-            Outcome::Success,
-            "Step {step} ended without a successful answer.\nCommands:\n{}\nLog:\n{}",
-            head.calls(),
-            app.logs.join("\n")
-        );
-        app.perform(Action::ProgressNext);
+        let event = app
+            .events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .with_context(|| format!("No result for step {step}: {}", app.logs.join("\n")))?;
+        app.apply(event);
     }
+    assert_eq!(
+        app.maintenance.steps().outcome(),
+        outcome,
+        "{}",
+        app.logs.join("\n")
+    );
+    Ok(())
+}
 
-    assert_eq!(app.maintenance.steps().status(TRANSFER), Outcome::Success);
-    assert_eq!(app.maintenance.steps().status(INSTALL), Outcome::Success);
+#[test]
+fn live_install_waits_for_confirmation_then_streams_and_verifies() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    let mut app = live_app(&head, INVENTORY)?;
+    app.perform(Action::OpenProgress);
+    wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
+    app.perform(Action::ProgressNext);
+    assert_eq!(app.maintenance.steps().current(), Some(INSTALLER_CHECK));
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while app.maintenance.install.is_some() {
+        let event = app
+            .events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
+        app.apply(event);
+    }
+    assert_eq!(app.maintenance.steps().current(), Some(INSTALL));
+    assert_eq!(app.maintenance.steps().status(INSTALL), Outcome::Pending);
+    assert!(!head.calls().contains(" install "), "{}", head.calls());
+    assert!(app.maintenance.install.is_none());
+
+    app.perform(Action::CheckProgressAdb);
+    wait_for_step(&mut app, APP_CHECK, Outcome::Success)?;
+    app.perform(Action::ProgressNext);
     assert_eq!(app.maintenance.steps().status(SUMMARY), Outcome::Success);
-
-    // The property is read at the check, and — when the head unit is still
-    // locked — the unlock plants its payload between the check and the
-    // transfer. An unlocked head unit plants nothing at all.
-    let calls = head.calls();
-    assert!(
-        calls.contains(&format!("getprop {}", crate::unlock::PROPERTY)),
-        "the property was never read:\n{calls}"
-    );
-    if expect_unlock {
-        assert!(
-            calls.contains(&format!("sh {}", crate::unlock::SCRIPT)),
-            "the unlock script was never sent:\n{calls}"
-        );
-    } else {
-        assert!(
-            !calls.contains(&format!("sh {}", crate::unlock::SCRIPT)),
-            "an unlocked head unit must not be planted:\n{calls}"
-        );
-        assert!(
-            app.maintenance
-                .steps()
-                .status(crate::maintenance::INSTALLER_PREPARE)
-                == Outcome::Skipped,
-            "the unlock stage must be skipped"
-        );
-    }
-    // The install itself is the plain command MazdaUnlock runs: no helper,
-    // no session, no app_process. The expected version rides in the
-    // transferred file name so the emulated head unit can remember it.
-    assert!(
-        calls.contains("shell pm install -r -g /data/local/tmp/com.example.sample-123.apk"),
-        "the install never reached the head unit:\n{calls}"
-    );
-    assert!(!calls.contains("app_process"), "{calls}");
-    // The head unit installed it under the clean package name, at the
-    // requested version — the version check reads exactly that back.
-    assert!(
-        head.folder("installed").contains(&"com.example.sample.apk".to_owned()),
-        "{:?}",
-        head.folder("installed")
-    );
     assert_eq!(head.read("installed/com.example.sample.apk").trim(), "123");
     assert!(app.maintenance.package_report.as_ref().unwrap().all_match());
     let calls = head.calls();
     assert_eq!(
-        calls.matches("shell password fixture").count(),
+        calls
+            .matches("-t 1 install --streaming -r --user 0 ")
+            .count(),
         1,
         "{calls}"
     );
     assert_eq!(
         calls.matches("shell pm list packages").count(),
-        2,
+        3,
         "{calls}"
     );
-    assert!(!app.logs.join("\n").contains("fixture"));
+    assert!(
+        !calls.contains("password") && !calls.contains(" push "),
+        "{calls}"
+    );
+    Ok(())
+}
+
+#[test]
+fn denied_unknown_and_wrong_user_stop_before_install() -> Result<()> {
+    for (policy, user) in [
+        ("true", "0"),
+        ("", "0"),
+        ("false\r\ntrue", "0"),
+        ("false in warning", "0"),
+        ("false", "10"),
+    ] {
+        let head = adb::emulator::Head::fresh()?;
+        head.write("state/policy", format!("{policy}\r\n").as_bytes())?;
+        head.write("state/user", format!("{user}\r\n").as_bytes())?;
+        let mut app = live_app(&head, INVENTORY)?;
+        app.perform(Action::OpenProgress);
+        wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
+        app.perform(Action::ProgressNext);
+        wait_for_step(&mut app, INSTALLER_CHECK, Outcome::Failure)?;
+        assert!(!app.maintenance.steps_mut().advance());
+        assert!(!head.calls().contains(" install "), "{}", head.calls());
+        assert!(!head.calls().contains("password"), "{}", head.calls());
+        assert!(head.read("installed/com.example.sample.apk").is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_new_transport_cannot_inherit_install_approval() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    let mut app = live_app(&head, INSTALL)?;
+    app.maintenance.install_transport = Some(1);
+    app.maintenance.package_report = Some(PackageReport::compare(&app.apks, BTreeMap::new()));
+    app.perform(Action::OpenProgress);
+    head.write("state/transport", b"2\r\n")?;
+    app.perform(Action::CheckProgressAdb);
+
+    wait_for_step(&mut app, INSTALL, Outcome::Failure)?;
+    assert_eq!(app.maintenance.steps().retry_start(), Some(DISCOVERY));
+    assert!(!head.calls().contains(" install "), "{}", head.calls());
+    Ok(())
+}
+
+#[test]
+fn a_changed_apk_is_rejected_before_streaming() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    let apk = selected_apk(&head)?;
+    std::fs::write(&apk.path, b"changed after selection")?;
+    let error = install_stage(
+        &head.adb(),
+        1,
+        INSTALL,
+        &[install_file(&apk)],
+        &AtomicBool::new(false),
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("selected APK has changed"));
+    assert!(!head.calls().contains(" install "), "{}", head.calls());
+    Ok(())
+}
+
+#[test]
+fn cancellation_during_preflight_prevents_the_install_command() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    let apk = selected_apk(&head)?;
+    let cancelled = AtomicBool::new(false);
+    let result = install_stage(
+        &head.adb(),
+        1,
+        INSTALL,
+        &[install_file(&apk)],
+        &cancelled,
+        &mut |line| {
+            if line == "< [exit 0] false" {
+                cancelled.store(true, Ordering::Relaxed);
+            }
+        },
+    )?;
+    assert_eq!(result, InstallStageOutcome::Cancelled);
+    assert!(!head.calls().contains(" install "), "{}", head.calls());
     Ok(())
 }
 
@@ -579,102 +629,51 @@ fn a_partial_install_cancel_rechecks_inventory_before_retrying() {
     assert!(app
         .logs
         .iter()
-        .any(|line| line.contains("Transferred APK copies may remain")));
+        .any(|line| line.contains("Stopped before completing")));
 }
 
 #[test]
-fn the_install_stage_runs_the_plain_pm_install_and_cleans_up() -> Result<()> {
-    let head = adb::emulator::Head::answering("Performing Streamed Install\nSuccess\n")?;
-    let work = vec![sample_apk()];
-    let mut lines = Vec::new();
-    let result = install_stage(
-        &head.adb(),
-        "SERIAL",
-        "",
-        INSTALL,
-        &work,
-        &AtomicBool::new(false),
-        &mut |entry| lines.push(entry),
+fn a_rejected_install_does_not_restart_the_head_unit() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    let apk = selected_apk(&head)?;
+    head.write(
+        "state/install-answer",
+        b"Success\r\nFailure [INSTALL_FAILED_UPDATE_INCOMPATIBLE]\r\n",
     )?;
-    assert_eq!(result, InstallStageOutcome::Complete);
-    let calls = head.calls();
-    // The way MazdaUnlock installs: no app_process, no helper, no session —
-    // a `pm install -r -g` of the transferred copy.
-    assert!(
-        calls.contains("shell pm install -r -g /data/local/tmp/com.example.sample-7.apk"),
-        "{calls}"
-    );
-    assert!(!calls.contains("app_process"), "{calls}");
-    assert!(
-        calls.contains("rm -f /data/local/tmp/com.example.sample-7.apk"),
-        "{calls}"
-    );
-    assert!(
-        lines
-            .iter()
-            .any(|line| line == "< com.example.sample: the head unit reported Success."),
-        "{lines:?}"
-    );
-    Ok(())
-}
-
-#[test]
-fn the_install_stage_fails_when_the_head_unit_rejects_the_package() -> Result<()> {
-    let head = adb::emulator::Head::answering(
-        "Failure [INSTALL_FAILED_INTERNAL_ERROR]\n",
-    )?;
-    let work = vec![sample_apk()];
     let error = install_stage(
         &head.adb(),
-        "SERIAL",
-        "",
+        1,
         INSTALL,
-        &work,
+        &[install_file(&apk)],
         &AtomicBool::new(false),
         &mut |_| {},
     )
-    .err()
-    .context("a package the firmware rejects must not pass the stage")?;
-    assert!(format!("{error:#}").contains("INSTALL_FAILED_INTERNAL_ERROR"));
-    // The transferred copy stays on the head unit for the next attempt.
-    assert!(!head.calls().contains("rm -f"), "{}", head.calls());
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE"));
+    let calls = head.calls();
+    assert_eq!(calls.matches(" install ").count(), 1, "{calls}");
+    assert!(
+        !calls.contains("restart") && !calls.contains("push"),
+        "{calls}"
+    );
+    assert!(head.read("installed/com.example.sample.apk").is_empty());
     Ok(())
 }
 
 #[test]
-fn an_install_stage_with_nothing_to_do_says_so_instead_of_passing() -> Result<()> {
-    let head = adb::emulator::Head::answering("")?;
-    for step in [TRANSFER, INSTALL] {
-        let error = install_stage(
-            &head.adb(),
-            "SERIAL",
-            "",
-            step,
-            &[],
-            &AtomicBool::new(false),
-            &mut |_| {},
-        )
-        .err()
-        .context("an empty work list must not look like a finished stage")?;
-        assert!(format!("{error:#}").contains("no APK"), "{error:#}");
-    }
-    // A step the stage does not implement cannot report that the head unit
-    // is already where it should be; that answer belongs to one step only.
+fn an_empty_install_queue_is_not_reported_as_success() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
     let error = install_stage(
         &head.adb(),
-        "SERIAL",
-        "",
-        APP_CHECK,
+        1,
+        INSTALL,
         &[],
         &AtomicBool::new(false),
         &mut |_| {},
     )
-    .err()
-    .context("a step without a stage must not report a result")?;
-    assert!(
-        format!("{error:#}").contains("no installation stage"),
-        "{error:#}"
-    );
+    .unwrap_err();
+    assert!(error.to_string().contains("No verified APKs"));
+    assert!(head.calls().is_empty());
     Ok(())
 }
 
@@ -872,19 +871,19 @@ fn reopening_the_dialog_does_not_resume_a_stopped_installation() {
     app.window = std::ptr::dangling_mut::<std::ffi::c_void>();
     // The operator closed the dialog while the installer was being deployed;
     // the deployment finished and the transfer is next.
-    advance_live(&mut app, TRANSFER);
+    advance_live(&mut app, INSTALL);
 
     app.perform(Action::OpenProgress);
-    app.perform(Action::ProgressInspect(TRANSFER));
+    app.perform(Action::ProgressInspect(INSTALL));
 
     // Looking at the steps installs nothing.
     assert!(app.maintenance.install.is_none());
-    assert_eq!(app.maintenance.steps().status(TRANSFER), Outcome::Pending);
+    assert_eq!(app.maintenance.steps().status(INSTALL), Outcome::Pending);
     assert!(!app.logs.iter().any(|line| line.contains("Install stage")));
 
     // The stage's own button still runs it; without a head unit it fails.
     app.perform(Action::CheckProgressAdb);
-    assert_eq!(app.maintenance.steps().status(TRANSFER), Outcome::Failure);
+    assert_eq!(app.maintenance.steps().status(INSTALL), Outcome::Failure);
 }
 
 #[test]

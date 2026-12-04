@@ -389,6 +389,7 @@ fn read_apk_safely(path: PathBuf) -> Apk {
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default(),
             size: std::fs::metadata(&fallback).map_or(0, |file| file.len()),
+            digest: None,
             metadata: Err("This file could not be read".to_owned()),
             path: fallback,
         },

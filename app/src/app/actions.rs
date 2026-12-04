@@ -259,7 +259,11 @@ impl App {
                 true
             }
             Action::CheckProgressAdb => {
-                self.request_progress_check();
+                if self.maintenance.steps().current() == Some(INSTALL) {
+                    self.start_install_stage(INSTALL);
+                } else {
+                    self.request_progress_check();
+                }
                 false
             }
             Action::CancelProgressCheck => {
@@ -332,6 +336,7 @@ impl App {
             || self.dialog != Some(Dialog::Progress)
             || !self.maintenance.mode.polls_the_head_unit()
             || self.opening_settings
+            || self.scanning
             || self.maintenance.install.is_some()
             || matches!(self.removal.phase, Phase::Running { .. } | Phase::Loading)
             || self.update_in_progress()
@@ -351,16 +356,7 @@ impl App {
             self.request_package_check(step);
             return;
         }
-        if self
-            .maintenance
-            .steps()
-            .kind()
-            .is_some_and(StepKind::is_install_stage)
-        {
-            // A live installation runs the environment check, the unlock,
-            // the transfer, and the installation. The head unit restart, the
-            // reconnection, and the approval check stay marked unavailable
-            // because they need the firmware installer API.
+        if step == INSTALLER_CHECK {
             self.start_install_stage(step);
             return;
         }

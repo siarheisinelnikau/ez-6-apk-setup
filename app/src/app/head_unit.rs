@@ -3,149 +3,73 @@
 
 use super::*;
 use crate::model::{HeadUnitError, InstallStageOutcome};
-use crate::unlock::Unlock as UnlockState;
+pub(super) struct InstallFile {
+    pub(super) path: PathBuf,
+    pub(super) package: String,
+    pub(super) version: u64,
+    pub(super) digest: [u8; 32],
+}
 
-/// One installation stage, executed in a worker thread. Cancellation lets
-/// the current operation finish so its result can still be recorded.
+/// Run the policy check or a user-confirmed installation. A started ADB
+/// install may finish on the device even if the host loses its answer.
 pub(super) fn install_stage(
     adb: &adb::Adb,
-    serial: &str,
-    password: &str,
+    transport: u64,
     step: usize,
-    work: &[(PathBuf, String, Option<u64>)],
+    work: &[InstallFile],
     cancelled: &AtomicBool,
     log: &mut impl FnMut(String),
 ) -> anyhow::Result<InstallStageOutcome> {
-    use InstallStageOutcome::{AlreadyPresent, Cancelled, Complete};
+    use InstallStageOutcome::{Cancelled, Complete, Ready};
     if cancelled.load(Ordering::Relaxed) {
         return Ok(Cancelled);
     }
     match step {
         INSTALLER_CHECK => {
-            adb.authorize_shell(serial, password, log)?;
-            // The property the installer is governed by is read here so its
-            // state is in the log before anything is planted. Reading it is
-            // harmless, and an unreadable answer is not a failure: the next
-            // stage unlocks either way and reads it again. An already false
-            // property means the next stages have nothing to plant — the
-            // installation stage can run without an unlock.
-            let unlocked = adb.install_property(serial, password, log)?;
-            match unlocked {
-                Some(false) => log(format!(
-                    "< {} reads false — the firmware checks the installer.",
-                    crate::unlock::PROPERTY
-                )),
-                Some(true) => log(format!(
-                    "< {} reads true — the firmware refuses installs until it is unlocked.",
-                    crate::unlock::PROPERTY
-                )),
-                None => log(format!(
-                    "< {} did not answer — its state is unknown.",
-                    crate::unlock::PROPERTY
-                )),
-            }
-            // The installer already reads false — there is nothing to plant.
-            // The state is decided once: a head unit that already reads
-            // false has nothing to plant, and the unlock stage is skipped.
-            Ok(match unlocked {
-                Some(false) => AlreadyPresent,
-                _ => Complete,
-            })
-        }
-        INSTALLER_PREPARE => {
-            // The firmware refuses `adb install` while this property reads
-            // true, and only a system process may write it — so the head unit
-            // raises its own shell for the moment. Nothing is restarted here:
-            // applying the property takes a restart that drops USB, and that
-            // is the operator's decision, not this stage's.
-            //
-            // The property is read once more: a direct install may have
-            // landed between the check and this stage, and a head unit that
-            // reads false now needs nothing planted at all.
-            if adb.install_property(serial, password, log)? == Some(false) {
-                log(format!(
-                    "< {} reads false — the unlock stage has nothing to plant.",
-                    crate::unlock::PROPERTY
-                ));
-                return Ok(AlreadyPresent);
-            }
-            match adb.unlock_installs(serial, password, log)? {
-                UnlockState::Ready | UnlockState::Unlocked => {}
-                UnlockState::Blocked(reason) => bail!(
-                    "The head unit keeps refusing installs — {reason}. \
-                     Restart it from the engineering menu and run the stage again."
-                ),
-            }
-            Ok(Complete)
-        }
-        TRANSFER => {
-            // The stage would otherwise report success without the head unit
-            // ever seeing a byte, because there was nothing to hand it.
-            ensure!(
-                !work.is_empty(),
-                "The version comparison left no APK to transfer"
-            );
-            for (path, package, version) in work {
-                if cancelled.load(Ordering::Relaxed) {
-                    return Ok(Cancelled);
-                }
-                adb.push_apk(serial, path, package, *version, log)?;
-            }
-            Ok(Complete)
+            adb.install_ready(transport, log)?;
+            Ok(Ready(transport))
         }
         INSTALL => {
             ensure!(
                 !work.is_empty(),
-                "The version comparison left no APK to install"
+                "No verified APKs were selected for installation"
             );
-            for (path, package, version_code) in work {
+            let versions = adb.installed_versions(transport, log)?;
+            // Validate the entire selection before issuing the first install.
+            let mut files = Vec::new();
+            for apk in work {
+                match versions.get(&apk.package) {
+                    Some(&version) if version == apk.version => continue,
+                    Some(&version) if version > apk.version => {
+                        bail!(
+                            "{} now has a newer version ({version}). Recheck installed apps",
+                            apk.package
+                        )
+                    }
+                    _ => {}
+                }
                 if cancelled.load(Ordering::Relaxed) {
                     return Ok(Cancelled);
                 }
-                // Without a versionCode the version check that follows the
-                // stage has nothing to compare against, and the installation
-                // would end as an unverified claim.
-                let Some(version_code) = version_code else {
-                    bail!("{package} has no versionCode — its installation cannot be verified");
-                };
-                // The copy on the head unit is this file, so its size is what
-                // the installation is timed by; a file gone since the
-                // transfer is given the base time.
-                let size = std::fs::metadata(path).map_or(0, |metadata| metadata.len());
-                match adb.install_apk(serial, password, package, *version_code, size, log) {
-                    Ok(()) => {
-                        log(format!("< {package}: the head unit reported Success."));
-                        // The package manager has the APK now; the staging
-                        // copy is no longer needed.
-                        adb.remove_remote_apk(
-                            serial,
-                            password,
-                            package,
-                            Some(*version_code),
-                            log,
-                        );
-                    }
-                    Err(error) => {
-                        // A package the head unit refuses while the property
-                        // already reads false means the package manager is
-                        // still running on the value it read at its own
-                        // startup. Restarting is what applies it, and it is the
-                        // one command here that drops USB back to Host — so it
-                        // is asked for on a refusal only, never on the way to
-                        // an installation that works.
-                        let applied =
-                            adb.install_property(serial, password, log).ok().flatten()
-                                == Some(false);
-                        if applied && adb.restart_framework(serial, password, log).is_ok() {
-                            log(format!(
-                                "< The head unit was restarted so the package manager reads \
-                                 {prop}. Restore USB Device, then run this stage again.",
-                                prop = crate::unlock::PROPERTY
-                            ));
-                        }
-                        return Err(error.context(format!("{package} was not installed")));
-                    }
+                let file = crate::apk::Apk::confirm_file(&apk.path, &apk.digest)
+                    .with_context(|| format!("Check selected APK for {}", apk.package))?;
+                let size = file.metadata()?.len();
+                files.push((apk, file, size));
+            }
+            for (apk, _file, size) in files {
+                if cancelled.load(Ordering::Relaxed) {
+                    return Ok(Cancelled);
                 }
+                adb.install_ready(transport, log)?;
+                log(format!(
+                    "< Ready to install {} version {}",
+                    apk.package, apk.version
+                ));
+                if cancelled.load(Ordering::Relaxed) {
+                    return Ok(Cancelled);
+                }
+                adb.install_apk(transport, &apk.path, size, log)
+                    .with_context(|| format!("Install {}", apk.package))?;
             }
             Ok(Complete)
         }
@@ -307,6 +231,13 @@ impl App {
         if self.update_in_progress()
             || self.maintenance.install.is_some()
             || self.maintenance.package_request.is_some()
+            || self.scanning
+            || self.opening_settings
+            || matches!(self.removal.phase, Phase::Running { .. } | Phase::Loading)
+            || self.dialog != Some(Dialog::Progress)
+            || !self.maintenance.mode.polls_the_head_unit()
+            || self.maintenance.steps().current() != Some(step)
+            || self.maintenance.steps().outcome() != Outcome::Pending
         {
             return;
         }
@@ -314,14 +245,6 @@ impl App {
             INSTALLER_CHECK => (
                 "Install stage: checking the installer…",
                 "Этап установки: проверяем установщик…",
-            ),
-            INSTALLER_PREPARE => (
-                "Install stage: unlocking the firmware installer…",
-                "Этап установки: разблокируем установщик прошивки…",
-            ),
-            TRANSFER => (
-                "Install stage: transferring the selected APKs…",
-                "Этап установки: передаём выбранные APK…",
             ),
             INSTALL => (
                 "Install stage: installing the selected APKs…",
@@ -342,7 +265,7 @@ impl App {
             return;
         };
         let mut work = Vec::new();
-        if matches!(step, TRANSFER | INSTALL) {
+        if step == INSTALL {
             let Some(report) = self.maintenance.package_report.as_ref() else {
                 self.maintenance.steps_mut().mark(Outcome::Failure);
                 self.log("Check the installed versions before continuing.".to_owned());
@@ -367,15 +290,40 @@ impl App {
                     report.status(file),
                     crate::apk::Installed::Missing | crate::apk::Installed::Different(_)
                 ) {
-                    work.push((
-                        file.path.clone(),
-                        metadata.package.clone(),
-                        metadata.version_code,
-                    ));
+                    let (Some(version), Some(digest)) = (metadata.version_code, file.digest) else {
+                        self.maintenance.steps_mut().mark(Outcome::Failure);
+                        self.log(format!(
+                            "Cannot verify the selected bytes of {}.",
+                            file.name
+                        ));
+                        self.mark_dirty();
+                        return;
+                    };
+                    if let Some(emulator) = &self.emulator {
+                        if let Err(error) =
+                            emulator.track_apk(&file.path, &metadata.package, version)
+                        {
+                            self.maintenance.steps_mut().mark(Outcome::Failure);
+                            self.log(format!("Prepare emulator fixture: {error:#}"));
+                            self.mark_dirty();
+                            return;
+                        }
+                    }
+                    work.push(InstallFile {
+                        path: file.path.clone(),
+                        package: metadata.package.clone(),
+                        version,
+                        digest,
+                    });
                 }
             }
         }
-        let password = self.settings.password.clone();
+        let approved_transport = if step == INSTALL {
+            self.maintenance.install_transport
+        } else {
+            self.maintenance.install_transport = None;
+            None
+        };
         self.next_install_request = self.next_install_request.wrapping_add(1);
         let request = self.next_install_request;
         let pending = PackageRequest::new(request, step);
@@ -389,10 +337,15 @@ impl App {
             move |sender| {
                 let mut log = |entry: String| sender.log(entry);
                 let result = adb
-                    .require_head_unit(&serial, &mut log)
+                    .install_transport(&serial, &mut log)
                     .map_err(|error| HeadUnitError::Target(format!("{error:#}")))
-                    .and_then(|()| {
-                        install_stage(&adb, &serial, &password, step, &work, &cancelled, &mut log)
+                    .and_then(|transport| {
+                        if step == INSTALL && approved_transport != Some(transport) {
+                            return Err(HeadUnitError::Target(
+                                "The approved USB connection changed. Recheck the head unit".into(),
+                            ));
+                        }
+                        install_stage(&adb, transport, step, &work, &cancelled, &mut log)
                             .map_err(|error| HeadUnitError::Operation(format!("{error:#}")))
                     });
                 Event::InstallStage {
@@ -439,22 +392,15 @@ impl App {
         if self.maintenance.steps().current() != Some(step) {
             return;
         }
-        if matches!(step, TRANSFER | INSTALL)
-            && matches!(&result, Ok(InstallStageOutcome::Cancelled) | Err(_))
-        {
-            self.log_text(
-                "< Transferred APK copies may remain on the head unit after this interruption.",
-                "< После прерывания на ГУ могли остаться копии переданных APK.",
-            );
-        }
         let from = self.maintenance.steps().fraction();
         let outcome = match result {
-            // The installer check also reports whether the property already
-            // reads false — then the unlock stage is skipped.
-            Ok(InstallStageOutcome::AlreadyPresent) => Outcome::AlreadyPresent,
+            Ok(InstallStageOutcome::Ready(transport)) => {
+                self.maintenance.install_transport = Some(transport);
+                Outcome::Success
+            }
             Ok(InstallStageOutcome::Complete) => Outcome::Success,
             Ok(InstallStageOutcome::Cancelled) => {
-                if matches!(step, TRANSFER | INSTALL) {
+                if step == INSTALL {
                     self.maintenance.package_report = None;
                     self.maintenance.steps_mut().recheck_install_inventory();
                 }
@@ -476,16 +422,6 @@ impl App {
         let changed = self.maintenance.steps_mut().mark(outcome);
         if !changed {
             return;
-        }
-        // A failed stage has just been explained by the line above; claiming it
-        // finished as well would only muddy the log.
-        if matches!(step, INSTALLER_CHECK | INSTALLER_PREPARE)
-            && outcome == Outcome::AlreadyPresent
-        {
-            self.log_text(
-                "The installer is already unlocked — the risky stages are skipped.",
-                "Установщик уже разблокирован — рисковые этапы пропускаются.",
-            );
         }
         if step == INSTALL && outcome == Outcome::Success {
             self.log_text(
@@ -550,7 +486,7 @@ impl App {
         };
         let adb = adb.clone();
         let serial = serial.clone();
-        let password = self.settings.password.clone();
+        let approved_transport = self.maintenance.install_transport;
         self.next_package_request = self.next_package_request.wrapping_add(1);
         let request = self.next_package_request;
         let pending = PackageRequest::new(request, step);
@@ -573,11 +509,17 @@ impl App {
                     };
                 }
                 let mut log = |entry| sender.log(entry);
-                let target = adb.require_head_unit(&serial, &mut log);
+                let target = adb.install_transport(&serial, &mut log);
                 let result = match target {
                     _ if cancelled.load(Ordering::Relaxed) => stopped(),
-                    Ok(()) => adb
-                        .installed_versions(&serial, &password, &mut log)
+                    Ok(transport) if step == APP_CHECK && approved_transport != Some(transport) => {
+                        Err(HeadUnitError::Target(
+                            "The USB connection changed before verification. Recheck the head unit"
+                                .into(),
+                        ))
+                    }
+                    Ok(transport) => adb
+                        .installed_versions(transport, &mut log)
                         .map_err(|error| HeadUnitError::Operation(format!("{error:#}"))),
                     Err(error) => Err(HeadUnitError::Target(format!("{error:#}"))),
                 };
@@ -680,6 +622,7 @@ impl App {
         self.cancel_package_check();
         self.cancel_install_stage();
         self.maintenance.package_report = None;
+        self.maintenance.install_transport = None;
         self.maintenance.steps_mut().reset_files();
     }
 

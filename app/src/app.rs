@@ -39,7 +39,7 @@ use crate::{
     http::wide,
     maintenance::{
         Outcome, Progress, StepKind, ADB_READY, APK_READ, APP_CHECK, DISCOVERY, INSTALL,
-        INSTALLER_CHECK, INSTALLER_PREPARE, INVENTORY, STEPS, SUMMARY, TRANSFER, USB_DEVICE,
+        INSTALLER_CHECK, INVENTORY, STEPS, SUMMARY, USB_DEVICE,
     },
     model::{ApkNotice, CodeLength, Device, DeviceNotice, Event, Settings},
     pin,
@@ -444,6 +444,7 @@ impl App {
                 }
                 self.finish_adb_check();
                 self.removal_device_scanned();
+                self.request_progress_check();
             }
             Event::DeviceSettings(result) => {
                 self.opening_settings = false;

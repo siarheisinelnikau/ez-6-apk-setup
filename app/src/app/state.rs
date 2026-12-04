@@ -60,6 +60,7 @@ pub(super) struct Maintenance {
     pub(super) package_recheck: bool,
     pub(super) package_report: Option<PackageReport>,
     pub(super) install: Option<PackageRequest>,
+    pub(super) install_transport: Option<u64>,
 }
 
 impl Default for Maintenance {
@@ -72,6 +73,7 @@ impl Default for Maintenance {
             package_recheck: false,
             package_report: None,
             install: None,
+            install_transport: None,
         }
     }
 }

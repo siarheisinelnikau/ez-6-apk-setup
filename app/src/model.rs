@@ -21,7 +21,7 @@ pub enum Device {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InstallStageOutcome {
     Complete,
-    AlreadyPresent,
+    Ready(u64),
     Cancelled,
 }
 

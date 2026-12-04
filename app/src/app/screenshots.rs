@@ -184,6 +184,7 @@ pub(super) fn preview(
                     name: name.to_owned(),
                     size,
                     path: name.into(),
+                    digest: None,
                     metadata: Ok(Metadata {
                         package: "com.example.companion".to_owned(),
                         version_name: Some("1.0.0".to_owned()),
@@ -239,6 +240,7 @@ pub(super) fn example_apk(name: &str, package: &str) -> Apk {
         name: name.to_owned(),
         size: 8_192,
         path: name.into(),
+        digest: None,
         metadata: Ok(Metadata {
             package: package.to_owned(),
             version_name: Some("1.0.0".to_owned()),

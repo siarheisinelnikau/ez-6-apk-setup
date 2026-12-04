@@ -20,7 +20,6 @@ mod model;
 mod pin;
 mod removal;
 mod ui;
-mod unlock;
 mod updates;
 
 fn main() -> std::process::ExitCode {

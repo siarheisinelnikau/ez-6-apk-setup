@@ -2,10 +2,13 @@
 //! whether the head unit already has that version.
 
 use anyhow::{ensure, Context, Result};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek};
-use std::path::PathBuf;
+use std::os::windows::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
 mod manifest;
 
@@ -27,6 +30,7 @@ pub struct Apk {
     pub path: PathBuf,
     pub name: String,
     pub size: u64,
+    pub digest: Option<[u8; 32]>,
     pub metadata: Result<Metadata, String>,
 }
 
@@ -147,26 +151,58 @@ impl Apk {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let size = std::fs::metadata(&path).map_or(0, |file| file.len());
+        let mut size = 0;
+        let mut digest = None;
         let metadata = (|| {
             ensure!(
                 path.extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("apk")),
                 "Expected an .apk file"
             );
-            read_metadata(File::open(&path).context("Open APK file")?)
+            let mut file = locked_apk(&path)?;
+            size = file.metadata()?.len();
+            let metadata = read_metadata(&mut file)?;
+            file.rewind()?;
+            digest = Some(apk_digest(&mut file)?);
+            Ok(metadata)
         })();
         Self {
             path,
             name,
             size,
-            metadata: metadata.map_err(|error| format!("{error:#}")),
+            digest,
+            metadata: metadata.map_err(|error: anyhow::Error| format!("{error:#}")),
         }
+    }
+
+    /// Keep a read handle open through the ADB command so Windows denies writing
+    /// or replacing the selected file after its digest has been checked.
+    pub fn confirm_file(path: &Path, digest: &[u8; 32]) -> Result<File> {
+        let mut file = locked_apk(path)?;
+        ensure!(
+            &apk_digest(&mut file)? == digest,
+            "The selected APK has changed. Select it again before installing"
+        );
+        Ok(file)
     }
 
     pub fn size_text(&self, language: crate::appearance::Language) -> String {
         crate::model::format_size(self.size, language)
     }
+}
+
+fn locked_apk(path: &Path) -> Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)
+        .with_context(|| format!("Open APK {}", path.display()))
+}
+
+fn apk_digest(file: &mut File) -> Result<[u8; 32]> {
+    let mut digest = Sha256::new();
+    std::io::copy(file, &mut digest).context("Read APK bytes")?;
+    Ok(digest.finalize().into())
 }
 
 fn read_metadata(file: impl Read + Seek) -> Result<Metadata> {
@@ -508,6 +544,7 @@ pub(crate) mod tests {
             path: format!("{package}.apk").into(),
             name: package.to_owned(),
             size: 1,
+            digest: None,
             metadata: Ok(Metadata {
                 package: package.to_owned(),
                 version_name: None,

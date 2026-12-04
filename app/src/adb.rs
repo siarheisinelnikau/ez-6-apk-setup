@@ -6,7 +6,6 @@
 //! never reaches a log line.
 
 use crate::model::{data_dir, write_atomic, Device, DEFAULT_PASSWORD};
-use crate::unlock::{self, Unlock as UnlockState};
 use anyhow::{ensure, Context, Result};
 use std::collections::BTreeMap;
 use std::fs;
@@ -38,26 +37,13 @@ const INSTALL_TIMEOUT: Duration = Duration::from_secs(180);
 /// bytes per second: two seconds per MiB on top of `INSTALL_TIMEOUT`.
 const INSTALL_RATE: u64 = 512 * 1024;
 
-const REMOTE_APK_DIR: &str = "/data/local/tmp";
-/// What the unlock script is given: it sleeps twice, waits on a listener that
-/// may take ten seconds to answer, and then reads its own setting back.
-const UNLOCK_TIMEOUT: Duration = Duration::from_secs(90);
-/// What a transfer is given before its size is counted.
-const PUSH_TIMEOUT: Duration = Duration::from_secs(120);
-/// The slowest a diagnostic cable is expected to carry a transfer, in bytes
-/// per second. A fixed timeout cut a large APK off mid-transfer and reported
-/// the same "timed out" as a head unit that had stopped answering.
-const PUSH_RATE: u64 = 1024 * 1024;
+const INSTALL_POLICY: &str = "sys.config.app_install_disabled";
 
-/// `base`, plus the time `size` bytes take at `bytes_per_second`.
 fn sized_timeout(base: Duration, size: u64, bytes_per_second: u64) -> Duration {
     base + Duration::from_secs(size.div_ceil(bytes_per_second))
 }
 
-/// A command that outlived its timeout, with what it had written by then:
-/// a `pm install` the head unit started but never reported on has still
-/// said something, and that something must not be thrown away with the
-/// process.
+/// A command that outlived its timeout.
 #[derive(Debug)]
 pub(crate) struct TimedOut {
     what: &'static str,
@@ -72,7 +58,12 @@ impl std::fmt::Display for TimedOut {
             "{} timed out after {}",
             self.what,
             describe_timeout(self.timeout)
-        )
+        )?;
+        let partial = text(&self.output);
+        if !partial.is_empty() {
+            write!(formatter, " (partial output: {partial})")?;
+        }
+        Ok(())
     }
 }
 
@@ -220,6 +211,9 @@ impl Adb {
         let mut child = Command::new(&self.path)
             .args(args)
             .env_remove(RELEASE_TOKEN_VARIABLE)
+            .env_remove("ADB_SERVER_SOCKET")
+            .env_remove("ANDROID_ADB_SERVER_ADDRESS")
+            .env_remove("ANDROID_ADB_SERVER_PORT")
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(if input.is_some() {
                 Stdio::piped()
@@ -301,13 +295,24 @@ impl Adb {
         timeout: Duration,
         log: &mut impl FnMut(String),
     ) -> Result<Output> {
+        self.shell_for(["-s", serial], args, password, timeout, log)
+    }
+
+    fn shell_for(
+        &self,
+        target: [&str; 2],
+        args: &[&str],
+        password: &str,
+        timeout: Duration,
+        log: &mut impl FnMut(String),
+    ) -> Result<Output> {
         let command = if args.first() == Some(&"password") {
             "password *****".to_owned()
         } else {
             args.join(" ")
         };
-        log(format!("> adb -s {serial} shell {command}"));
-        let full: Vec<&str> = ["-s", serial, "shell"]
+        log(format!("> adb {} {} shell {command}", target[0], target[1]));
+        let full: Vec<&str> = [target[0], target[1], "shell"]
             .into_iter()
             .chain(args.iter().copied())
             .collect();
@@ -350,34 +355,126 @@ impl Adb {
         Ok(())
     }
 
+    /// Resolve a unique cable connection and bind install commands to its ADB transport.
+    pub fn install_transport(&self, serial: &str, log: &mut impl FnMut(String)) -> Result<u64> {
+        let output = self.run_with_timeout(&["devices", "-l"], Duration::from_secs(10), log)?;
+        ensure!(
+            output.status.success(),
+            "ADB could not confirm the USB connection"
+        );
+        let listing = std::str::from_utf8(&output.stdout)?;
+        ensure!(
+            matches!(select_device(listing)?, Device::Ready(found) if found == serial),
+            "The selected head unit is unavailable"
+        );
+        let mut ids = listing.lines().filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            if fields.next()? == serial && fields.next()? == "device" {
+                fields.find_map(|field| field.strip_prefix("transport_id:"))
+            } else {
+                None
+            }
+        });
+        let id = ids.next().and_then(|id| id.parse::<u64>().ok());
+        ensure!(
+            ids.next().is_none(),
+            "ADB returned an ambiguous USB transport"
+        );
+        id.filter(|&id| id > 0)
+            .context("ADB did not identify this USB transport")
+    }
+
     pub fn installed_versions(
         &self,
-        serial: &str,
-        password: &str,
+        transport: u64,
         log: &mut impl FnMut(String),
     ) -> Result<BTreeMap<String, u64>> {
-        self.authorize_shell(serial, password, log)?;
-        let output = self.shell(
-            serial,
+        let output = self.shell_for(
+            ["-t", &transport.to_string()],
             &[
                 "pm",
                 "list",
                 "packages",
                 "--show-versioncode",
                 "--user",
-                "current",
+                "0",
             ],
-            password,
+            "",
             SHELL_TIMEOUT,
             log,
         )?;
         ensure!(
-            output.status.success(),
-            "Read installed versions: {}",
-            redact_password(&text(&output), password)
+            output.status.success() && String::from_utf8_lossy(&output.stderr).trim().is_empty(),
+            "Read installed versions from the authorized ADB shell: {}",
+            text(&output)
         );
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        parse_installed_versions(&stdout)
+        parse_installed_versions(std::str::from_utf8(&output.stdout)?)
+    }
+
+    pub fn install_ready(&self, transport: u64, log: &mut impl FnMut(String)) -> Result<()> {
+        let target = ["-t", &transport.to_string()];
+        let user = self.shell_for(target, &["am", "get-current-user"], "", SHELL_TIMEOUT, log)?;
+        ensure!(
+            exact_stdout(&user, b"0"),
+            "Installation requires an authorized ADB shell with Android user 0 active"
+        );
+        let policy =
+            self.shell_for(target, &["getprop", INSTALL_POLICY], "", SHELL_TIMEOUT, log)?;
+        if exact_stdout(&policy, b"true") {
+            anyhow::bail!("The head unit firmware blocks installation over ADB");
+        }
+        ensure!(
+            exact_stdout(&policy, b"false"),
+            "Could not confirm that the head unit firmware permits installation over ADB"
+        );
+        Ok(())
+    }
+
+    /// Use the standard streamed ADB install so the app does not stage an APK on the device.
+    pub fn install_apk(
+        &self,
+        transport: u64,
+        path: &Path,
+        apk_size: u64,
+        log: &mut impl FnMut(String),
+    ) -> Result<()> {
+        let path = path.to_str().context("The APK path is not valid Unicode")?;
+        let output = self
+            .run_with_timeout(
+                &[
+                    "-t",
+                    &transport.to_string(),
+                    "install",
+                    "--streaming",
+                    "-r",
+                    "--user",
+                    "0",
+                    path,
+                ],
+                sized_timeout(INSTALL_TIMEOUT, apk_size, INSTALL_RATE),
+                log,
+            )
+            .context("Installation outcome is unknown. Recheck installed apps before retrying")?;
+        let stdout = std::str::from_utf8(&output.stdout)
+            .context("Unrecognized install response. Recheck installed apps before retrying")?;
+        let mut success = 0;
+        let known_response = stdout.lines().all(|line| match line.trim() {
+            "Success" => {
+                success += 1;
+                true
+            }
+            "" | "Performing Streamed Install" => true,
+            _ => false,
+        });
+        ensure!(
+            output.status.success()
+                && known_response
+                && success == 1
+                && String::from_utf8_lossy(&output.stderr).trim().is_empty(),
+            "ADB did not confirm the installation. Recheck installed apps before retrying. {}",
+            text(&output)
+        );
+        Ok(())
     }
 
     pub fn open_settings(
@@ -452,488 +549,13 @@ impl Adb {
         );
         Ok(())
     }
-
-
-    /// Uploads one local file with `adb push` (the transfer does not need the
-    /// shell password), allowing it time for its size.
-    pub fn push_file(
-        &self,
-        serial: &str,
-        local: &Path,
-        remote: &str,
-        log: &mut impl FnMut(String),
-    ) -> Result<()> {
-        let local_name = local.to_string_lossy().into_owned();
-        let size = fs::metadata(local)
-            .with_context(|| format!("Read {}", local.display()))?
-            .len();
-        let output = self.run_with_timeout(
-            &["-s", serial, "push", &local_name, remote],
-            sized_timeout(PUSH_TIMEOUT, size, PUSH_RATE),
-            log,
-        )?;
-        ensure!(output.status.success(), "adb push: {}", text(&output));
-        Ok(())
-    }
-
-
-    /// Reads `sys.config.app_install_disabled`, the property that decides
-    /// whether the firmware checks the installer at all.
-    ///
-    /// `Ok(None)` is an answer this program does not know how to read — a head
-    /// unit that answers something else is reported as such rather than taken
-    /// for `true`, because a wrong guess here unlocks nothing and explains
-    /// nothing.
-    pub fn install_property(
-        &self,
-        serial: &str,
-        password: &str,
-        log: &mut impl FnMut(String),
-    ) -> Result<Option<bool>> {
-        self.authorize_shell(serial, password, log)?;
-        let output = self.shell(
-            serial,
-            &["getprop", unlock::PROPERTY],
-            password,
-            SHELL_TIMEOUT,
-            log,
-        )?;
-        ensure!(
-            output.status.success(),
-            "Read {}: {}",
-            unlock::PROPERTY,
-            redact_password(&text(&output), password)
-        );
-        Ok(parse_property(&text(&output)))
-    }
-
-    /// Switches the firmware's installer checks off, and proves it did.
-    ///
-    /// A property already reading `false` changes nothing. Otherwise the
-    /// payload is planted, the system shell it raises writes the property, and
-    /// the answer is read back — twice, because the one thing that must not
-    /// happen is a script that ran and was believed.
-    ///
-    /// The framework is **not** restarted here: `ctl.restart zygote` is what
-    /// applies the property, and it also drops USB back to Host, so the call
-    /// belongs to whoever knows the operator is ready for it.
-    pub fn unlock_installs(
-        &self,
-        serial: &str,
-        password: &str,
-        log: &mut impl FnMut(String),
-    ) -> Result<UnlockState> {
-        self.authorize_shell(serial, password, log)?;
-        match self.install_property(serial, password, log)? {
-            Some(false) => {
-                log(format!(
-                    "< {} already reads false — the installer checks are off",
-                    unlock::PROPERTY
-                ));
-                // A script left behind by an earlier blocked run is cleaned
-                // here too: the file is a delivery vehicle, not an artifact.
-                self.remove_unlock_script(serial, password, log);
-                return Ok(UnlockState::Ready);
-            }
-            Some(true) => log(format!(
-                "> {} reads true — unlocking the installer",
-                unlock::PROPERTY
-            )),
-            None => log(format!(
-                "> {} did not answer — trying the unlock anyway",
-                unlock::PROPERTY
-            )),
-        }
-
-        let script = unlock::script();
-        log(format!(
-            "> Uploading the unlock script ({} bytes) to {}",
-            script.len(),
-            unlock::SCRIPT
-        ));
-        let local = temp_path("unlock");
-        let result = (|| -> Result<UnlockState> {
-            {
-                let mut staged = fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&local)
-                    .context("Create the unlock script in the temp folder")?;
-                staged.write_all(script.as_bytes())?;
-                staged.sync_all()?;
-            }
-            self.push_file(serial, &local, unlock::SCRIPT, log)?;
-            // A script that outlives its wait is not automatically a failure:
-            // it may have switched the property before the shell went quiet,
-            // and the read-back below — not the script's exit — is the
-            // verdict. Everything the script printed before the timeout is
-            // kept as the cross-check it was always meant to be.
-            let output = match self.shell(
-                serial,
-                &["sh", unlock::SCRIPT],
-                password,
-                UNLOCK_TIMEOUT,
-                log,
-            ) {
-                Ok(output) => output,
-                Err(error) => match error.downcast::<TimedOut>() {
-                    Ok(timed_out) => {
-                        log(
-                            "< The unlock script outlived its wait — the read-back decides"
-                                .to_owned(),
-                        );
-                        timed_out.output
-                    }
-                    Err(error) => {
-                        return Err(error).context("Run the unlock script on the head unit");
-                    }
-                },
-            };
-            // The script is a delivery vehicle: every run re-pushes it, so
-            // once the verdict is in the car keeps nothing of this stage.
-            self.remove_unlock_script(serial, password, log);
-            let answer = text(&output);
-            // The property is read again by its own command, not taken from
-            // what the script printed: a script that died halfway still prints
-            // whatever it reached. The script's own answer is kept only as a
-            // cross-check, and a disagreement is worth a line of its own.
-            let property = self.install_property(serial, password, log)?;
-            let setting = self.setting_value(serial, password, log)?;
-            let reported_prop = unlock::reported(&answer, "prop");
-            let reported_setting = unlock::reported(&answer, "setting");
-            let read_prop = property.map(|value| value.to_string()).unwrap_or_default();
-            if reported_prop != Some(read_prop.as_str()) {
-                log(format!(
-                    "< The script reported prop={}, while the head unit reads {read_prop}",
-                    reported_prop.unwrap_or("nothing")
-                ));
-            }
-            if let Some(value) = reported_setting {
-                if setting.as_deref() != Some(value) {
-                    log(format!(
-                        "< The script reported setting={value}, while the head unit reads {}",
-                        setting.as_deref().unwrap_or("nothing")
-                    ));
-                }
-            }
-            log(format!(
-                "< After the unlock: {}={:?}, {}={}",
-                unlock::PROPERTY,
-                property,
-                unlock::SETTING,
-                setting.as_deref().unwrap_or("unknown")
-            ));
-            if property == Some(false) {
-                ensure!(
-                    setting.as_deref() == Some("null"),
-                    "The payload is still armed in {}: {} — zygote would replay it at every start",
-                    unlock::SETTING,
-                    setting.as_deref().unwrap_or("unknown")
-                );
-                return Ok(UnlockState::Unlocked);
-            }
-            Ok(UnlockState::Blocked(describe_blocked(
-                &answer,
-                setting.as_deref(),
-            )))
-        })();
-        let _ = fs::remove_file(&local);
-        result
-    }
-
-    /// Reads `hidden_api_blacklist_exemptions` — the setting the payload is
-    /// planted in, and `null` when nothing is armed.
-    fn setting_value(
-        &self,
-        serial: &str,
-        password: &str,
-        log: &mut impl FnMut(String),
-    ) -> Result<Option<String>> {
-        let output = self.shell(
-            serial,
-            &["settings", "get", "global", unlock::SETTING],
-            password,
-            SHELL_TIMEOUT,
-            log,
-        )?;
-        ensure!(
-            output.status.success(),
-            "Read {}: {}",
-            unlock::SETTING,
-            redact_password(&text(&output), password)
-        );
-        let value = text(&output);
-        Ok(Some(
-            value
-                .lines()
-                .map(str::trim)
-                .find(|line| !line.is_empty())
-                .unwrap_or_default()
-                .to_owned(),
-        ))
-    }
-
-    /// Restarts the framework so the package manager reads the property again.
-    ///
-    /// A head unit takes this for a full restart and USB returns to Host, which
-    /// is why nothing calls it on the operator's behalf.
-    pub fn restart_framework(
-        &self,
-        serial: &str,
-        password: &str,
-        log: &mut impl FnMut(String),
-    ) -> Result<()> {
-        self.authorize_shell(serial, password, log)?;
-        log("> Asking the head unit to restart its framework".to_owned());
-        let output = self.shell(
-            serial,
-            &["setprop", "ctl.restart", "zygote"],
-            password,
-            SHELL_TIMEOUT,
-            log,
-        )?;
-        let message = text(&output);
-        ensure!(
-            output.status.success() && !message.to_lowercase().contains("error"),
-            "The framework did not restart: {}",
-            redact_password(&message, password)
-        );
-        Ok(())
-    }
-
-    /// Installs one transferred APK with `pm install -r -g`: the command the
-    /// firmware allows, re-installing over the old version while keeping its
-    /// data, and `-g` granting the manifest's runtime permissions up front —
-    /// a head unit never shows a permission dialog, so an app that needs one
-    /// would otherwise sit without it. `apk_size` decides how long the
-    /// installation is given.
-    pub fn install_apk(
-        &self,
-        serial: &str,
-        password: &str,
-        package: &str,
-        version_code: u64,
-        apk_size: u64,
-        log: &mut impl FnMut(String),
-    ) -> Result<()> {
-        let user = self.shell(
-            serial,
-            &["am", "get-current-user"],
-            password,
-            SHELL_TIMEOUT,
-            log,
-        )?;
-        let current = String::from_utf8_lossy(&user.stdout);
-        ensure!(
-            user.status.success() && current.trim().parse::<u32>().is_ok(),
-            "Could not determine the current Android user: {}",
-            redact_password(&text(&user), password)
-        );
-        ensure!(
-            current.trim() == "0",
-            "Install {package}: Android user {} is active; the installer runs as user 0",
-            current.trim()
-        );
-        let remote = remote_apk(package, Some(version_code));
-        // The expected version never reaches the head unit — `pm install`
-        // takes no such argument — but the log names what this installation
-        // is asked to produce, so the version check can be read against it.
-        log(format!("< Installing {package} version {version_code}"));
-        let answer = self.shell(
-            serial,
-            &["pm", "install", "-r", "-g", &remote],
-            password,
-            sized_timeout(INSTALL_TIMEOUT, apk_size, INSTALL_RATE),
-            log,
-        );
-        let output = match answer {
-            Ok(output) => output,
-            Err(error) => {
-                // A shell that died without an answer still has what the head
-                // unit wrote before it went quiet — the verdict, or the
-                // package manager's complaint — and that is worth more than
-                // the timeout that cut the wait.
-                let detail = format!("{error:#}");
-                let (partial, timed_out) = match error.downcast::<TimedOut>() {
-                    Ok(timed_out) => (timed_out.output, true),
-                    Err(_) => (
-                        Output {
-                            status: std::process::ExitStatus::default(),
-                            stdout: Vec::new(),
-                            stderr: Vec::new(),
-                        },
-                        false,
-                    ),
-                };
-                let stdout = String::from_utf8_lossy(&partial.stdout).into_owned();
-                if timed_out && install_succeeded(&stdout) {
-                    // The head unit printed Success before the shell died:
-                    // the verdict stands, and only the wait ended with it.
-                    log(format!(
-                        "< {package}: the head unit reported Success before the shell timed out"
-                    ));
-                    self.remove_remote_apk(serial, password, package, Some(version_code), log);
-                    return Ok(());
-                }
-                let cause = redact_password(&detail, password);
-                let reason = if stdout.trim().is_empty() {
-                    cause
-                } else {
-                    let complaint = self
-                        .install_failure_reason(serial, password, package, log)
-                        .map(|complaint| format!("{cause} — {complaint}"))
-                        .unwrap_or_else(|| format!("{cause} — {}", parse_failure(&stdout).unwrap_or_default()));
-                    complaint
-                };
-                return Err(anyhow::anyhow!("{reason}")
-                    .context(format!("Install {package}")));
-            }
-        };
-        let answer_stdout = String::from_utf8_lossy(&output.stdout);
-        ensure!(
-            output.status.success() && install_succeeded(&answer_stdout),
-            "{}",
-            redact_password(
-                &parse_failure(&answer_stdout).unwrap_or_else(|| format!(
-                    "the head unit reported no Success ({})",
-                    installer_answer(&answer_stdout).unwrap_or_else(|| "no answer".to_owned())
-                )),
-                password
-            )
-        );
-        Ok(())
-    }
-
-    /// The installer's own complaint about a rejected package, taken from the
-    /// tail of the head unit log. Best effort: the log is shared, so the line
-    /// may already have scrolled away.
-    fn install_failure_reason(
-        &self,
-        serial: &str,
-        password: &str,
-        package: &str,
-        log: &mut impl FnMut(String),
-    ) -> Option<String> {
-        // The 400 lines of logcat would bury the rest of the log, so only the
-        // command is passed on and its answer is summed up below: a `>` line
-        // still never stands without its `<`.
-        let output = self.shell(
-            serial,
-            &["logcat", "-d", "-t", "400"],
-            password,
-            SHELL_TIMEOUT,
-            &mut |line| {
-                if line.starts_with("> ") {
-                    log(line);
-                }
-            },
-        );
-        let output = match output {
-            Ok(output) => output,
-            Err(error) => {
-                log(format!(
-                    "< logcat: {}",
-                    redact_password(&format!("{error:#}"), password)
-                ));
-                return None;
-            }
-        };
-        let complaint = installer_complaint(&String::from_utf8_lossy(&output.stdout), package)
-            .map(|line| redact_password(&line, password));
-        if complaint.is_none() {
-            log(format!(
-                "< [exit {}] logcat: no installer complaint about {package}",
-                output.status.code().unwrap_or(-1)
-            ));
-        }
-        complaint
-    }
-
-    /// Uploads one APK to `/data/local/tmp/<package>[-<version>].apk` — the
-    /// only folder the system installer can read.
-    pub fn push_apk(
-        &self,
-        serial: &str,
-        local: &Path,
-        package: &str,
-        version: Option<u64>,
-        log: &mut impl FnMut(String),
-    ) -> Result<()> {
-        let remote = remote_apk(package, version);
-        let size = fs::metadata(local)
-            .with_context(|| format!("Read {}", local.display()))?
-            .len();
-        log(format!("> Transferring {package} — {size} bytes"));
-        self.push_file(serial, local, &remote, log)
-    }
-
-    /// Deletes the staging copy after the package manager reported Success:
-    /// the APK has been installed, and the transfer copy has nothing to do.
-    pub fn remove_remote_apk(
-        &self,
-        serial: &str,
-        password: &str,
-        package: &str,
-        version: Option<u64>,
-        log: &mut impl FnMut(String),
-    ) {
-        let remote = remote_apk(package, version);
-        let result = self
-            .shell(serial, &["rm", "-f", &remote], password, SHELL_TIMEOUT, log)
-            .and_then(|output| {
-                ensure!(
-                    output.status.success(),
-                    "ADB reported exit {}",
-                    output.status.code().unwrap_or(-1)
-                );
-                Ok(())
-            });
-        if let Err(error) = result {
-            log(format!("< Could not remove {remote}: {error:#}"));
-        }
-    }
-
-    /// Deletes the unlock script from the head unit once the stage is done
-    /// with it. The file is a delivery vehicle — every run re-pushes it — so
-    /// leaving it behind would be the one artifact this stage leaves on the
-    /// car, and a stale copy is one an operator can mistake for the source of
-    /// truth. Best effort: a script that lingers costs the car nothing.
-    fn remove_unlock_script(&self, serial: &str, password: &str, log: &mut impl FnMut(String)) {
-        let result = self
-            .shell(
-                serial,
-                &["rm", "-f", unlock::SCRIPT],
-                password,
-                SHELL_TIMEOUT,
-                log,
-            )
-            .and_then(|output| {
-                ensure!(
-                    output.status.success(),
-                    "ADB reported exit {}",
-                    output.status.code().unwrap_or(-1)
-                );
-                Ok(())
-            });
-        if let Err(error) = result {
-            log(format!("< Could not remove {}: {error:#}", unlock::SCRIPT));
-        }
-    }
 }
 
-/// The only path the system installer accepts for a transferred APK. The
-/// expected version rides in the file name — a package name carries no
-/// hyphen, so `<package>-<version>.apk` is unambiguous — which is how the
-/// emulated head unit remembers the version it is asked to install; the real
-/// package manager reads it from the APK's manifest and never sees it.
-fn remote_apk(package: &str, version: Option<u64>) -> String {
-    match version {
-        Some(version) => format!("{REMOTE_APK_DIR}/{package}-{version}.apk"),
-        None => format!("{REMOTE_APK_DIR}/{package}.apk"),
-    }
+fn exact_stdout(output: &Output, value: &[u8]) -> bool {
+    output.status.success()
+        && output.stderr.trim_ascii().is_empty()
+        && output.stdout.trim_ascii() == value
 }
-
-
 
 fn parse_installed_versions(output: &str) -> Result<BTreeMap<String, u64>> {
     let mut versions = BTreeMap::new();
@@ -1039,135 +661,8 @@ fn describe_timeout(timeout: Duration) -> String {
     }
 }
 
-
-
 /// `true` or `false` from `getprop`, and `None` for anything else: a head unit
 /// that answers with neither has not said the property is on.
-fn parse_property(output: &str) -> Option<bool> {
-    let value = output.lines().map(str::trim).find_map(|line| {
-        let line = line.to_ascii_lowercase();
-        (line == "true" || line == "false").then(|| line == "true")
-    });
-    value.or_else(|| {
-        let lower = output.to_ascii_lowercase();
-        if lower.contains("true") {
-            Some(true)
-        } else if lower.contains("false") {
-            Some(false)
-        } else {
-            None
-        }
-    })
-}
-
-/// Why the property refused to change: what the script printed, and whether the
-/// payload was left armed. `describe_blocked` exists because "it did not work"
-/// is the sentence that sent an operator to look for a reason by hand.
-fn describe_blocked(answer: &str, setting: Option<&str>) -> String {
-    let mut reasons: Vec<String> = Vec::new();
-    for line in answer.lines().map(str::trim) {
-        let lower = line.to_ascii_lowercase();
-        if lower.contains("error") || lower.contains("failed") || lower.contains("denied") {
-            reasons.push(line.to_owned());
-        }
-    }
-    if let Some(setting) = setting {
-        if setting != "null" {
-            reasons.push(format!("{} still holds a payload", unlock::SETTING));
-        }
-    }
-    if reasons.is_empty() {
-        format!(
-            "{} did not read false, and the head unit said nothing about it",
-            unlock::PROPERTY
-        )
-    } else {
-        reasons.join("; ")
-    }
-}
-
-/// The answer `pm install` prints when the package manager accepted the
-/// package: the word `Success` on a line of its own, which is exactly what
-/// MazdaUnlock's own installer waits for before calling an install done.
-fn install_succeeded(stdout: &str) -> bool {
-    stdout
-        .lines()
-        .map(str::trim)
-        .any(|line| line.eq_ignore_ascii_case("Success"))
-}
-
-/// A line of the head unit's answer that is neither a verdict nor empty,
-/// reported when the answer holds no verdict at all.
-fn installer_answer(stdout: &str) -> Option<String> {
-    let line = stdout
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())?
-        .to_owned();
-    (!install_succeeded(stdout)).then_some(line)
-}
-
-/// The installer's reason for leaving a package uninstalled: the `Error:`
-/// line the package manager prints, or an `INSTALL_*` reason on its own.
-/// An `Error:` line with nothing after it still counts as a rejection — the
-/// answer is then explained by the tokens of the head unit's own output.
-fn parse_failure(output: &str) -> Option<String> {
-    let mut reported: Option<String> = None;
-    for line in output.lines().map(str::trim) {
-        if let Some(error) = line.strip_prefix("Error:") {
-            if !error.trim().is_empty() {
-                reported = Some(error.trim().to_owned());
-            } else {
-                reported.get_or_insert_with(String::new);
-            }
-        } else if line == "Failure" {
-            reported.get_or_insert_with(String::new);
-        } else {
-            // `Failure [INSTALL_FAILED_INTERNAL_ERROR]`: the token sits
-            // inside brackets, so the line is searched as a whole.
-            if let Some((_, rest)) = line.split_once('[') {
-                let token = rest
-                    .trim_end_matches(']')
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or_default();
-                if token.starts_with("INSTALL_") {
-                    reported.get_or_insert_with(|| token.to_owned());
-                }
-            }
-            if let Some(token) = line
-                .split_whitespace()
-                .find(|token| token.starts_with("INSTALL_"))
-            {
-                reported.get_or_insert_with(|| token.to_owned());
-            }
-        }
-    }
-    reported.map(|reason| {
-        if reason.is_empty() {
-            "the head unit reported a failure".to_owned()
-        } else {
-            reason
-        }
-    })
-}
-
-/// The last log line blaming the installer for this package.
-fn installer_complaint(log: &str, package: &str) -> Option<String> {
-    log.lines()
-        .rev()
-        .map(str::trim)
-        .find(|line| {
-            line.split(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '.' | '_'))
-                .any(|token| token == package)
-                && (line.contains("INSTALL_FAILED")
-                    || line.contains("INSTALL_PARSE_FAILED")
-                    || line.contains("not support"))
-        })
-        .map(str::to_owned)
-}
-
-/// A private, uniquely named path in the shared temporary folder.
 fn temp_path(stem: &str) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     std::env::temp_dir().join(format!(
@@ -1276,131 +771,8 @@ mod tests {
 
     /// The verdict `pm install` prints, exactly the way the package manager
     /// does it and the way MazdaUnlock's own installer reads it.
-    #[test]
-    fn the_success_verdict_is_the_package_managers_own_word() {
-        assert!(install_succeeded("Success\n"));
-        assert!(install_succeeded("Performing Streamed Install\r\nSuccess\r\n"));
-        assert!(install_succeeded("  success  \n"));
-        assert!(!install_succeeded("Failure [INSTALL_FAILED_INTERNAL_ERROR]\n"));
-        assert!(!install_succeeded(""));
-        // A word inside another word is not a verdict.
-        assert!(!install_succeeded("Unsuccessful\n"));
-    }
-
-    #[test]
-    fn the_install_command_is_the_plain_pm_install_of_the_transferred_apk() -> Result<()> {
-        let head = emulator::Head::answering("Success\n")?;
-        let mut log = Vec::new();
-        head.adb().install_apk(
-            "SERIAL",
-            "",
-            "com.example.sample",
-            7,
-            0,
-            &mut |line| log.push(line),
-        )?;
-        let calls = head.calls();
-        // The expected version rides in the transferred file name, so the
-        // emulated head unit can remember it; `pm install` itself stays plain.
-        assert!(
-            calls.contains("shell pm install -r -g /data/local/tmp/com.example.sample-7.apk"),
-            "{calls}"
-        );
-        assert!(
-            log.iter()
-                .any(|line| line == "< Installing com.example.sample version 7"),
-            "{log:?}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn a_package_the_head_unit_rejects_is_reported_with_the_error_line() -> Result<()> {
-        let head = emulator::Head::answering(
-            "Failure [INSTALL_FAILED_INTERNAL_ERROR]\n",
-        )?;
-        let mut log = |_| {};
-        let error = head
-            .adb()
-            .install_apk("SERIAL", "", "com.example.sample", 7, 0, &mut log)
-            .err()
-            .context("a rejected package must not install cleanly")?;
-        let message = format!("{error:#}");
-        assert!(message.contains("INSTALL_FAILED_INTERNAL_ERROR"), "{message}");
-        Ok(())
-    }
-
     /// A head unit that says nothing has not said Success: an empty answer
     /// and an answer without a verdict are both a failure, never an install.
-    #[test]
-    fn an_answer_without_a_success_line_is_not_reported_as_installed() -> Result<()> {
-        let silent = emulator::Head::answering("")?;
-        let mut log = |_| {};
-        let message = format!(
-            "{:#}",
-            silent
-                .adb()
-                .install_apk("SERIAL", "", "com.example.sample", 7, 0, &mut log)
-                .err()
-                .context("a silent head unit must not install cleanly")?
-        );
-        assert!(message.contains("no Success"), "{message}");
-        assert!(message.contains("no answer"), "{message}");
-
-        let chatter = emulator::Head::answering("Performing Streamed Install\n")?;
-        let message = format!(
-            "{:#}",
-            chatter
-                .adb()
-                .install_apk("SERIAL", "", "com.example.sample", 7, 0, &mut |_| {})
-                .err()
-                .context("an answer without a verdict must not install cleanly")?
-        );
-        assert!(message.contains("Performing Streamed Install"), "{message}");
-        Ok(())
-    }
-
-    #[test]
-    fn installer_failures_are_reported_with_their_reason() {
-        // A later line wins: the head unit's own `Error:` text is the last
-        // word of the answer.
-        assert_eq!(
-            parse_failure("Failure [INSTALL_FAILED_VERSION_DOWNGRADE]\nError: older apk")
-                .as_deref(),
-            Some("older apk")
-        );
-        // With nothing after `Error:`, the token of the answer is reported.
-        assert_eq!(
-            parse_failure("Failure [INSTALL_FAILED_VERSION_DOWNGRADE]\nError:").as_deref(),
-            Some("INSTALL_FAILED_VERSION_DOWNGRADE")
-        );
-        assert_eq!(
-            parse_failure("Performing Streamed Install\nError: INSTALL_FAILED_MISSING_SPLIT")
-                .as_deref(),
-            Some("INSTALL_FAILED_MISSING_SPLIT")
-        );
-        // A bare reason line the head unit prints without an `Error:` prefix.
-        assert_eq!(
-            parse_failure("INSTALL_FAILED_OLDER_SDK com.example.sample")
-                .as_deref(),
-            Some("INSTALL_FAILED_OLDER_SDK")
-        );
-        // A successful answer carries no reason.
-        assert_eq!(parse_failure("Success\n"), None);
-        assert_eq!(
-            installer_complaint(
-                "W/PackageManager: not support adb install com.x\nI/ActivityManager: idle\nE/PackageManager: INSTALL_FAILED_VERSION_DOWNGRADE for com.x",
-                "com.x"
-            )
-            .as_deref(),
-            Some("E/PackageManager: INSTALL_FAILED_VERSION_DOWNGRADE for com.x")
-        );
-        assert_eq!(
-            installer_complaint("I/ActivityManager: idle", "com.x"),
-            None
-        );
-    }
-
     #[test]
     fn shell_authorization_is_detected() {
         assert!(shell_authorized("uid=2000(shell) uid=2000 gid=2000"));
@@ -1425,19 +797,6 @@ mod tests {
             "***** *****"
         );
     }
-
-    #[test]
-    fn installer_does_not_target_a_different_android_user() -> Result<()> {
-        let head = emulator::Head::scripted("echo 10")?;
-        let error = head
-            .adb()
-            .install_apk("SERIAL", "", "com.example.sample", 7, 0, &mut |_| {})
-            .unwrap_err();
-        assert!(error.to_string().contains("Android user 10 is active"));
-        assert!(!head.calls().contains("app_process"));
-        Ok(())
-    }
-
 
     #[test]
     fn bundled_adb_starts_and_repairs_incomplete_files() {
@@ -1538,65 +897,16 @@ mod tests {
     }
 
     #[test]
-    fn a_large_apk_is_given_time_for_its_size() {
+    fn a_large_apk_is_given_time_for_streaming_and_installation() {
         let mib = 1024 * 1024;
         assert_eq!(
-            sized_timeout(PUSH_TIMEOUT, 0, PUSH_RATE),
-            Duration::from_secs(120)
-        );
-        assert_eq!(
-            sized_timeout(PUSH_TIMEOUT, 150 * mib, PUSH_RATE),
-            Duration::from_secs(270)
+            sized_timeout(INSTALL_TIMEOUT, 0, INSTALL_RATE),
+            INSTALL_TIMEOUT
         );
         assert_eq!(
             sized_timeout(INSTALL_TIMEOUT, 150 * mib, INSTALL_RATE),
-            Duration::from_secs(480)
+            INSTALL_TIMEOUT + Duration::from_secs(300)
         );
-        // A part of a second still counts as a second.
-        assert_eq!(
-            sized_timeout(PUSH_TIMEOUT, 1, PUSH_RATE),
-            Duration::from_secs(121)
-        );
-    }
-
-    /// A command that times out still hands over what it printed, so a
-    /// `pm install` the head unit started but never finished its report of
-    /// is decided by its own printed answer: a `Success` line is a verdict,
-    /// and anything else is not.
-    #[test]
-    fn a_verdict_printed_before_a_timeout_still_counts() -> Result<()> {
-        // Long enough for `cmd.exe` to start and print while the other tests
-        // run beside it; half a second was not, once in a dozen runs.
-        const PATIENCE: Duration = Duration::from_secs(2);
-        let head = emulator::Head::scripted(&format!("echo Success\n{LATE_ANSWER}"))?;
-        let answer = head
-            .adb()
-            .shell("SERIAL", &["pm"], "", PATIENCE, &mut |_| {});
-        let output = match answer {
-            Ok(output) => output,
-            Err(error) => {
-                let detail = format!("{error:#}");
-                error
-                    .downcast::<TimedOut>()
-                    .with_context(|| format!("a late answer must still time out: {detail}"))?
-                    .output
-            }
-        };
-        assert!(
-            install_succeeded(&String::from_utf8_lossy(&output.stdout)),
-            "the printed Success line is the verdict"
-        );
-
-        let silent = emulator::Head::scripted(LATE_ANSWER)?;
-        let answer = silent
-            .adb()
-            .shell("SERIAL", &["pm"], "", PATIENCE, &mut |_| {});
-        let error = match answer {
-            Ok(_) => panic!("a head unit that never answers must time out"),
-            Err(error) => error,
-        };
-        let _ = error.downcast::<TimedOut>().context("the silent head unit must time out")?;
-        Ok(())
     }
 
     #[test]
@@ -1610,10 +920,9 @@ mod tests {
         assert!(parse_installed_versions("package:com.example.one").is_err());
     }
 
-    /// A head unit that answers ten seconds late. The `ping` it waits on is
-    /// left behind when the timeout kills `cmd.exe`, so it runs outside the
-    /// emulator folder, which it would otherwise keep from being deleted.
-    const LATE_ANSWER: &str = "cd /d %SystemRoot%\nping -n 10 127.0.0.1 >nul";
+    // A bounded local delay. Unlike a loopback ping, it needs no network access.
+    const LATE_ANSWER: &str = r#"cd /d "%SystemRoot%"
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "Start-Sleep -Seconds 2""#;
 
     /// Every timeout in this file exists for one situation: a head unit that
     /// has stopped answering. Measured against a head unit that answers late,
@@ -1684,7 +993,6 @@ mod tests {
         assert_eq!(describe_timeout(Duration::from_millis(1_500)), "1500 ms");
     }
 
-
     #[test]
     fn short_passwords_are_masked_only_as_whole_words() {
         assert_eq!(
@@ -1704,23 +1012,9 @@ mod tests {
     }
 
     #[test]
-    fn an_error_line_without_a_reason_still_explains_itself() {
-        // `Error:` with nothing after it still names the answer as a
-        // rejection; the empty reason is replaced, not reported as text.
-        assert_eq!(
-            parse_failure("Failure\nError:  ").as_deref(),
-            Some("the head unit reported a failure")
-        );
-        // The failure token of the answer is the reason when there is one.
-        assert_eq!(
-            parse_failure("Failure [INSTALL_FAILED_INTERNAL_ERROR]\nError:").as_deref(),
-            Some("INSTALL_FAILED_INTERNAL_ERROR")
-        );
-    }
-
-    #[test]
     fn opening_settings_after_a_reboot_enters_the_password_first() -> Result<()> {
         let head = emulator::Head::fresh()?;
+        head.require_password()?;
         head.adb()
             .open_settings("EMULATOR", "fixture", &mut |_| {})?;
         let calls = head.calls();
@@ -1747,205 +1041,6 @@ mod tests {
         Ok(())
     }
 
-    /// A head unit whose property reads `true` refuses installs, and the
-    /// unlock is what turns it off. The property is read before the script is
-    /// sent — an already unlocked head unit is planted with nothing.
-    #[test]
-    fn an_unlocked_head_unit_is_planted_with_nothing() -> Result<()> {
-        let head = emulator::Head::fresh()?;
-        head.write("state/unlocked", b"")?;
-        let mut log = Vec::new();
-        let state = head
-            .adb()
-            .unlock_installs("EMULATOR", "fixture", &mut |entry| log.push(entry))?;
-        assert_eq!(state, UnlockState::Ready, "{state}");
-        assert!(
-            !head.calls().contains(&format!("sh {}", unlock::SCRIPT)),
-            "{}",
-            head.calls()
-        );
-        Ok(())
-    }
-
-    /// The unlock runs one script and then reads the property back with its own
-    /// command: a script that died halfway must not be believed.
-    #[test]
-    fn the_unlock_uploads_its_script_and_reads_the_property_back() -> Result<()> {
-        let head = emulator::Head::fresh()?;
-        let mut log = Vec::new();
-        let state = head
-            .adb()
-            .unlock_installs("EMULATOR", "fixture", &mut |entry| log.push(entry))?;
-        assert_eq!(state, UnlockState::Unlocked, "{state}");
-        let calls = head.calls();
-        let push = calls.find("push ").context(calls.clone())?;
-        let run = calls
-            .find(&format!("sh {}", unlock::SCRIPT))
-            .context(calls.clone())?;
-        let read = calls
-            .rfind(&format!("getprop {}", unlock::PROPERTY))
-            .context(calls.clone())?;
-        assert!(push < run && run < read, "{calls}");
-        // The script is a delivery vehicle: once the verdict is in it is
-        // removed from the head unit, after the read-back that proves it.
-        let removed = calls
-            .find(&format!("rm -f {}", unlock::SCRIPT))
-            .context(calls.clone())?;
-        assert!(run < removed, "the script outlives its run: {calls}");
-        // The answer of the script is a cross-check, not the evidence.
-        assert!(
-            log.iter().any(|line| line.contains("prop=false")),
-            "{log:?}"
-        );
-        Ok(())
-    }
-
-    /// A property that will not change has to say so: `Blocked` carries what
-    /// the head unit answered, because "it did not work" is the sentence that
-    /// sends an operator looking for a reason by hand.
-    #[test]
-    fn a_property_that_refuses_is_reported_with_what_the_head_unit_said() -> Result<()> {
-        // A head unit whose shell answers everything: the property never moves,
-        // and the script says why.
-        let head = emulator::Head::scripted(
-            r#"if "%~4"=="id" (
-  echo uid=2000^(shell^) gid=2000^(shell^)
-  exit /b 0
-)
-if "%~4"=="getprop" (
-  echo true
-  exit /b 0
-)
-if "%~4"=="settings" (
-  echo a-payload
-  exit /b 0
-)
-echo setprop: Permission denied
-exit /b 0
-"#,
-        )?;
-        let mut log = Vec::new();
-        let state = head
-            .adb()
-            .unlock_installs("EMULATOR", "fixture", &mut |entry| log.push(entry))?;
-        let UnlockState::Blocked(reason) = state else {
-            panic!("a refusal must be reported as one, got {state:?}");
-        };
-        assert!(reason.contains("Permission denied"), "{reason}");
-        Ok(())
-    }
-
-    /// When the script itself reports that the system shell never answered,
-    /// the blocked unlock names it: the reason in the log is the script's own
-    /// note, not a bare "it did not work".
-    #[test]
-    fn a_blocked_unlock_carries_the_scripts_own_reason() -> Result<()> {
-        let head = emulator::Head::scripted(
-            r#"if "%~4"=="id" (
-  echo uid=2000^(shell^)
-  exit /b 0
-)
-if "%~4"=="getprop" (
-  echo true
-  exit /b 0
-)
-if "%~4"=="settings" (
-  echo null
-  exit /b 0
-)
-if "%~4"=="sh" (
-  echo note=the system shell on port 4321 failed to switch the property
-  echo prop=true
-  echo setting=null
-  exit /b 0
-)
-exit /b 0
-"#, 
-        )?;
-        let mut log = Vec::new();
-        let state = head
-            .adb()
-            .unlock_installs("EMULATOR", "fixture", &mut |entry| log.push(entry))?;
-        let UnlockState::Blocked(reason) = state else {
-            panic!("a silent listener must be reported as one, got {state:?}");
-        };
-        assert!(
-            reason.contains("failed to switch the property"),
-            "{reason}"
-        );
-        Ok(())
-    }
-
-    /// A script that outlives its wait is decided by the read-back, not by
-    /// the timeout: the head unit switched the property before the shell went
-    /// quiet, so the unlock counts even though the script never exited.
-    #[test]
-    fn an_unlock_script_that_outlives_its_wait_is_decided_by_the_read_back() -> Result<()> {
-        // The property reads on until the script raises the flag, then off; the
-        // script prints its verdict and hangs past the unlock wait.
-        let head = emulator::Head::scripted(
-            r#"if "%~1"=="devices" goto :devices
-if "%~3"=="push" exit /b 0
-if "%~4"=="id" goto :id
-if "%~4"=="getprop" goto :getprop
-if "%~4"=="settings" goto :settings
-if "%~4"=="sh" goto :sh
-exit /b 0
-
-:devices
-echo List of devices attached
-echo EMULATOR device
-exit /b 0
-
-:id
-echo uid=2000^(shell^)
-exit /b 0
-
-:getprop
-if exist "unlocked.flag" (
-  echo false
-) else (
-  echo true
-)
-exit /b 0
-
-:settings
-echo null
-exit /b 0
-
-:sh
-echo prop=false
-echo setting=null
-type nul >"unlocked.flag"
-ping -n 92 127.0.0.1 >nul
-exit /b 0
-"#, 
-        )?;
-        let mut log = Vec::new();
-        let state = head
-            .adb()
-            .unlock_installs("EMULATOR", "fixture", &mut |entry| log.push(entry))?;
-        assert_eq!(state, UnlockState::Unlocked, "{state:?}");
-        assert!(
-            log.iter()
-                .any(|line| line.contains("outlived its wait")),
-            "the timeout is reported, not swallowed: {log:?}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn a_property_is_read_as_a_boolean_or_not_at_all() {
-        assert_eq!(parse_property("true\n"), Some(true));
-        assert_eq!(parse_property("false\n"), Some(false));
-        assert_eq!(parse_property("  false  \n"), Some(false));
-        // A head unit that answers with neither has not said the property is on.
-        assert_eq!(parse_property(""), None);
-        assert_eq!(parse_property("error: no property\n"), None);
-    }
-
-    /// `logcat` answers with whatever the head unit feels like saying. More
-    /// than the limit is refused rather than appended to the log without end.
     #[test]
     fn an_answer_beyond_the_read_limit_is_refused() -> Result<()> {
         let head = emulator::Head::scripted("type flood.txt")?;

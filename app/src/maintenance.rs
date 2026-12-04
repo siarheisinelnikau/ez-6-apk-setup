@@ -41,26 +41,15 @@ impl StepKind {
         )
     }
 
-    /// Steps a live installation performs by itself: the environment check,
-    /// the unlock, the transfer, and the installation. The head unit
-    /// restart, the reconnection, and the approval check belong to the
-    /// firmware installer API and are never run live.
     pub fn is_install_stage(self) -> bool {
-        matches!(
-            self,
-            Self::InstallerCheck | Self::InstallerPrepare | Self::Transfer | Self::Install
-        )
+        matches!(self, Self::InstallerCheck | Self::Install)
     }
 
-    /// The two steps that rewrite the firmware's own payload and bounce the
-    /// head unit: the one that plants the unlock script through
-    /// `hidden_api_blacklist_exemptions`, and the one that restarts the
-    /// framework to apply the property. They are the stages the MazdaUnlock
-    /// manual carried as `codes/unlock1.txt` and `codes/unlock2.txt`, and
-    /// the only ones whose outcome survives a cancelled install — a payload
-    /// left behind, or a property the framework re-reads at every start.
     pub fn is_risky(self) -> bool {
-        matches!(self, Self::InstallerPrepare | Self::InstallerRestart)
+        matches!(
+            self,
+            Self::InstallerPrepare | Self::InstallerRestart | Self::Install
+        )
     }
 
     /// The label the UI pins on a risky step: the chip on its row in the
@@ -71,27 +60,16 @@ impl StepKind {
         self.is_risky().then_some(("risky", "риск"))
     }
 
-    /// What a live run says this step does. The step table describes the
-    /// firmware installer API that the demo rehearses; a live run drives the
-    /// head unit with `pm install -r -g`, and names the work it can
-    /// actually point at. `None` keeps the step's own wording for both.
+    /// Explain the operations supported by the live ADB workflow.
     pub fn live_purpose(self) -> Option<(&'static str, &'static str)> {
         match self {
             Self::InstallerCheck => Some((
-                "Authorize ADB shell and read the installer property.",
-                "Авторизуем ADB shell и читаем свойство установщика.",
-            )),
-            Self::InstallerPrepare => Some((
-                "Plant the unlock payload and switch the checks off.",
-                "Сажаем payload разблокировки и выключаем проверки.",
-            )),
-            Self::Transfer => Some((
-                "Send the APKs that need installing to the head unit.",
-                "Передаём на ГУ APK, которые нужно установить.",
+                "Read the firmware policy and active Android user.",
+                "Читаем политику прошивки и активного пользователя Android.",
             )),
             Self::Install => Some((
-                "Install each APK with `pm install -r -g`.",
-                "Ставим каждый APK командой `pm install -r -g`.",
+                "Install or replace the selected apps on the head unit. Confirm below to begin.",
+                "Установка или обновление приложений на ГУ. Для начала подтвердите действие.",
             )),
             Self::Summary => Some((
                 "Review matches, missing apps, other versions\nand packages that could not be verified.",
@@ -101,28 +79,27 @@ impl StepKind {
         }
     }
 
-    /// What a live run reports for an outcome the step table only words for
-    /// the firmware installer API: the checks it switched off, not the API it
-    /// could not reach.
     pub fn live_outcome(self, outcome: Outcome) -> Option<(&'static str, &'static str)> {
         match (self, outcome) {
-            (Self::InstallerPrepare, Outcome::Success) => Some((
-                "The installer checks are off.",
-                "Проверки установщика выключены.",
+            (Self::InstallerCheck, Outcome::Success) => Some((
+                "The firmware permits installation through the authorized ADB connection.",
+                "Прошивка разрешает установку через авторизованное подключение ADB.",
             )),
-            (Self::InstallerCheck, Outcome::AlreadyPresent) => Some((
-                "The installer is already unlocked.",
-                "Установщик уже разблокирован.",
+            (Self::InstallerCheck, Outcome::Failure) => Some((
+                "Installation stopped. Check the command log for the firmware or connection status.",
+                "Установка остановлена. Статус прошивки или подключения указан в журнале.",
             )),
-            // Nothing approves the files in a live run; the version check
-            // decided which ones need installing.
-            (Self::Transfer, Outcome::Pending) => Some((
-                "Waiting to transfer the APKs that need installing.",
-                "Готовим к передаче APK, которые нужно установить.",
+            (Self::Install, Outcome::Pending) => Some((
+                "Changes apps on the connected head unit.",
+                "Изменяет приложения на подключённом ГУ.",
+            )),
+            (Self::Install, Outcome::Failure) => Some((
+                "Installation unconfirmed. Recheck installed apps before retrying.",
+                "Установка не подтверждена. Перед повтором сверьте приложения.",
             )),
             (Self::Install, Outcome::Success) => Some((
-                "The head unit reported Success. Verify the versions in the next step.",
-                "ГУ сообщил Success. Сверьте версии на следующем этапе.",
+                "Installation finished. The selected versions are checked separately.",
+                "Установка завершена. Выбранные версии сверяются отдельно.",
             )),
             _ => None,
         }
@@ -137,9 +114,11 @@ pub const ADB_READY: usize = 4;
 pub const APK_READ: usize = 5;
 pub const INVENTORY: usize = 6;
 pub const INSTALLER_CHECK: usize = 7;
+#[cfg(test)]
 pub const INSTALLER_PREPARE: usize = 8;
 pub const RECONNECT: usize = 10;
 pub const ADMISSION: usize = 12;
+#[cfg(test)]
 pub const TRANSFER: usize = 13;
 pub const INSTALL: usize = 14;
 pub const APP_CHECK: usize = 15;
@@ -207,7 +186,7 @@ pub const STEPS: [Step; 17] = [
     },
     Step {
         kind: StepKind::InstallerCheck,
-        name: ("Check the installer API", "Готовность API установки"),
+        name: ("Check the installer", "Проверка установщика"),
         purpose: ("Check whether the supported install service\nis already responding on the head unit.", "Проверяем, отвечает ли штатный\nсервис установки на ГУ."),
         pending: ("Waiting for the installer status.", "Ждём статус установщика."),
         success: ("The installer needs preparation.", "Установщик нужно подготовить."),
@@ -553,23 +532,6 @@ impl Progress {
                 }
                 self.index = SUMMARY;
             }
-            // Live: the installer is already unlocked, so both risky stages
-            // are skipped — the property needs no planting, and the restart
-            // belongs to the firmware installer API a live run never
-            // performs. The demo models a responding firmware installer API
-            // and jumps straight to the approval check.
-            Outcome::AlreadyPresent if self.live && self.index == INSTALLER_CHECK => {
-                self.outcomes[INSTALLER_PREPARE] = Outcome::Skipped;
-                self.index = INSTALLER_PREPARE + 1;
-                self.advance_past_firmware_steps();
-            }
-            // Live: the unlock stage found the property already false and
-            // planted nothing — the same outcome as the check above, from
-            // the stage of its own.
-            Outcome::AlreadyPresent if self.live && self.index == INSTALLER_PREPARE => {
-                self.index += 1;
-                self.advance_past_firmware_steps();
-            }
             Outcome::AlreadyPresent => {
                 self.outcomes[INSTALLER_CHECK + 1..ADMISSION].fill(Outcome::Skipped);
                 self.index = ADMISSION;
@@ -626,10 +588,10 @@ mod tests {
         assert_eq!(progress.next(), None);
     }
 
-    /// The red rows: exactly the two stages that plant the unlock payload
-    /// and restart the framework, and no others.
+    /// Installation changes the head unit. The demo also marks its simulated
+    /// preparation and restart as risky.
     #[test]
-    fn the_unlock_steps_are_the_marked_risky_ones() {
+    fn steps_that_would_change_the_head_unit_are_marked_risky() {
         let risky: Vec<StepKind> = STEPS
             .iter()
             .map(|step| step.kind)
@@ -637,7 +599,11 @@ mod tests {
             .collect();
         assert_eq!(
             risky,
-            vec![StepKind::InstallerPrepare, StepKind::InstallerRestart]
+            vec![
+                StepKind::InstallerPrepare,
+                StepKind::InstallerRestart,
+                StepKind::Install
+            ]
         );
     }
 
@@ -689,19 +655,22 @@ mod tests {
         assert_eq!(progress.current(), Some(USB_DEVICE));
     }
 
-    /// In a live run only the prepare half of the risky pair is on screen:
-    /// the restart belongs to the firmware installer API and a live run
-    /// never performs it, so it is not listed as a red row that can only
-    /// ever read "Unavailable".
     #[test]
-    fn a_live_run_lists_the_risky_prepare_stage_only() {
+    fn a_live_run_lists_install_as_the_only_risky_stage() {
         let restart = STEPS
             .iter()
             .position(|step| step.kind == StepKind::InstallerRestart)
             .expect("the workflow carries the restart step");
 
         let live = Progress::live();
-        assert!(live.shown().contains(&INSTALLER_PREPARE));
+        assert!(!live.shown().contains(&INSTALLER_PREPARE));
+        assert_eq!(
+            live.shown()
+                .into_iter()
+                .filter(|&step| STEPS[step].kind.is_risky())
+                .collect::<Vec<_>>(),
+            vec![INSTALL]
+        );
         assert!(!live.shown().contains(&restart));
         assert_eq!(live.status(restart), Outcome::Unavailable);
 
@@ -824,21 +793,21 @@ mod tests {
         assert!(progress.mark(Outcome::AlreadyPresent));
         assert!(progress.advance());
         assert_eq!(progress.current(), Some(SUMMARY));
-        assert_eq!(progress.shown().len(), STEPS.len() - 4);
-        assert_eq!(progress.number(SUMMARY), STEPS.len() - 4);
+        assert_eq!(progress.shown().len(), STEPS.len() - 6);
+        assert_eq!(progress.number(SUMMARY), STEPS.len() - 6);
         assert_eq!(progress.status(RECONNECT), Outcome::Unavailable);
-        assert_eq!(progress.status(TRANSFER), Outcome::Skipped);
+        assert_eq!(progress.status(TRANSFER), Outcome::Unavailable);
     }
 
     /// The neighbours a step names are the ones listed beside it.
     #[test]
     fn the_neighbours_of_a_live_step_are_shown_steps() {
-        let progress = walk_live_to(INSTALLER_PREPARE);
+        let progress = walk_live_to(INSTALLER_CHECK);
+        assert_eq!(progress.previous(), Some(INVENTORY));
+        assert_eq!(progress.next(), Some(INSTALL));
+        let progress = walk_live_to(INSTALL);
         assert_eq!(progress.previous(), Some(INSTALLER_CHECK));
-        assert_eq!(progress.next(), Some(TRANSFER));
-        let progress = walk_live_to(TRANSFER);
-        assert_eq!(progress.previous(), Some(INSTALLER_PREPARE));
-        assert_eq!(progress.number(TRANSFER), INSTALLER_PREPARE + 2);
+        assert_eq!(progress.number(INSTALL), INSTALLER_CHECK + 2);
         // The demo lists every step, so its neighbours are adjacent.
         let demo = Progress::default();
         assert_eq!(demo.previous(), None);
@@ -887,9 +856,6 @@ mod tests {
         assert!(progress.mark(Outcome::Success));
         assert!(progress.advance());
 
-        // The property still reads true, so the unlock stage runs and the
-        // restart, reconnection, verification, and approval stages are
-        // stepped over.
         let mut ran = Vec::new();
         while progress.current() != Some(APP_CHECK) {
             let step = progress.current().unwrap();
@@ -903,52 +869,25 @@ mod tests {
             assert!(progress.mark(Outcome::Success));
             assert!(progress.advance());
         }
-        assert_eq!(
-            ran,
-            [
-                StepKind::InstallerCheck,
-                StepKind::InstallerPrepare,
-                StepKind::Transfer,
-                StepKind::Install,
-            ]
-        );
+        assert_eq!(ran, [StepKind::InstallerCheck, StepKind::Install]);
 
         assert!(progress.mark(Outcome::Success));
         assert!(progress.advance());
         assert!(progress.mark(Outcome::Success));
         assert!(progress.advance());
         assert_eq!(progress.current(), None);
-        // The four firmware stages were stepped over as not needed, so the
+        // The six demo-only stages were stepped over as not needed, so the
         // run finishes with every stage accounted for.
         assert_eq!(progress.shown_completed(), progress.shown().len());
-        // The four firmware stages a live run never performs are not listed.
-        assert_eq!(progress.shown().len(), STEPS.len() - 4);
+        // The six demo-only stages a live run never performs are not listed.
+        assert_eq!(progress.shown().len(), STEPS.len() - 6);
         assert_eq!(progress.fraction(), 1.);
-    }
-
-    /// An unlocked head unit skips only the unlock stage: the property
-    /// already reads false, so there is nothing to plant, and the transfer
-    /// and the installation are still ahead of the run.
-    #[test]
-    fn an_unlocked_installer_skips_only_the_unlock_stage() {
-        let mut progress = Progress::live();
-        while progress.current() != Some(INSTALLER_CHECK) {
-            if progress.outcome() == Outcome::Pending {
-                assert!(progress.mark(Outcome::Success));
-            }
-            assert!(progress.advance());
-        }
-        assert!(progress.mark(Outcome::AlreadyPresent));
-        assert!(progress.advance());
-        assert_eq!(progress.current(), Some(TRANSFER));
-        assert_eq!(progress.status(INSTALLER_PREPARE), Outcome::Skipped);
-        assert_eq!(progress.status(TRANSFER), Outcome::Pending);
     }
 
     #[test]
     fn a_live_retry_keeps_the_firmware_stages_unavailable() {
         let mut progress = Progress::live();
-        while progress.current() != Some(TRANSFER) {
+        while progress.current() != Some(INSTALL) {
             if progress.outcome() == Outcome::Pending {
                 assert!(progress.mark(Outcome::Success));
             }
