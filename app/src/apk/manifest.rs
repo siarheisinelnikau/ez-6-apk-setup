@@ -1,5 +1,5 @@
-//! The binary `AndroidManifest.xml` inside an APK, read for the two values
-//! the workflow needs: the package name and the version code.
+//! The binary `AndroidManifest.xml` inside an APK. Reads the package identity
+//! and checks that the file can be considered for standalone installation.
 
 use super::Metadata;
 use anyhow::{bail, ensure, Context, Result};
@@ -10,6 +10,7 @@ const STRING_POOL: u16 = 0x0001;
 const START_ELEMENT: u16 = 0x0102;
 const NO_STRING: u32 = u32::MAX;
 const ANDROID_NS: &str = "http://schemas.android.com/apk/res/android";
+const SPLITS_REQUIRED: &str = "This APK declares required splits. Select a complete standalone APK";
 
 pub(super) fn read(bytes: &[u8]) -> Result<Metadata> {
     let xml = Chunk::read(bytes)?;
@@ -150,16 +151,18 @@ fn read_manifest(element: &[u8], pool: &StringPool<'_>) -> Result<Metadata> {
     for attribute in attributes.chunks_exact(size) {
         let namespace = u32_at(attribute, 0)?;
         let name = pool.string(u32_at(attribute, 4)?)?;
-        if name == "package" && namespace == NO_STRING {
-            package = attribute_string(attribute, pool)?;
+        if namespace == NO_STRING {
+            match name.as_str() {
+                "package" => package = attribute_string(attribute, pool)?,
+                "split" => ensure!(
+                    attribute_string(attribute, pool)?.as_deref() == Some(""),
+                    "This file is a split APK. Select a complete standalone APK"
+                ),
+                _ => {}
+            }
             continue;
         }
-        if !matches!(
-            name.as_str(),
-            "versionName" | "versionCode" | "versionCodeMajor"
-        ) || namespace == NO_STRING
-            || pool.string(namespace)? != ANDROID_NS
-        {
+        if pool.string(namespace)? != ANDROID_NS {
             continue;
         }
         match name.as_str() {
@@ -168,7 +171,16 @@ fn read_manifest(element: &[u8], pool: &StringPool<'_>) -> Result<Metadata> {
             }
             "versionCode" => version_code = attribute_number(attribute, pool)?,
             "versionCodeMajor" => version_major = attribute_number(attribute, pool)?,
-            _ => unreachable!(),
+            "isSplitRequired" => ensure!(
+                (0x10..=0x1f).contains(&attribute[15]) && u32_at(attribute, 16)? == 0,
+                SPLITS_REQUIRED
+            ),
+            "requiredSplitTypes" => ensure!(
+                attribute_string(attribute, pool)?.as_deref() == Some(""),
+                SPLITS_REQUIRED
+            ),
+            "sharedUserId" => bail!("APKs declaring a shared Android user ID are unsupported"),
+            _ => {}
         }
     }
     let package = package

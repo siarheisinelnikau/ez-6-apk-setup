@@ -455,6 +455,24 @@ fn wait_for_step(app: &mut App, step: usize, outcome: Outcome) -> Result<()> {
     Ok(())
 }
 
+fn wait_for_install_confirmation(app: &mut App) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while app.maintenance.install.is_some() {
+        let event = app
+            .events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
+        app.apply(event);
+    }
+    assert_eq!(
+        app.maintenance.steps().current(),
+        Some(INSTALL),
+        "{}",
+        app.logs.join("\n")
+    );
+    assert_eq!(app.maintenance.steps().outcome(), Outcome::Pending);
+    Ok(())
+}
+
 #[test]
 fn live_install_waits_for_confirmation_then_streams_and_verifies() -> Result<()> {
     let head = adb::emulator::Head::fresh()?;
@@ -463,14 +481,7 @@ fn live_install_waits_for_confirmation_then_streams_and_verifies() -> Result<()>
     wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
     app.perform(Action::ProgressNext);
     assert_eq!(app.maintenance.steps().current(), Some(INSTALLER_CHECK));
-    let deadline = Instant::now() + Duration::from_secs(8);
-    while app.maintenance.install.is_some() {
-        let event = app
-            .events
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
-        app.apply(event);
-    }
-    assert_eq!(app.maintenance.steps().current(), Some(INSTALL));
+    wait_for_install_confirmation(&mut app)?;
     assert_eq!(app.maintenance.steps().status(INSTALL), Outcome::Pending);
     assert!(!head.calls().contains(" install "), "{}", head.calls());
     assert!(app.maintenance.install.is_none());
@@ -694,14 +705,7 @@ fn denied_policy_after_consent_stops_before_streaming() -> Result<()> {
     app.perform(Action::OpenProgress);
     wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
     app.perform(Action::ProgressNext);
-    let deadline = Instant::now() + Duration::from_secs(8);
-    while app.maintenance.install.is_some() {
-        let event = app
-            .events
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
-        app.apply(event);
-    }
-    assert_eq!(app.maintenance.steps().current(), Some(INSTALL));
+    wait_for_install_confirmation(&mut app)?;
     head.write("state/policy", b"true\r\n")?;
     app.perform(Action::InstallApks);
     wait_for_step(&mut app, INSTALL, Outcome::Failure)?;
@@ -715,51 +719,45 @@ fn denied_policy_after_consent_stops_before_streaming() -> Result<()> {
 }
 
 #[test]
-fn retry_after_a_lost_install_answer_streams_only_the_missing_apk() -> Result<()> {
+fn retry_after_a_lost_install_answer_requires_fresh_inventory_and_consent() -> Result<()> {
     let head = adb::emulator::Head::fresh()?;
-    let first = selected_apk(&head)?;
+    let mut app = live_app(&head, INVENTORY)?;
     let second_path = head.write(
         "second.apk",
         &crate::apk::tests::sample_apk_for("com.example.second"),
     )?;
     let second = crate::apk::Apk::from_path(second_path);
     head.track_apk(&second.path, "com.example.second", 123)?;
-    let work = [install_file(&first), install_file(&second)];
-    head.write("state/install-lose-ack", b"")?;
-    let cancel = AtomicBool::new(false);
+    app.apks.push(second);
 
-    let error = install_stage(
-        &head.adb(),
-        "EMULATOR",
-        1,
-        INSTALL,
-        &work,
-        &cancel,
-        &mut |_| {},
-    )
-    .unwrap_err();
-    assert!(format!("{error:#}").contains("Recheck installed apps"));
+    app.perform(Action::OpenProgress);
+    wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
+    app.perform(Action::ProgressNext);
+    wait_for_install_confirmation(&mut app)?;
+    head.write("state/install-lose-ack", b"")?;
+    app.perform(Action::InstallApks);
+    assert!(app.maintenance.package_report.is_none());
+    wait_for_step(&mut app, INSTALL, Outcome::Failure)?;
+
+    assert!(app.maintenance.package_report.is_none());
     assert_eq!(head.read("installed/com.example.sample.apk").trim(), "123");
     assert!(head.read("installed/com.example.second.apk").is_empty());
     assert_eq!(head.calls().matches(" install ").count(), 1);
-    let mut log = Vec::new();
-    assert_eq!(
-        install_stage(
-            &head.adb(),
-            "EMULATOR",
-            1,
-            INSTALL,
-            &work,
-            &cancel,
-            &mut |line| log.push(line)
-        )?,
-        InstallStageOutcome::Complete
-    );
-    assert!(log
-        .iter()
-        .any(|line| line.contains("com.example.sample version 123 is already present")));
+    app.perform(Action::ProgressRetry);
+    wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
+    let report = app.maintenance.package_report.as_ref().unwrap();
+    assert_eq!((report.matched, report.missing), (1, 1));
+    app.perform(Action::ProgressNext);
+    wait_for_install_confirmation(&mut app)?;
+    app.perform(Action::CheckProgressAdb);
+    assert!(app.maintenance.install.is_none());
+    assert_eq!(head.calls().matches(" install ").count(), 1);
+
+    app.perform(Action::InstallApks);
+    wait_for_step(&mut app, APP_CHECK, Outcome::Success)?;
     assert_eq!(head.read("installed/com.example.second.apk").trim(), "123");
     assert_eq!(head.calls().matches(" install ").count(), 2);
+    assert!(app.maintenance.package_report.as_ref().unwrap().all_match());
     Ok(())
 }
 

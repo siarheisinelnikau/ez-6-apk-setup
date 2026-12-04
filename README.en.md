@@ -39,10 +39,10 @@ Run the standalone EXE. It includes `adb.exe`, `AdbWinApi.dll`, and `AdbWinUsbAp
 
 - The installation workflow currently accepts the USB identity `j90a / MZ680`. An unrecognized identity stops the workflow.
 - Firmware must permit installation through ADB, and Android user 0 must be active. A denied or unreadable policy stops the next APK before it is sent. If policy changes mid-batch, earlier installs may remain.
-- Each selected file must be a complete APK from a trusted source. Split APK sets and XAPK files are outside this workflow.
+- Each selected file must be a complete APK from a trusted source. Split APK sets, XAPK files and APKs that declare a shared Android UID are outside this workflow.
 - Installation uses standard streamed ADB with replacement and explicit Android user 0. **Keep `-g` enabled by default for confirmed installs.** This project intentionally requests all eligible runtime permissions at install time. Android decides which permissions can be granted. A version match confirms the package version.
 - System packages are excluded. Android can share the installed app code across user profiles, even when the install command targets user 0.
-- A timeout or unreadable result can leave an installation unconfirmed. Recheck installed apps before retrying. Matching versions are skipped, and downgrades stop at the comparison.
+- A timeout or unreadable result can leave an installation unconfirmed. Recheck installed apps before retrying. Matching versions are skipped without reinstalling or refreshing permissions. The comparison stops downgrades.
 - The approach was compared against the local MazdaUnlock binary and exercised with a scripted head unit. Streaming support and actual permission grants on physical Mazda firmware still require verification.
 
 ### Uninstalling apps

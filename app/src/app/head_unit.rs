@@ -347,6 +347,11 @@ impl App {
         let pending = PackageRequest::new(request, step);
         let cancelled = Arc::clone(&pending.cancelled);
         self.maintenance.install = Some(pending);
+        if step == INSTALL {
+            // The approved batch may change the head unit as soon as the worker
+            // starts. Expose versions again only after a new inventory.
+            self.maintenance.package_report = None;
+        }
         self.mark_dirty();
         // The result is always reported, a panic included: the running adb
         // command has to finish before the next stage may start, and the

@@ -209,20 +209,20 @@ impl InstallSnapshot {
             size: 0,
         };
         let mut copy = OpenOptions::new()
-            .read(true)
             .write(true)
             .create_new(true)
             .share_mode(0)
             .open(&snapshot.path)
             .context("Create the local APK snapshot")?;
         snapshot.size = std::io::copy(&mut source, &mut copy).context("Copy the selected APK")?;
-        copy.rewind()?;
+        drop(copy);
+        // Verify the exact file protected from writes and replacements while ADB reads it.
+        let mut locked = locked_apk(&snapshot.path)?;
         ensure!(
-            &apk_digest(&mut copy)? == digest,
+            &apk_digest(&mut locked)? == digest,
             "The selected APK has changed. Select it again before installing"
         );
-        drop(copy);
-        snapshot.locked = Some(locked_apk(&snapshot.path)?);
+        snapshot.locked = Some(locked);
         Ok(snapshot)
     }
 
@@ -359,6 +359,32 @@ pub(crate) mod tests {
         assert_eq!(metadata.package, "com.example.sample");
         assert_eq!(metadata.version().as_deref(), Some("1.2.3"));
         assert_eq!(metadata.version_code, Some(123));
+    }
+
+    #[test]
+    fn a_verified_snapshot_can_be_read_but_stays_locked_against_writes() -> Result<()> {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let source =
+            std::env::temp_dir().join(format!("ez6-apk-{}-{stamp}.apk", std::process::id()));
+        let bytes = sample_apk();
+        fs::write(&source, &bytes)?;
+        let digest = Sha256::digest(&bytes).into();
+        let mismatched = InstallSnapshot::new(&source, &[0; 32]);
+        let verified = InstallSnapshot::new(&source, &digest);
+        fs::remove_file(source)?;
+
+        let error = mismatched
+            .err()
+            .context("Accepted a mismatched APK digest")?;
+        assert!(error.to_string().contains("APK has changed"));
+        let verified = verified?;
+        let path = verified.path().to_owned();
+        assert_eq!(verified.size, bytes.len() as u64);
+        assert_eq!(fs::read(&path)?, bytes);
+        assert!(OpenOptions::new().write(true).open(&path).is_err());
+        drop(verified);
+        assert!(!path.exists());
+        Ok(())
     }
 
     #[test]
@@ -525,6 +551,65 @@ pub(crate) mod tests {
             &[(u32::MAX, 1, 0x03, 2), (NS, 5, 0x01, 0x7f0a_0001)],
         );
         assert_eq!(manifest::read(&as_reference).unwrap().version_code, None);
+    }
+
+    #[test]
+    fn declarations_that_require_splits_or_share_a_user_id_block_installation() -> Result<()> {
+        let mut strings = MANIFEST_STRINGS.to_vec();
+        strings.extend([
+            "split",
+            "config.arm64_v8a",
+            "isSplitRequired",
+            "requiredSplitTypes",
+            "abi",
+            "sharedUserId",
+            "com.example.shared",
+        ]);
+        for (restriction, expected) in [
+            ((u32::MAX, 9, 0x03, 10), "split APK"),
+            ((NS, 11, 0x12, u32::MAX), "required splits"),
+            ((NS, 11, 0x01, 0x7f0a_0001), "required splits"),
+            ((NS, 12, 0x03, 13), "required splits"),
+            ((NS, 14, 0x03, 15), "shared Android user ID"),
+        ] {
+            let bytes = manifest_with(
+                string_pool(&strings, false),
+                &[],
+                &[(u32::MAX, 1, 0x03, 2), (NS, 5, 0x10, 123), restriction],
+            );
+            let error = manifest::read(&bytes)
+                .err()
+                .context("Accepted an unsupported APK manifest")?;
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn optional_split_attributes_preserve_standalone_apks() -> Result<()> {
+        let mut strings = MANIFEST_STRINGS.to_vec();
+        strings.extend([
+            "split",
+            "",
+            "isSplitRequired",
+            "requiredSplitTypes",
+            "splitTypes",
+            "abi",
+        ]);
+        let bytes = manifest_with(
+            string_pool(&strings, false),
+            &[],
+            &[
+                (u32::MAX, 1, 0x03, 2),
+                (NS, 5, 0x10, 123),
+                (u32::MAX, 9, 0x03, 10),
+                (NS, 11, 0x12, 0),
+                (NS, 12, 0x03, 10),
+                (NS, 13, 0x03, 14),
+            ],
+        );
+        assert_eq!(manifest::read(&bytes)?.version_code, Some(123));
+        Ok(())
     }
 
     /// Any byte of the manifest may be damaged; the reader answers with an
