@@ -4,14 +4,19 @@ use super::{Adb, SHELL_TIMEOUT};
 use crate::apk::valid_package_name;
 use anyhow::{ensure, Context, Result};
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 impl Adb {
     pub(crate) fn require_packages_outside_other_profiles(
         &self,
         transport: u64,
         packages: &[&str],
+        cancelled: &AtomicBool,
         log: &mut impl FnMut(String),
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        if cancelled.load(Ordering::Acquire) {
+            return Ok(false);
+        }
         ensure!(
             packages.iter().all(|package| valid_package_name(package)),
             "Invalid selected Android package name"
@@ -24,20 +29,24 @@ impl Adb {
         for id in parse_user_ids(&users)?.into_iter().filter(|&id| id != 0) {
             let user = id.to_string();
             for package in packages {
+                if cancelled.load(Ordering::Acquire) {
+                    return Ok(false);
+                }
                 let output = self
                     .profile_query(
                         target,
-                        &["pm", "list", "packages", "--user", &user, package],
+                        // Include hidden installed packages and retained records.
+                        &["pm", "list", "packages", "-u", "--user", &user, package],
                         log,
                     )
                     .with_context(|| format!("Check {package} in Android user {id}"))?;
                 ensure!(
                     !contains_package(&output, package)?,
-                    "{package} is installed in Android user {id}. Updating its shared code would affect that profile"
+                    "{package} is known in Android user {id}. Android may share its code or permissions with that profile"
                 );
             }
         }
-        Ok(())
+        Ok(!cancelled.load(Ordering::Acquire))
     }
 
     fn profile_query(

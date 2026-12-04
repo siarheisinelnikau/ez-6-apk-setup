@@ -54,7 +54,9 @@ pub(super) fn install_stage(
                 return Ok(Complete);
             }
             let packages: Vec<_> = candidates.iter().map(|apk| apk.package.as_str()).collect();
-            adb.require_packages_outside_other_profiles(transport, &packages, log)?;
+            if !adb.require_packages_outside_other_profiles(transport, &packages, cancelled, log)? {
+                return Ok(Cancelled);
+            }
 
             let mut files = Vec::new();
             for apk in candidates {
@@ -77,7 +79,14 @@ pub(super) fn install_stage(
                 )? {
                     continue;
                 }
-                adb.require_packages_outside_other_profiles(transport, &[&apk.package], log)?;
+                if !adb.require_packages_outside_other_profiles(
+                    transport,
+                    &[&apk.package],
+                    cancelled,
+                    log,
+                )? {
+                    return Ok(Cancelled);
+                }
                 adb.install_ready(transport, log)?;
                 require_approved_transport(adb, serial, transport, log)?;
                 log(format!(
@@ -87,8 +96,21 @@ pub(super) fn install_stage(
                 if cancelled.load(Ordering::Relaxed) {
                     return Ok(Cancelled);
                 }
-                adb.install_apk(serial, &apk.package, snapshot.path(), snapshot.size, log)
-                    .with_context(|| format!("Install {}", apk.package))?;
+                let result = adb.install_apk(
+                    serial,
+                    &apk.package,
+                    snapshot.path(),
+                    snapshot.size,
+                    cancelled,
+                    log,
+                );
+                if result
+                    .as_ref()
+                    .is_err_and(|error| error.is::<adb::InstallDispatchCancelled>())
+                {
+                    return Ok(Cancelled);
+                }
+                result.with_context(|| format!("Install {}", apk.package))?;
             }
             Ok(Complete)
         }
@@ -496,7 +518,7 @@ impl App {
         // The request stays active until the running adb command returns, so
         // a second stage can never talk to the head unit in parallel.
         if let Some(request) = self.maintenance.install.as_ref() {
-            if request.cancelled.swap(true, Ordering::Relaxed) {
+            if request.cancelled.swap(true, Ordering::AcqRel) {
                 return;
             }
             self.log_text(

@@ -471,6 +471,10 @@ impl Draw<'_> {
                     "Choose a package approved by the manufacturer.",
                     "Выберите пакет, разрешённый производителем.",
                 )),
+                Outcome::Failure if !demo && step.kind == StepKind::Install => Some(self.t(
+                    "See the command log for the reason.",
+                    "Причина указана в журнале.",
+                )),
                 Outcome::Failure if matches!(step.kind, StepKind::AppCheck | StepKind::Install) => {
                     Some(self.t(
                         "Check package compatibility and the message on the head unit.",

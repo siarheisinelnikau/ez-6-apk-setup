@@ -41,13 +41,13 @@ Run the standalone EXE. It includes `adb.exe`, `AdbWinApi.dll`, and `AdbWinUsbAp
 - Firmware must permit installation through ADB, and Android user 0 must be active. A denied or unreadable policy stops the next APK before it is sent. If policy changes mid-batch, earlier installs may remain.
 - Each selected file must be a complete APK from a trusted source. Split APK sets, XAPK files and APKs that declare a shared Android UID are outside this workflow.
 - Installation uses standard streamed ADB with replacement and explicit Android user 0. **Keep `-g` enabled by default for confirmed installs.** This project intentionally requests all eligible runtime permissions at install time. Android decides which permissions can be granted. A version match confirms the package version.
-- System packages and hidden preloads are excluded. The install command carries the expected package name. Android can share installed app code across profiles. For selected APKs that need installing, the app checks other profiles and stops if the package is present there or a profile check is incomplete.
-- A timeout or unreadable result can leave an installation unconfirmed. Recheck installed apps before retrying. Matching versions are skipped without reinstalling or refreshing permissions. The comparison stops downgrades.
+- System packages and hidden preloads are excluded. The install command carries the expected package name. Android can share installed app code across profiles. For selected APKs that need installing, the app checks other profiles and stops if a profile reports the package or an incomplete result. This check also includes hidden packages and can include retained records according to the Android version.
+- Cancellation stops subsequent APKs and lets an already started install finish. A timeout or unreadable result can leave an installation unconfirmed. Recheck installed apps before retrying. Matching versions are skipped without reinstalling or refreshing permissions. The comparison stops downgrades.
 - The approach was compared against the local MazdaUnlock binary and exercised with a scripted head unit. Streaming support and actual permission grants on physical Mazda firmware still require verification.
 
 ### Uninstalling apps
 
-Installation is blocked by the custom service; uninstalling works the usual way — through `pm uninstall`.
+The **Installed apps** page manages applications already present on the head unit.
 
 1. **Find the exact package name.** The command below lists third-party apps; append `| grep <part of the name>` to search the list.
 

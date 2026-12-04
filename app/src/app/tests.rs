@@ -724,7 +724,7 @@ fn a_system_package_stops_the_entire_batch_before_streaming() -> Result<()> {
 }
 
 #[test]
-fn an_apk_in_another_profile_stops_the_whole_batch() -> Result<()> {
+fn the_batch_stops_for_a_hidden_exact_package_in_any_other_profile() -> Result<()> {
     let head = adb::emulator::Head::fresh()?;
     let first = selected_apk(&head)?;
     let path = head.write(
@@ -732,13 +732,17 @@ fn an_apk_in_another_profile_stops_the_whole_batch() -> Result<()> {
         &crate::apk::tests::sample_apk_for("com.example.second"),
     )?;
     let second = crate::apk::Apk::from_path(path);
+    head.track_apk(&second.path, "com.example.second", 123)?;
     let work = [install_file(&first), install_file(&second)];
+    head.write("state/profiles", b"Users:\r\nUserInfo{0:Owner:c13} running\r\nUserInfo{10:Private name:1030}\r\nUserInfo{11:Other profile:1030}\r\n")?;
     head.write(
-        "state/profiles",
-        b"Users:\r\nUserInfo{0:Owner:c13} running\r\nUserInfo{10:Private name:1030}\r\n",
+        "state/profile-10-com.example.sample",
+        b"package:com.example.sample.extra\r\n",
     )?;
+    head.write("state/profile-10-com.example.second", b"")?;
+    head.write("state/profile-11-com.example.sample", b"")?;
     head.write(
-        "state/profile-10-com.example.second",
+        "state/profile-11-com.example.second",
         b"package:com.example.second\r\n",
     )?;
     let mut log = Vec::new();
@@ -754,11 +758,83 @@ fn an_apk_in_another_profile_stops_the_whole_batch() -> Result<()> {
     .unwrap_err();
     assert!(error
         .to_string()
-        .contains("com.example.second is installed in Android user 10"));
+        .contains("com.example.second is known in Android user 11"));
     assert!(!log.join("\n").contains("Private name"));
     let calls = head.calls();
     assert!(
-        calls.contains("pm list packages --user 10 com.example.second"),
+        calls.contains("pm list packages -u --user 10 com.example.second"),
+        "{calls}"
+    );
+    assert!(
+        calls.contains("pm list packages -u --user 11 com.example.second"),
+        "{calls}"
+    );
+    assert!(!calls.contains(" install "), "{calls}");
+
+    head.write("state/profile-11-com.example.second", b"")?;
+    assert_eq!(
+        install_stage(
+            &head.adb(),
+            "EMULATOR",
+            1,
+            INSTALL,
+            &work,
+            &AtomicBool::new(false),
+            &mut |_| {}
+        )?,
+        InstallStageOutcome::Complete
+    );
+    assert_eq!(
+        head.calls()
+            .matches(" install --streaming -r -g --user 0 ")
+            .count(),
+        2
+    );
+    Ok(())
+}
+
+#[test]
+fn cancellation_during_profile_queries_prevents_the_rest_of_the_batch() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    let first = selected_apk(&head)?;
+    let path = head.write(
+        "other-profile.apk",
+        &crate::apk::tests::sample_apk_for("com.example.second"),
+    )?;
+    let second = crate::apk::Apk::from_path(path);
+    let work = [install_file(&first), install_file(&second)];
+    head.write(
+        "state/profiles",
+        b"Users:\r\nUserInfo{0:Owner:c13} running\r\nUserInfo{10:Other:1030}\r\n",
+    )?;
+    head.write("state/profile-10-com.example.sample", b"")?;
+    let cancelled = AtomicBool::new(false);
+    let mut queries = 0;
+    let outcome = install_stage(
+        &head.adb(),
+        "EMULATOR",
+        1,
+        INSTALL,
+        &work,
+        &cancelled,
+        &mut |line| {
+            if line.contains("Android profile query") {
+                queries += 1;
+                if queries == 2 {
+                    cancelled.store(true, Ordering::Release);
+                }
+            }
+        },
+    )?;
+    assert_eq!(outcome, InstallStageOutcome::Cancelled);
+    assert_eq!(queries, 2);
+    let calls = head.calls();
+    assert!(
+        calls.contains("pm list packages -u --user 10 com.example.sample"),
+        "{calls}"
+    );
+    assert!(
+        !calls.contains("pm list packages -u --user 10 com.example.second"),
         "{calls}"
     );
     assert!(!calls.contains(" install "), "{calls}");
@@ -889,6 +965,128 @@ fn retry_after_a_lost_install_answer_requires_fresh_inventory_and_consent() -> R
 }
 
 #[test]
+fn a_different_usb_serial_at_the_last_check_stops_dispatch() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    let apk = selected_apk(&head)?;
+    let error = install_stage(
+        &head.adb(),
+        "EMULATOR",
+        1,
+        INSTALL,
+        &[install_file(&apk)],
+        &AtomicBool::new(false),
+        &mut |line| {
+            if line == "< [exit 0] false" {
+                head.write("state/usb-serial", b"OTHER\r\n").unwrap();
+            }
+        },
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("only USB device"));
+    let calls = head.calls();
+    assert_eq!(calls.matches("-d get-serialno").count(), 3, "{calls}");
+    assert!(!calls.contains(" install "), "{calls}");
+    Ok(())
+}
+
+#[test]
+fn cancel_at_dispatch_does_not_start_the_adb_install_process() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    let apk = selected_apk(&head)?;
+    let cancelled = AtomicBool::new(false);
+    let outcome = install_stage(
+        &head.adb(),
+        "EMULATOR",
+        1,
+        INSTALL,
+        &[install_file(&apk)],
+        &cancelled,
+        &mut |line| {
+            if line.starts_with("> adb -s EMULATOR install ") {
+                cancelled.store(true, Ordering::Release);
+            }
+        },
+    )?;
+    assert_eq!(outcome, InstallStageOutcome::Cancelled);
+    assert!(!head.calls().contains(" install "), "{}", head.calls());
+    Ok(())
+}
+
+#[test]
+fn cancellation_after_the_first_ack_keeps_that_install_and_stops_the_next_apk() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    let first = selected_apk(&head)?;
+    let second_path = head.write(
+        "next.apk",
+        &crate::apk::tests::sample_apk_for("com.example.second"),
+    )?;
+    let second = crate::apk::Apk::from_path(second_path);
+    head.track_apk(&second.path, "com.example.second", 123)?;
+    let cancelled = AtomicBool::new(false);
+    let outcome = install_stage(
+        &head.adb(),
+        "EMULATOR",
+        1,
+        INSTALL,
+        &[install_file(&first), install_file(&second)],
+        &cancelled,
+        &mut |line| {
+            if line.contains("Performing Streamed Install") && line.contains("Success") {
+                cancelled.store(true, Ordering::Release);
+            }
+        },
+    )?;
+    assert_eq!(outcome, InstallStageOutcome::Cancelled);
+    assert_eq!(head.read("installed/com.example.sample.apk").trim(), "123");
+    assert!(head.read("installed/com.example.second.apk").is_empty());
+    assert_eq!(head.calls().matches(" install ").count(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_mid_batch_firmware_refusal_requires_new_inventory_and_consent() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    let mut app = live_app(&head, INVENTORY)?;
+    let second_path = head.write(
+        "next.apk",
+        &crate::apk::tests::sample_apk_for("com.example.second"),
+    )?;
+    let second = crate::apk::Apk::from_path(second_path);
+    head.track_apk(&second.path, "com.example.second", 123)?;
+    app.apks.push(second);
+    app.perform(Action::OpenProgress);
+    wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
+    app.perform(Action::ProgressNext);
+    wait_for_install_confirmation(&mut app)?;
+    head.write("state/policy-after-install", b"true\r\n")?;
+    app.perform(Action::InstallApks);
+    wait_for_step(&mut app, INSTALL, Outcome::Failure)?;
+
+    assert_eq!(
+        app.maintenance.install_block,
+        Some(crate::model::InstallBlock::FirmwareDenied)
+    );
+    assert!(app.maintenance.package_report.is_none());
+    assert_eq!(head.read("installed/com.example.sample.apk").trim(), "123");
+    assert!(head.read("installed/com.example.second.apk").is_empty());
+    assert_eq!(head.calls().matches(" install ").count(), 1);
+    head.write("state/policy", b"false\r\n")?;
+
+    app.perform(Action::ProgressRetry);
+    wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
+    let report = app.maintenance.package_report.as_ref().unwrap();
+    assert_eq!((report.matched, report.missing), (1, 1));
+    app.perform(Action::ProgressNext);
+    wait_for_install_confirmation(&mut app)?;
+    assert_eq!(head.calls().matches(" install ").count(), 1);
+    app.perform(Action::InstallApks);
+    wait_for_step(&mut app, APP_CHECK, Outcome::Success)?;
+    assert_eq!(head.read("installed/com.example.second.apk").trim(), "123");
+    assert_eq!(head.calls().matches(" install ").count(), 2);
+    Ok(())
+}
+
+#[test]
 fn the_install_command_carries_the_expected_package_name() -> Result<()> {
     let head = adb::emulator::Head::fresh()?;
     let apk = selected_apk(&head)?;
@@ -897,6 +1095,7 @@ fn the_install_command_carries_the_expected_package_name() -> Result<()> {
         "com.example.other",
         &apk.path,
         apk.size,
+        &AtomicBool::new(false),
         &mut |_| {},
     );
     assert!(result.is_err());
@@ -933,6 +1132,7 @@ fn inconsistent_success_answers_do_not_confirm_installation() -> Result<()> {
             "com.example.sample",
             &apk.path,
             apk.size,
+            &AtomicBool::new(false),
             &mut |_| {},
         );
         assert!(response.is_err(), "{stdout:?}, {stderr:?}, {zero_exit}");

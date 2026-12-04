@@ -14,7 +14,7 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
@@ -69,6 +69,18 @@ impl std::fmt::Display for TimedOut {
 }
 
 impl std::error::Error for TimedOut {}
+
+/// The operator cancelled before the current APK's ADB process was dispatched.
+#[derive(Debug)]
+pub(crate) struct InstallDispatchCancelled;
+
+impl std::fmt::Display for InstallDispatchCancelled {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Install cancelled before ADB started")
+    }
+}
+
+impl std::error::Error for InstallDispatchCancelled {}
 
 const BUNDLED_FILES: &[(&str, &[u8])] = &[
     (
@@ -182,8 +194,18 @@ impl Adb {
         timeout: Duration,
         log: &mut impl FnMut(String),
     ) -> Result<Output> {
+        self.run_with_dispatch_check(args, timeout, None, log)
+    }
+
+    fn run_with_dispatch_check(
+        &self,
+        args: &[&str],
+        timeout: Duration,
+        cancelled: Option<&AtomicBool>,
+        log: &mut impl FnMut(String),
+    ) -> Result<Output> {
         log(format!("> adb {}", args.join(" ")));
-        let result = self.execute(args, None, timeout, "ADB command");
+        let result = self.execute(args, None, timeout, "ADB command", cancelled);
         match &result {
             Ok(output) => {
                 let message = text(output);
@@ -205,11 +227,13 @@ impl Adb {
         input: Option<&str>,
         timeout: Duration,
         what: &'static str,
+        cancelled: Option<&AtomicBool>,
     ) -> Result<Output> {
         let input = input.filter(|input| !input.is_empty());
         let mut stdout = capture_file()?;
         let mut stderr = capture_file()?;
-        let mut child = Command::new(&self.path)
+        let mut command = Command::new(&self.path);
+        command
             .args(args)
             .env_remove(RELEASE_TOKEN_VARIABLE)
             .env_remove("ADB_SERVER_SOCKET")
@@ -222,7 +246,13 @@ impl Adb {
                 Stdio::null()
             })
             .stdout(stdout.try_clone()?)
-            .stderr(stderr.try_clone()?)
+            .stderr(stderr.try_clone()?);
+        // The APK becomes the current operation at this last check, after
+        // preparing local captures and immediately before spawning ADB.
+        if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(InstallDispatchCancelled.into());
+        }
+        let mut child = command
             .spawn()
             .with_context(|| format!("Start {}", self.path.display()))?;
         if let (Some(mut stdin), Some(input)) = (child.stdin.take(), input) {
@@ -317,7 +347,7 @@ impl Adb {
             .into_iter()
             .chain(args.iter().copied())
             .collect();
-        let result = self.execute(&full, Some(password), timeout, "adb shell");
+        let result = self.execute(&full, Some(password), timeout, "adb shell", None);
         match &result {
             Ok(output) => log(format!(
                 "< [exit {}] {}",
@@ -377,7 +407,14 @@ impl Adb {
             .context("ADB did not identify this USB connection")?;
         let fields: Vec<_> = line.split_whitespace().skip(2).collect();
         ensure!(
-            fields.contains(&"product:j90a") && fields.contains(&"model:MZ680"),
+            fields
+                .iter()
+                .filter_map(|field| field.strip_prefix("product:"))
+                .eq(["j90a"])
+                && fields
+                    .iter()
+                    .filter_map(|field| field.strip_prefix("model:"))
+                    .eq(["MZ680"]),
             "This USB device does not report the supported Mazda EZ-6 identity (j90a / MZ680)"
         );
         let mut ids = fields
@@ -493,6 +530,7 @@ impl Adb {
         package: &str,
         path: &Path,
         apk_size: u64,
+        cancelled: &AtomicBool,
         log: &mut impl FnMut(String),
     ) -> Result<()> {
         let path = path.to_str().context("The APK path is not valid Unicode")?;
@@ -500,7 +538,7 @@ impl Adb {
         // Select the approved serial for the actual write so an unrelated
         // device with the reused numeric ID cannot inherit that write.
         let output = self
-            .run_with_timeout(
+            .run_with_dispatch_check(
                 &[
                     "-s",
                     serial,
@@ -515,9 +553,18 @@ impl Adb {
                     path,
                 ],
                 sized_timeout(INSTALL_TIMEOUT, apk_size, INSTALL_RATE),
+                Some(cancelled),
                 log,
             )
-            .context("Installation outcome is unknown. Recheck installed apps before retrying")?;
+            .map_err(|error| {
+                if error.is::<InstallDispatchCancelled>() {
+                    error
+                } else {
+                    error.context(
+                        "Installation outcome is unknown. Recheck installed apps before retrying",
+                    )
+                }
+            })?;
         let stdout = std::str::from_utf8(&output.stdout)
             .context("Unrecognized install response. Recheck installed apps before retrying")?;
         let mut success = 0;
@@ -967,6 +1014,24 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("supported Mazda EZ-6 identity"));
         assert_eq!(head.calls().trim(), "devices -l");
+        Ok(())
+    }
+
+    #[test]
+    fn install_transport_stops_on_conflicting_or_duplicate_mazda_identity_fields() -> Result<()> {
+        for fields in [
+            "product:j90a model:MZ680 model:Other",
+            "product:j90a product:Other model:MZ680",
+            "product:j90a model:MZ680 model:MZ680",
+            "product:j90a",
+        ] {
+            let head = emulator::Head::scripted(&format!(
+                "echo List of devices attached\necho SERIAL device {fields} transport_id:1"
+            ))?;
+            let result = head.adb().install_transport("SERIAL", &mut |_| {});
+            assert!(result.is_err(), "{fields}");
+            assert_eq!(head.calls().trim(), "devices -l");
+        }
         Ok(())
     }
 

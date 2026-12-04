@@ -211,7 +211,8 @@ exit /b 1
 if not "%~5"=="list" exit /b 94
 if "%~6"=="users" goto :profiles
 if not "%~6"=="packages" exit /b 94
-if "%~7"=="--user" goto :profilePackages
+if "%~7"=="--user" exit /b 0
+if "%~7"=="-u" goto :profilePackages
 if not "%~7"=="--show-versioncode" exit /b 94
 if not "%~8"=="--user" exit /b 94
 if not "%~9"=="0" exit /b 95
@@ -252,7 +253,11 @@ if exist "state\profiles" (
 exit /b 0
 
 :profilePackages
-if exist "state\profile-%~8-%~9" type "state\profile-%~8-%~9"
+if not "%~8"=="--user" exit /b 94
+set "profile=%~9"
+shift
+if not exist "state\profile-%profile%-%~9" exit /b 94
+type "state\profile-%profile%-%~9"
 exit /b 0
 
 :user
@@ -312,6 +317,10 @@ for /d %%p in ("fixtures\*") do if "%%~nxp"=="%expectedPackage%" (
   for %%f in ("%%p\*.apk") do (
     fc /b "%apk%" "%%f" >nul && (
       >"installed\%%~nxp.apk" echo %%~nf
+      if exist "state\policy-after-install" (
+        type "state\policy-after-install" >"state\policy"
+        del "state\policy-after-install"
+      )
       if exist "state\install-lose-ack" (
         del "state\install-lose-ack"
         echo error: connection closed >&2
