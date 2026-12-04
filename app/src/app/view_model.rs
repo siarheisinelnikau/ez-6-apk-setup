@@ -46,6 +46,8 @@ impl App {
                         .install
                         .as_ref()
                         .is_some_and(|request| request.cancelled.load(Ordering::Relaxed)),
+                install_block: self.maintenance.install_block,
+                install_serial: self.maintenance.target_serial.as_deref(),
                 scanning: running && self.scanning,
                 package_report: running
                     .then_some(self.maintenance.package_report.as_ref())

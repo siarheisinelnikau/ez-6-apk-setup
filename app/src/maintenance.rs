@@ -242,7 +242,7 @@ pub const STEPS: [Step; 17] = [
     },
     Step {
         kind: StepKind::Install,
-        name: ("Install apps", "Установка приложений"),
+        name: ("Install APKs", "Установка APK"),
         purpose: ("Wait for the supported installer and\nretain its result for each package.", "Ждём штатный установщик и сохраняем\nрезультат каждого пакета."),
         pending: ("Waiting for installation results.", "Ждём результаты установки."),
         success: ("Installation and versions are confirmed.", "Установка и версии подтверждены."),

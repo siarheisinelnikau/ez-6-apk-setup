@@ -24,8 +24,43 @@ pub enum InstallStageOutcome {
     Cancelled,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallBlock {
+    UserUnavailable,
+    FirmwareDenied,
+    PolicyUnknown,
+}
+
+impl InstallBlock {
+    pub fn message(self) -> (&'static str, &'static str) {
+        match self {
+            Self::UserUnavailable => (
+                "Installation requires an authorized ADB shell and Android user 0.",
+                "Для установки нужны авторизованная оболочка ADB и пользователь Android 0.",
+            ),
+            Self::FirmwareDenied => (
+                "The head unit firmware blocks installation over ADB.",
+                "Прошивка запрещает установку через ADB.",
+            ),
+            Self::PolicyUnknown => (
+                "Could not confirm firmware permission for ADB installation.",
+                "Не удалось подтвердить разрешение прошивки на установку через ADB.",
+            ),
+        }
+    }
+}
+
+impl std::fmt::Display for InstallBlock {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.message().0)
+    }
+}
+
+impl std::error::Error for InstallBlock {}
+
 #[derive(Debug)]
 pub enum HeadUnitError {
+    InstallBlocked(InstallBlock),
     Target(String),
     Operation(String),
 }
@@ -34,6 +69,7 @@ impl std::fmt::Display for HeadUnitError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Target(message) | Self::Operation(message) => formatter.write_str(message),
+            Self::InstallBlocked(reason) => reason.fmt(formatter),
         }
     }
 }

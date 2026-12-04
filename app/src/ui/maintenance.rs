@@ -220,6 +220,8 @@ impl Draw<'_> {
             package_checking,
             installing,
             stopping_install,
+            install_block,
+            install_serial,
             package_report,
             ..
         } = view;
@@ -349,6 +351,11 @@ impl Draw<'_> {
                 ),
                 p.warning,
             ),
+            Outcome::Failure if !demo && selected_current && step.kind.is_install_stage() => (
+                install_block
+                    .map_or_else(|| live.unwrap_or(step.failure), |reason| reason.message()),
+                p.bad,
+            ),
             Outcome::Failure => (live.unwrap_or(step.failure), p.bad),
             Outcome::Denied if adb_step => (step.failure, p.bad),
             Outcome::Denied => (
@@ -410,7 +417,17 @@ impl Draw<'_> {
             }
             counts
         });
-        let hint = if package_details {
+        let target = install_serial
+            .filter(|_| {
+                !demo
+                    && selected_current
+                    && step.kind == StepKind::Install
+                    && outcome == Outcome::Pending
+            })
+            .map(|serial| format!("{} {serial}", self.t("Head unit", "ГУ")));
+        let hint = if target.is_some() {
+            target.as_deref()
+        } else if package_details {
             package_counts.as_deref().or_else(|| {
                 if step.kind == StepKind::Summary {
                     Some(self.t(
@@ -437,8 +454,17 @@ impl Draw<'_> {
             }
         } else {
             match outcome {
-                Outcome::Failure if !demo && step.kind.is_install_stage() => {
-                    Some(self.t("See the log for details.", "Подробности в журнале."))
+                Outcome::Failure if !demo && selected_current && install_block.is_some() => {
+                    match step.kind {
+                        StepKind::InstallerCheck => {
+                            Some(self.t("No APKs were sent.", "APK не отправлялись."))
+                        }
+                        StepKind::Install => Some(self.t(
+                            "Recheck installed apps before retrying.",
+                            "Перед повтором сверьте установленные приложения.",
+                        )),
+                        _ => None,
+                    }
                 }
                 Outcome::Denied => Some(self.t(
                     "Choose a package approved by the manufacturer.",

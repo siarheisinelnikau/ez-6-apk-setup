@@ -234,6 +234,8 @@ pub struct ProgressView<'a> {
     pub checking: bool,
     pub installing: bool,
     pub stopping_install: bool,
+    pub install_block: Option<crate::model::InstallBlock>,
+    pub install_serial: Option<&'a str>,
     pub scanning: bool,
     pub checked_device: Option<&'a Device>,
     pub inspected_step: Option<usize>,

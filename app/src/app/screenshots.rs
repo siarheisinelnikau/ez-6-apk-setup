@@ -111,6 +111,37 @@ pub(super) fn preview(
                 app.apply(Event::DeviceScan(Ok(Device::Unauthorized)));
             }
         }
+        "progress-live-install" | "progress-live-blocked" => {
+            app.dialog = Some(Dialog::Progress);
+            app.device = Device::Ready("DEMO-HEAD-UNIT".to_owned());
+            app.maintenance.target_serial = Some("DEMO-HEAD-UNIT".to_owned());
+            app.apks
+                .push(example_apk("Offline Maps.apk", "com.example.maps"));
+            app.maintenance.package_report =
+                Some(PackageReport::compare(&app.apks, BTreeMap::new()));
+            let target = if screen == "progress-live-install" {
+                INSTALL
+            } else {
+                INSTALLER_CHECK
+            };
+            while app
+                .maintenance
+                .steps()
+                .current()
+                .is_some_and(|step| step < target)
+            {
+                app.maintenance.steps_mut().mark(Outcome::Success);
+                app.maintenance.steps_mut().advance();
+            }
+            if screen == "progress-live-blocked" {
+                app.maintenance.steps_mut().mark(Outcome::Failure);
+                app.maintenance.install_block = Some(crate::model::InstallBlock::FirmwareDenied);
+                app.log_text(
+                    "The head unit firmware blocks installation over ADB.",
+                    "Прошивка запрещает установку через ADB.",
+                );
+            }
+        }
         "progress-live-downgrade" => {
             app.dialog = Some(Dialog::Progress);
             while app

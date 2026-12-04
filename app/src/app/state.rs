@@ -61,6 +61,7 @@ pub(super) struct Maintenance {
     pub(super) package_report: Option<PackageReport>,
     pub(super) install: Option<PackageRequest>,
     pub(super) install_transport: Option<u64>,
+    pub(super) install_block: Option<crate::model::InstallBlock>,
 }
 
 impl Default for Maintenance {
@@ -74,6 +75,7 @@ impl Default for Maintenance {
             package_report: None,
             install: None,
             install_transport: None,
+            install_block: None,
         }
     }
 }

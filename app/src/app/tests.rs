@@ -703,6 +703,10 @@ fn denied_policy_after_consent_stops_before_streaming() -> Result<()> {
     head.write("state/policy", b"true\r\n")?;
     app.perform(Action::InstallApks);
     wait_for_step(&mut app, INSTALL, Outcome::Failure)?;
+    assert_eq!(
+        app.maintenance.install_block,
+        Some(crate::model::InstallBlock::FirmwareDenied)
+    );
     assert!(!head.calls().contains(" install "), "{}", head.calls());
     assert_eq!(app.maintenance.steps().retry_start(), Some(INVENTORY));
     Ok(())

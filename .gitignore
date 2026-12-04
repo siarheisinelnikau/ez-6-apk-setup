@@ -18,9 +18,6 @@
 /adbkey
 /adbkey.pub
 
-# Bundled installer helper (the dex is built from docs/InstallHelper.java)
-!/app/Assets/helper/InstallHelper.dex
-
 # Build artifacts and local tooling
 target/
 dist/

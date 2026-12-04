@@ -2,7 +2,7 @@
 //! thread so the window keeps drawing.
 
 use super::*;
-use crate::model::{HeadUnitError, InstallStageOutcome};
+use crate::model::{HeadUnitError, InstallBlock, InstallStageOutcome};
 pub(super) struct InstallFile {
     pub(super) path: PathBuf,
     pub(super) package: String,
@@ -281,6 +281,7 @@ impl App {
             ),
             _ => ("Install stage…", "Этап установки…"),
         };
+        self.maintenance.install_block = None;
         self.log_text(en, ru);
         let (Some(adb), Some(serial)) = (self.adb.clone(), self.maintenance.target_serial.clone())
         else {
@@ -363,7 +364,12 @@ impl App {
                             ));
                         }
                         install_stage(&adb, &serial, transport, step, &work, &cancelled, &mut log)
-                            .map_err(|error| HeadUnitError::Operation(format!("{error:#}")))
+                            .map_err(|error| {
+                                error.downcast_ref::<InstallBlock>().map_or_else(
+                                    || HeadUnitError::Operation(format!("{error:#}")),
+                                    |reason| HeadUnitError::InstallBlocked(*reason),
+                                )
+                            })
                     });
                 Event::InstallStage {
                     request,
@@ -426,6 +432,9 @@ impl App {
                 return;
             }
             Err(error) => {
+                if let HeadUnitError::InstallBlocked(reason) = error {
+                    self.maintenance.install_block = Some(reason);
+                }
                 if matches!(error, HeadUnitError::Target(_)) {
                     self.maintenance.steps_mut().rediscover_on_retry();
                 }

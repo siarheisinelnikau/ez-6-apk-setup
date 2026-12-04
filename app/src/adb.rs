@@ -5,7 +5,7 @@
 //! argument of `adb shell password` and on the stdin of shell commands) and
 //! never reaches a log line.
 
-use crate::model::{data_dir, write_atomic, Device, DEFAULT_PASSWORD};
+use crate::model::{data_dir, write_atomic, Device, InstallBlock, DEFAULT_PASSWORD};
 use anyhow::{ensure, Context, Result};
 use std::collections::BTreeMap;
 use std::fs;
@@ -443,19 +443,13 @@ impl Adb {
     pub fn install_ready(&self, transport: u64, log: &mut impl FnMut(String)) -> Result<()> {
         let target = ["-t", &transport.to_string()];
         let user = self.shell_for(target, &["am", "get-current-user"], "", SHELL_TIMEOUT, log)?;
-        ensure!(
-            exact_stdout(&user, b"0"),
-            "Installation requires an authorized ADB shell with Android user 0 active"
-        );
+        ensure!(exact_stdout(&user, b"0"), InstallBlock::UserUnavailable);
         let policy =
             self.shell_for(target, &["getprop", INSTALL_POLICY], "", SHELL_TIMEOUT, log)?;
         if exact_stdout(&policy, b"true") {
-            anyhow::bail!("The head unit firmware blocks installation over ADB");
+            return Err(InstallBlock::FirmwareDenied.into());
         }
-        ensure!(
-            exact_stdout(&policy, b"false"),
-            "Could not confirm that the head unit firmware permits installation over ADB"
-        );
+        ensure!(exact_stdout(&policy, b"false"), InstallBlock::PolicyUnknown);
         Ok(())
     }
 
