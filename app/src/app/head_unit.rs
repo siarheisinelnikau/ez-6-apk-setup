@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::model::{HeadUnitError, InstallStageOutcome};
+use crate::unlock::Unlock as UnlockState;
 
 /// One installation stage, executed in a worker thread. Cancellation lets
 /// the current operation finish so its result can still be recorded.
@@ -28,11 +29,41 @@ pub(super) fn install_stage(
             } else {
                 format!("< {} is missing — it will be uploaded.", adb::HELPER_DEX)
             });
+            // The property the installer is governed by is read here so its
+            // state is in the log before anything is planted. Reading it is
+            // harmless, and an unreadable answer is not a failure: the next
+            // stage unlocks either way and reads it again.
+            match adb.install_property(serial, password, log)? {
+                Some(false) => log(format!(
+                    "< {} reads false — the firmware checks the installer.",
+                    crate::unlock::PROPERTY
+                )),
+                Some(true) => log(format!(
+                    "< {} reads true — the firmware refuses installs until it is unlocked.",
+                    crate::unlock::PROPERTY
+                )),
+                None => log(format!(
+                    "< {} did not answer — its state is unknown.",
+                    crate::unlock::PROPERTY
+                )),
+            }
             // The helper is in place — the deployment stage can be skipped.
             Ok(if helper { AlreadyPresent } else { Complete })
         }
         INSTALLER_PREPARE => {
             adb.deploy_helper(serial, password, log)?;
+            // The firmware refuses `adb install` while this property reads
+            // true, and only a system process may write it — so the head unit
+            // raises its own shell for the moment. Nothing is restarted here:
+            // applying the property takes a restart that drops USB, and that
+            // is the operator's decision, not this stage's.
+            match adb.unlock_installs(serial, password, log)? {
+                UnlockState::Ready | UnlockState::Unlocked => {}
+                UnlockState::Blocked(reason) => bail!(
+                    "The head unit keeps refusing installs — {reason}. \
+                     Restart it from the engineering menu and run the stage again."
+                ),
+            }
             Ok(Complete)
         }
         TRANSFER => {
@@ -69,7 +100,29 @@ pub(super) fn install_stage(
                 // transfer is given the base time.
                 let size = std::fs::metadata(path).map_or(0, |metadata| metadata.len());
                 let session =
-                    adb.install_apk(serial, password, package, *version_code, size, log)?;
+                    match adb.install_apk(serial, password, package, *version_code, size, log) {
+                        Ok(session) => session,
+                        Err(error) => {
+                            // A package the head unit refuses while the property
+                            // already reads false means the package manager is
+                            // still running on the value it read at its own
+                            // startup. Restarting is what applies it, and it is the
+                            // one command here that drops USB back to Host — so it
+                            // is asked for on a refusal only, never on the way to
+                            // an installation that works.
+                            let applied =
+                                adb.install_property(serial, password, log).ok().flatten()
+                                    == Some(false);
+                            if applied && adb.restart_framework(serial, password, log).is_ok() {
+                                log(format!(
+                                    "< The head unit was restarted so the package manager reads \
+                                 {prop}. Restore USB Device, then run this stage again.",
+                                    prop = crate::unlock::PROPERTY
+                                ));
+                            }
+                            return Err(error.context(format!("{package} was not installed")));
+                        }
+                    };
                 log(format!(
                     "< {package}: helper observed version {version_code}. Session {session} result is unconfirmed."
                 ));

@@ -51,7 +51,7 @@ public class InstallHelper {
             // The Windows app reads the outcome from these lines, so a crash
             // has to report a failure the same way the installer does.
             System.out.println("failed=" + t);
-            t.printStackTrace();
+            report(t);
         }
         // ActivityThread.systemMain() can leave non-daemon threads behind,
         // which would keep app_process — and the adb shell the Windows app is
@@ -97,7 +97,11 @@ public class InstallHelper {
             params.getClass().getMethod("setInstallerPackageName", String.class)
                     .invoke(params, "com.mega.appstore");
         } catch (Exception e) {
-            System.err.println("setInstallerPackageName failed: " + e);
+            // A reason that goes nowhere is a reason nobody reads, and the
+            // session can still be created without this setter, so the failure
+            // is reported and the installation goes on.
+            System.out.println("note=setInstallerPackageName failed: " + describe(e));
+            report(e);
         }
         int sessionId = installer.createSession(params);
         System.out.println("session=" + sessionId);
@@ -174,17 +178,42 @@ public class InstallHelper {
             if (!submitted) {
                 throw e;
             }
-            System.out.println("unconfirmed=session " + sessionId + ": " + e);
-            e.printStackTrace();
+            System.out.println("unconfirmed=session " + sessionId + ": " + describe(e));
+            report(e);
         } finally {
             try {
                 if (!submitted) {
                     installer.abandonSession(sessionId);
                 }
             } catch (RuntimeException e) {
-                System.err.println("Abandoning session: " + e);
+                System.out.println("note=abandoning the session failed: " + describe(e));
             } finally {
                 System.out.flush();
+            }
+        }
+    }
+
+    /** A throwable and its causes, as one line of text for the log. */
+    private static String describe(Throwable t) {
+        StringBuilder text = new StringBuilder(String.valueOf(t));
+        for (Throwable cause = t.getCause(); cause != null && cause != t; cause = cause.getCause()) {
+            text.append(" <- ").append(cause);
+        }
+        StackTraceElement[] trace = t.getStackTrace();
+        if (trace.length > 0) {
+            text.append(" at ").append(trace[0]);
+        }
+        return text.toString();
+    }
+
+    /** The caught throwable with its stack, on stdout where the log can see it. */
+    private static void report(Throwable t) {
+        for (StackTraceElement frame : t.getStackTrace()) {
+            System.out.println("note=" + frame);
+        }
+        for (Throwable cause = t.getCause(); cause != null && cause != t; cause = cause.getCause()) {
+            for (StackTraceElement frame : cause.getStackTrace()) {
+                System.out.println("note=" + frame);
             }
         }
     }

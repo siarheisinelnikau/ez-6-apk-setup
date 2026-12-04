@@ -39,6 +39,10 @@ impl Head {
         let script = SCRIPT
             .replace("@@SERIAL@@", SERIAL)
             .replace("@@HELPER@@", HELPER_DEX)
+            .replace("@@PROPERTY@@", crate::unlock::PROPERTY)
+            .replace("@@PROPERTY_ON@@", "true")
+            .replace("@@PROPERTY_OFF@@", crate::unlock::PROPERTY_OFF)
+            .replace("@@SETTING@@", crate::unlock::SETTING)
             .replace("@@CHECKSUM@@", &checksum);
         let head = Self::create(&script)?;
         for folder in ["state", "pushed", "installed"] {
@@ -152,6 +156,10 @@ if "%~4"=="ls" goto :helper
 if "%~4"=="sha256sum" goto :checksum
 if "%~4"=="chmod" exit /b 0
 if "%~4"=="rm" goto :cleanup
+if "%~4"=="getprop" goto :getprop
+if "%~4"=="settings" goto :setting
+if "%~4"=="setprop" exit /b 0
+if "%~4"=="sh" goto :unlock
 if "%~5"=="app_process" goto :install
 echo unsupported: %*
 exit /b 93
@@ -186,6 +194,35 @@ if "%~5"=="start" (
   exit /b 0
 )
 echo 0
+exit /b 0
+
+:getprop
+if not "%~5"=="@@PROPERTY@@" exit /b 99
+if exist "state\unlocked" (
+  echo @@PROPERTY_OFF@@
+) else (
+  echo @@PROPERTY_ON@@
+)
+exit /b 0
+
+:setting
+if not "%~7"=="@@SETTING@@" exit /b 98
+if exist "state\armed" (
+  echo a-payload
+) else (
+  echo null
+)
+exit /b 0
+
+:unlock
+rem A head unit that runs the unlock script answers with the property it then
+rem reads, and leaves the setting disarmed: the script cleans up behind itself.
+dir /b "pushed\*.sh" >nul 2>&1
+if errorlevel 1 exit /b 97
+type nul >"state\unlocked"
+if exist "state\armed" del /q "state\armed"
+echo prop=@@PROPERTY_OFF@@
+echo setting=null
 exit /b 0
 
 :helper

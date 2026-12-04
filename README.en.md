@@ -87,6 +87,22 @@ The install service reads three settings at every start:
 
 `adb install` and `pm install` always mark the session with the `INSTALL_FROM_ADB` flag, so the installation is rejected. The built-in installers are disabled in the head unit UI, and `ro.*` properties cannot be changed from the shell.
 
+### Unlocking the installer
+
+The third of those three values is `sys.config.app_install_disabled`. While it reads `true`, the install service checks both the whitelist and the allowed installer; while it reads `false`, it checks neither. So setting it to `false` is what stops `adb install` from being rejected.
+
+The difficulty is that the property belongs to the system: an ordinary `adb shell` (`uid=2000`, `u:r:shell:s0`) is refused by SELinux. The way in is the setting the firmware itself carries, `hidden_api_blacklist_exemptions` — the system server hands its value to zygote, and zygote reads the argument list that follows it. Planting a payload there raises a **separate** process as `uid=1000` and `u:r:system_app:s0`, listening on local port 4321: a shell that may write the property.
+
+The "Prepare the installer" stage does exactly this, and does three things an earlier version had to learn:
+
+- the payload only starts a listener (`toybox nc … -L`) with `--runtime-flags=2049`, the values the firmware's own tool uses. Larger flags were tried first: zygote handed AMS a pid nobody asked for, and a restart left the screen black.
+- the payload **runs nothing** in place of the application it triggered — no `exec`, no boot script — so there is nothing for it to break at every start.
+- the cleanup happens inside the script and is verified: the setting is deleted, read back, and deleted again when the read-back disagrees. A payload left armed is replayed by zygote at every start, which is how the head unit once came up with a black screen and no ADB.
+
+After the script, the property is read back by its **own** `getprop` command rather than believed from what the script printed: a script that died halfway still prints whatever it reached. A disagreement between the script's answer and the head unit's lands in the log as a line of its own.
+
+**Nothing restarts on its own.** Applying the property takes a framework restart (`ctl.restart zygote`), which sends USB back to Host on this head unit. So it is asked for only once an installation has been refused while the property already reads `false` — which means the install service is still running on the value it read at its own startup. After the restart, restore USB Device and run the stage again.
+
 ### The InstallHelper utility: where to get it and where to upload it
 
 The bundled `InstallHelper` uses Android's `PackageInstaller` API and polls the package manager for the requested version. The Windows app checks the active Android user before starting the helper and reads back the installed package versions separately. Installation depends on the head unit's firmware and policy.

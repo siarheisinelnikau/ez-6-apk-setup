@@ -1,5 +1,13 @@
 ## 0.3.0
 
+- The firmware's installer is unlocked instead of worked around. `sys.config.app_install_disabled` belongs to the system context, so an ADB shell is refused when it writes it; the "Prepare the installer" stage now plants the payload the firmware itself carries in `hidden_api_blacklist_exemptions`, which raises a `uid=1000` shell on port 4321, and that shell writes the property. The payload uses `--runtime-flags=2049` and only starts a listener — the larger flags and the `exec` of the triggered application that once left the screen black after a restart are gone. The setting is deleted inside the script and read back, and deleted again when the read-back disagrees, so nothing is left armed for zygote to replay at every start.
+
+- An unlock reports what happened rather than claiming success. The property is read back with its own `getprop` after the script, a disagreement with the script's own answer is logged, and a property that refuses to change is reported with what the head unit said — `Permission denied` and the rest — instead of a bare "it did not work". A head unit whose property already reads `false` is planted with nothing at all.
+
+- The framework restart is asked for on a refusal only. `ctl.restart zygote` applies the property and drops USB back to Host, so nothing performs it on the way to a working installation: when a package is rejected while the property already reads `false`, the head unit is restarted, the log says to restore USB Device, and the stage is run again.
+
+- Every throwable InstallHelper catches is reported on stdout. The stack traces and the reason `setInstallerPackageName` failed went to stderr, which the window never reads, so a rejected session arrived as a verdict with no cause; they are `note=` lines now, and a test fails on any reason printed to stderr.
+
 - A live run lists only the thirteen steps it performs: the head unit restart, the reconnection, the installer API check and the approval check, which only the demo rehearses, are no longer shown as four rows that can only ever read "Unavailable". Steps are numbered and counted among those shown, and the transfer step no longer speaks of "approved" files nothing approved.
 
 - The developer harnesses `--screenshot` and `--render-diagnostics` are no longer part of the release EXE; they are built with `--features dev-tools`.

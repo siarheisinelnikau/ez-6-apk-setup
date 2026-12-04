@@ -424,6 +424,19 @@ fn live_install_authorizes_transfers_installs_and_verifies() -> Result<()> {
     assert_eq!(app.maintenance.steps().status(TRANSFER), Outcome::Success);
     assert_eq!(app.maintenance.steps().status(INSTALL), Outcome::Success);
     assert_eq!(app.maintenance.steps().status(SUMMARY), Outcome::Success);
+
+    // The live stages now run the unlock between checking the helper and
+    // transferring: the property the firmware reads, and the payload that lets
+    // an ADB shell write it. Both commands have to reach the head unit.
+    let calls = head.calls();
+    assert!(
+        calls.contains(&format!("sh {}", crate::unlock::SCRIPT)),
+        "the unlock script was never sent:\n{calls}"
+    );
+    assert!(
+        calls.contains(&format!("getprop {}", crate::unlock::PROPERTY)),
+        "the property was never read back:\n{calls}"
+    );
     assert!(app.maintenance.package_report.as_ref().unwrap().all_match());
     let calls = head.calls();
     assert_eq!(

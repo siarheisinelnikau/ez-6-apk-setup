@@ -6,6 +6,7 @@
 //! never reaches a log line.
 
 use crate::model::{data_dir, write_atomic, Device, DEFAULT_PASSWORD};
+use crate::unlock::{self, Unlock as UnlockState};
 use anyhow::{bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -42,6 +43,9 @@ const INSTALL_RATE: u64 = 512 * 1024;
 
 pub const HELPER_DEX: &str = "/data/local/tmp/InstallHelper.dex";
 const REMOTE_APK_DIR: &str = "/data/local/tmp";
+/// What the unlock script is given: it sleeps twice, waits on a listener that
+/// may take ten seconds to answer, and then reads its own setting back.
+const UNLOCK_TIMEOUT: Duration = Duration::from_secs(90);
 /// What a transfer is given before its size is counted.
 const PUSH_TIMEOUT: Duration = Duration::from_secs(120);
 /// The slowest a diagnostic cable is expected to carry a transfer, in bytes
@@ -575,6 +579,205 @@ impl Adb {
         result
     }
 
+    /// Reads `sys.config.app_install_disabled`, the property that decides
+    /// whether the firmware checks the installer at all.
+    ///
+    /// `Ok(None)` is an answer this program does not know how to read — a head
+    /// unit that answers something else is reported as such rather than taken
+    /// for `true`, because a wrong guess here unlocks nothing and explains
+    /// nothing.
+    pub fn install_property(
+        &self,
+        serial: &str,
+        password: &str,
+        log: &mut impl FnMut(String),
+    ) -> Result<Option<bool>> {
+        self.authorize_shell(serial, password, log)?;
+        let output = self.shell(
+            serial,
+            &["getprop", unlock::PROPERTY],
+            password,
+            SHELL_TIMEOUT,
+            log,
+        )?;
+        ensure!(
+            output.status.success(),
+            "Read {}: {}",
+            unlock::PROPERTY,
+            redact_password(&text(&output), password)
+        );
+        Ok(parse_property(&text(&output)))
+    }
+
+    /// Switches the firmware's installer checks off, and proves it did.
+    ///
+    /// A property already reading `false` changes nothing. Otherwise the
+    /// payload is planted, the system shell it raises writes the property, and
+    /// the answer is read back — twice, because the one thing that must not
+    /// happen is a script that ran and was believed.
+    ///
+    /// The framework is **not** restarted here: `ctl.restart zygote` is what
+    /// applies the property, and it also drops USB back to Host, so the call
+    /// belongs to whoever knows the operator is ready for it.
+    pub fn unlock_installs(
+        &self,
+        serial: &str,
+        password: &str,
+        log: &mut impl FnMut(String),
+    ) -> Result<UnlockState> {
+        self.authorize_shell(serial, password, log)?;
+        match self.install_property(serial, password, log)? {
+            Some(false) => {
+                log(format!(
+                    "< {} already reads false — the installer checks are off",
+                    unlock::PROPERTY
+                ));
+                return Ok(UnlockState::Ready);
+            }
+            Some(true) => log(format!(
+                "> {} reads true — unlocking the installer",
+                unlock::PROPERTY
+            )),
+            None => log(format!(
+                "> {} did not answer — trying the unlock anyway",
+                unlock::PROPERTY
+            )),
+        }
+
+        let script = unlock::script();
+        log(format!(
+            "> Uploading the unlock script ({} bytes) to {}",
+            script.len(),
+            unlock::SCRIPT
+        ));
+        let local = temp_path("unlock");
+        let result = (|| -> Result<UnlockState> {
+            {
+                let mut staged = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&local)
+                    .context("Create the unlock script in the temp folder")?;
+                staged.write_all(script.as_bytes())?;
+                staged.sync_all()?;
+            }
+            self.push_file(serial, &local, unlock::SCRIPT, log)?;
+            let output = self.shell(
+                serial,
+                &["sh", unlock::SCRIPT],
+                password,
+                UNLOCK_TIMEOUT,
+                log,
+            )?;
+            let answer = text(&output);
+            // The property is read again by its own command, not taken from
+            // what the script printed: a script that died halfway still prints
+            // whatever it reached. The script's own answer is kept only as a
+            // cross-check, and a disagreement is worth a line of its own.
+            let property = self.install_property(serial, password, log)?;
+            let setting = self.setting_value(serial, password, log)?;
+            let reported_prop = unlock::reported(&answer, "prop");
+            let reported_setting = unlock::reported(&answer, "setting");
+            let read_prop = property.map(|value| value.to_string()).unwrap_or_default();
+            if reported_prop != Some(read_prop.as_str()) {
+                log(format!(
+                    "< The script reported prop={}, while the head unit reads {read_prop}",
+                    reported_prop.unwrap_or("nothing")
+                ));
+            }
+            if let Some(value) = reported_setting {
+                if setting.as_deref() != Some(value) {
+                    log(format!(
+                        "< The script reported setting={value}, while the head unit reads {}",
+                        setting.as_deref().unwrap_or("nothing")
+                    ));
+                }
+            }
+            log(format!(
+                "< After the unlock: {}={:?}, {}={}",
+                unlock::PROPERTY,
+                property,
+                unlock::SETTING,
+                setting.as_deref().unwrap_or("unknown")
+            ));
+            if property == Some(false) {
+                ensure!(
+                    setting.as_deref() == Some("null"),
+                    "The payload is still armed in {}: {} — zygote would replay it at every start",
+                    unlock::SETTING,
+                    setting.as_deref().unwrap_or("unknown")
+                );
+                return Ok(UnlockState::Unlocked);
+            }
+            Ok(UnlockState::Blocked(describe_blocked(
+                &answer,
+                setting.as_deref(),
+            )))
+        })();
+        let _ = fs::remove_file(&local);
+        result
+    }
+
+    /// Reads `hidden_api_blacklist_exemptions` — the setting the payload is
+    /// planted in, and `null` when nothing is armed.
+    fn setting_value(
+        &self,
+        serial: &str,
+        password: &str,
+        log: &mut impl FnMut(String),
+    ) -> Result<Option<String>> {
+        let output = self.shell(
+            serial,
+            &["settings", "get", "global", unlock::SETTING],
+            password,
+            SHELL_TIMEOUT,
+            log,
+        )?;
+        ensure!(
+            output.status.success(),
+            "Read {}: {}",
+            unlock::SETTING,
+            redact_password(&text(&output), password)
+        );
+        let value = text(&output);
+        Ok(Some(
+            value
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .unwrap_or_default()
+                .to_owned(),
+        ))
+    }
+
+    /// Restarts the framework so the package manager reads the property again.
+    ///
+    /// A head unit takes this for a full restart and USB returns to Host, which
+    /// is why nothing calls it on the operator's behalf.
+    pub fn restart_framework(
+        &self,
+        serial: &str,
+        password: &str,
+        log: &mut impl FnMut(String),
+    ) -> Result<()> {
+        self.authorize_shell(serial, password, log)?;
+        log("> Asking the head unit to restart its framework".to_owned());
+        let output = self.shell(
+            serial,
+            &["setprop", "ctl.restart", "zygote"],
+            password,
+            SHELL_TIMEOUT,
+            log,
+        )?;
+        let message = text(&output);
+        ensure!(
+            output.status.success() && !message.to_lowercase().contains("error"),
+            "The framework did not restart: {}",
+            redact_password(&message, password)
+        );
+        Ok(())
+    }
+
     /// Returns the session ID that accompanied the helper's version observation.
     /// The installed version can match even when this particular session failed.
     /// `apk_size` decides how long the installation is given.
@@ -913,6 +1116,51 @@ fn parse_reported_version(output: &str) -> Result<u64> {
     }
 }
 
+/// `true` or `false` from `getprop`, and `None` for anything else: a head unit
+/// that answers with neither has not said the property is on.
+fn parse_property(output: &str) -> Option<bool> {
+    let value = output.lines().map(str::trim).find_map(|line| {
+        let line = line.to_ascii_lowercase();
+        (line == "true" || line == "false").then(|| line == "true")
+    });
+    value.or_else(|| {
+        let lower = output.to_ascii_lowercase();
+        if lower.contains("true") {
+            Some(true)
+        } else if lower.contains("false") {
+            Some(false)
+        } else {
+            None
+        }
+    })
+}
+
+/// Why the property refused to change: what the script printed, and whether the
+/// payload was left armed. `describe_blocked` exists because "it did not work"
+/// is the sentence that sent an operator to look for a reason by hand.
+fn describe_blocked(answer: &str, setting: Option<&str>) -> String {
+    let mut reasons: Vec<String> = Vec::new();
+    for line in answer.lines().map(str::trim) {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("error") || lower.contains("failed") || lower.contains("denied") {
+            reasons.push(line.to_owned());
+        }
+    }
+    if let Some(setting) = setting {
+        if setting != "null" {
+            reasons.push(format!("{} still holds a payload", unlock::SETTING));
+        }
+    }
+    if reasons.is_empty() {
+        format!(
+            "{} did not read false, and the head unit said nothing about it",
+            unlock::PROPERTY
+        )
+    } else {
+        reasons.join("; ")
+    }
+}
+
 /// The helper's answer to one installation. A helper that printed its verdict
 /// and then failed to exit has still answered: the verdict is the answer and
 /// the timeout only its epilogue. Without a verdict the outcome is unknown.
@@ -1201,6 +1449,29 @@ mod tests {
             installer_complaint("I/ActivityManager: idle", "com.x"),
             None
         );
+    }
+
+    /// A reason the helper caught is only a reason if it reaches the log. The
+    /// Windows app prints what the shell wrote, so every caught throwable has
+    /// to be written to stdout as a `note=` line: one that goes to stderr, or
+    /// to a stack trace nobody parses, is a reason the operator never reads.
+    #[test]
+    fn every_caught_throwable_of_the_helper_reaches_the_log() {
+        let java = include_str!("../../docs/InstallHelper.java");
+        let catches = java.matches("} catch (").count();
+        let reports = java.matches("report(").count().saturating_sub(1);
+        let describes = java.matches("describe(").count().saturating_sub(1);
+        assert!(
+            catches >= 4 && reports >= 3 && describes >= 2,
+            "InstallHelper.java catches {catches} throwables but reports {reports} of them"
+        );
+        // The reports go to stdout, which is the only stream the log shows.
+        for line in java.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("System.err.println") {
+                panic!("a reason printed to stderr is never read: {trimmed}");
+            }
+        }
     }
 
     #[test]
@@ -1585,6 +1856,98 @@ mod tests {
         assert!(error.to_string().contains("unavailable"), "{error}");
         assert_eq!(head.calls().trim(), "devices -l");
         Ok(())
+    }
+
+    /// A head unit whose property reads `true` refuses installs, and the
+    /// unlock is what turns it off. The property is read before the script is
+    /// sent — an already unlocked head unit is planted with nothing.
+    #[test]
+    fn an_unlocked_head_unit_is_planted_with_nothing() -> Result<()> {
+        let head = emulator::Head::fresh()?;
+        head.write("state/unlocked", b"")?;
+        let mut log = Vec::new();
+        let state = head
+            .adb()
+            .unlock_installs("EMULATOR", "fixture", &mut |entry| log.push(entry))?;
+        assert_eq!(state, UnlockState::Ready, "{state}");
+        assert!(
+            !head.calls().contains(&format!("sh {}", unlock::SCRIPT)),
+            "{}",
+            head.calls()
+        );
+        Ok(())
+    }
+
+    /// The unlock runs one script and then reads the property back with its own
+    /// command: a script that died halfway must not be believed.
+    #[test]
+    fn the_unlock_uploads_its_script_and_reads_the_property_back() -> Result<()> {
+        let head = emulator::Head::fresh()?;
+        let mut log = Vec::new();
+        let state = head
+            .adb()
+            .unlock_installs("EMULATOR", "fixture", &mut |entry| log.push(entry))?;
+        assert_eq!(state, UnlockState::Unlocked, "{state}");
+        let calls = head.calls();
+        let push = calls.find("push ").context(calls.clone())?;
+        let run = calls
+            .find(&format!("sh {}", unlock::SCRIPT))
+            .context(calls.clone())?;
+        let read = calls
+            .rfind(&format!("getprop {}", unlock::PROPERTY))
+            .context(calls.clone())?;
+        assert!(push < run && run < read, "{calls}");
+        // The answer of the script is a cross-check, not the evidence.
+        assert!(
+            log.iter().any(|line| line.contains("prop=false")),
+            "{log:?}"
+        );
+        Ok(())
+    }
+
+    /// A property that will not change has to say so: `Blocked` carries what
+    /// the head unit answered, because "it did not work" is the sentence that
+    /// sends an operator looking for a reason by hand.
+    #[test]
+    fn a_property_that_refuses_is_reported_with_what_the_head_unit_said() -> Result<()> {
+        // A head unit whose shell answers everything: the property never moves,
+        // and the script says why.
+        let head = emulator::Head::scripted(
+            r#"if "%~4"=="id" (
+  echo uid=2000^(shell^) gid=2000^(shell^)
+  exit /b 0
+)
+if "%~4"=="getprop" (
+  echo true
+  exit /b 0
+)
+if "%~4"=="settings" (
+  echo a-payload
+  exit /b 0
+)
+echo setprop: Permission denied
+exit /b 0
+"#,
+        )?;
+        let mut log = Vec::new();
+        let state = head
+            .adb()
+            .unlock_installs("EMULATOR", "fixture", &mut |entry| log.push(entry))?;
+        let UnlockState::Blocked(reason) = state else {
+            panic!("a refusal must be reported as one, got {state:?}");
+        };
+        assert!(reason.contains("Permission denied"), "{reason}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_property_is_read_as_a_boolean_or_not_at_all() {
+        assert_eq!(parse_property("true\n"), Some(true));
+        assert_eq!(parse_property("false\n"), Some(false));
+        assert_eq!(parse_property("  false  \n"), Some(false));
+        // A head unit that answers with neither has not said the property is on.
+        assert_eq!(parse_property(""), None);
+        assert_eq!(parse_property("error: no property\n"), None);
     }
 
     /// `logcat` answers with whatever the head unit feels like saying. More
