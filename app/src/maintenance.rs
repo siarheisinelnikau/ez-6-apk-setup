@@ -90,8 +90,8 @@ impl StepKind {
                 "Установка остановлена до отправки APK. Причина указана в журнале.",
             )),
             (Self::Install, Outcome::Pending) => Some((
-                "Changes apps on the connected head unit.",
-                "Изменяет приложения на подключённом ГУ.",
+                "Android grants all eligible requested permissions.",
+                "Android сразу выдаёт допустимые запрошенные разрешения.",
             )),
             (Self::Install, Outcome::Failure) => Some((
                 "Installation unconfirmed. Recheck installed apps before retrying.",

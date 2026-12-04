@@ -453,7 +453,8 @@ impl Adb {
         Ok(())
     }
 
-    /// Use the standard streamed ADB install so the app does not stage an APK on the device.
+    /// Stream directly through Android's installer. Keep the approved default
+    /// permission grant (-g) covered by the live workflow test.
     pub fn install_apk(
         &self,
         transport: u64,
@@ -470,6 +471,7 @@ impl Adb {
                     "install",
                     "--streaming",
                     "-r",
+                    "-g",
                     "--user",
                     "0",
                     path,

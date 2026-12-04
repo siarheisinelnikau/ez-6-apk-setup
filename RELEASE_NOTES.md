@@ -1,7 +1,7 @@
 ## 0.3.0
 
-- APK installation uses standard streamed ADB on supported firmware. A denied or unreadable firmware policy stops the workflow before streaming. Installing or updating apps requires explicit confirmation at the red installation step.
-- The installer binds writes and version checks to an authorized USB session, targets Android user 0, and verifies that selected APK bytes are unchanged before sending them. Android handles normal runtime permission authorization.
+- APK installation uses standard streamed ADB on supported firmware. A denied or unreadable firmware policy stops the next APK before it is streamed. Installing or updating apps requires explicit confirmation at the red installation step.
+- The installer binds writes and version checks to an authorized USB session, targets Android user 0, and verifies that selected APK bytes are unchanged before sending them. Confirmed installs use `-g` by default so Android grants eligible requested runtime permissions at install time. The red confirmation displays this effect.
 - After an interrupted or unconfirmed install, retry starts with a fresh inventory. Already-matching versions are skipped. The scripted head unit exercises the install and verification workflow without a vehicle.
 - Streamed installation on physical Mazda firmware still requires verification.
 

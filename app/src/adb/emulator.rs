@@ -246,9 +246,13 @@ if exist "state\user" (
 if defined activeUser if not "%activeUser%"=="0" exit /b 96
 if not "%~4"=="--streaming" exit /b 97
 if not "%~5"=="-r" exit /b 97
-if not "%~6"=="--user" exit /b 97
-if not "%~7"=="0" exit /b 97
-if not exist "%~8" exit /b 97
+if not "%~6"=="-g" exit /b 97
+if not "%~7"=="--user" exit /b 97
+if not "%~8"=="0" exit /b 97
+set "apk=%~9"
+if not exist "%apk%" exit /b 97
+shift
+if not "%~9"=="" exit /b 97
 if exist "state\install-answer" (
   type "state\install-answer"
   if exist "state\install-stderr" type "state\install-stderr" >&2
@@ -257,7 +261,7 @@ if exist "state\install-answer" (
 )
 for /d %%p in ("fixtures\*") do (
   for %%f in ("%%p\*.apk") do (
-    fc /b "%~8" "%%f" >nul && (
+    fc /b "%apk%" "%%f" >nul && (
       >"installed\%%~nxp.apk" echo %%~nf
       if exist "state\install-lose-ack" (
         del "state\install-lose-ack"

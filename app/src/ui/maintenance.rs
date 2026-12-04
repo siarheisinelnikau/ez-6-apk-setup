@@ -320,8 +320,9 @@ impl Draw<'_> {
                 ),
                 p.warning,
             ),
-            Outcome::Pending if selected_current && installing => {
-                (live.unwrap_or(step.pending), p.accent)
+            Outcome::Pending if selected_current && installing => (step.pending, p.accent),
+            Outcome::Pending if !demo && selected_current && step.kind == StepKind::Install => {
+                (live.unwrap_or(step.pending), p.bad)
             }
             Outcome::Pending => (live.unwrap_or(step.pending), p.muted),
             Outcome::Success | Outcome::AlreadyPresent if live.is_some() => {
@@ -950,7 +951,7 @@ impl Draw<'_> {
             Outcome::Pending if current => (self.t("Current", "Текущий"), p.accent),
             Outcome::Pending => (self.t("Waiting", "Ожидание"), p.muted),
             Outcome::Success if !demo && step == StepKind::Install => (
-                self.t("Awaiting version check", "Ожидает сверки версии"),
+                self.t("Install step completed", "Этап установки завершён"),
                 p.muted,
             ),
             Outcome::Success => (self.t("Completed", "Готово"), p.good),

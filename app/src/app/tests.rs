@@ -484,7 +484,7 @@ fn live_install_waits_for_confirmation_then_streams_and_verifies() -> Result<()>
     let calls = head.calls();
     assert_eq!(
         calls
-            .matches("-t 1 install --streaming -r --user 0 ")
+            .matches("-t 1 install --streaming -r -g --user 0 ")
             .count(),
         1,
         "{calls}"
@@ -495,7 +495,9 @@ fn live_install_waits_for_confirmation_then_streams_and_verifies() -> Result<()>
         "{calls}"
     );
     assert!(
-        !calls.contains("password") && !calls.contains(" push "),
+        !calls.contains("password")
+            && !calls.contains(" push ")
+            && !calls.contains("shell pm grant"),
         "{calls}"
     );
     Ok(())
