@@ -107,6 +107,8 @@ After the script, the property is read back by its **own** `getprop` command rat
 
 The app installs with a plain `adb shell pm install -r` — the way MazdaUnlock, the utility this workflow was proved on, installs. An earlier version of this program bundled a Java helper (`InstallHelper.dex`) that drove the `PackageInstaller` API by hand; once the property above reads `false` it buys nothing, and the helper was dropped along with its build script.
 
+**The risky stages run only when they are needed.** The installer check reads the property, and a head unit that already reads `false` skips both the unlock stage and the restart stage — the run goes straight from the version check to the transfer and the `pm install`. The unlock stage reads the property again before planting anything, so a head unit unlocked by hand between the check and the stage is honoured too. Only a locked head unit ever sees the payload, and only a refusal of a package while the property reads `false` ever asks for the restart.
+
 The Windows app checks the active Android user before installing and reads back the installed package versions separately. Installation depends on the head unit's firmware and policy.
 
 Upload the APKs to `/data/local/tmp` on the head unit only. The install service cannot read files from `/sdcard`: SELinux keeps `system_server` away from shared storage, and the installation fails with `System server has no access to read file context u:object_r:fuse:s0`.

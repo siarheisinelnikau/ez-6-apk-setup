@@ -58,6 +58,17 @@ pub(super) fn install_stage(
             // raises its own shell for the moment. Nothing is restarted here:
             // applying the property takes a restart that drops USB, and that
             // is the operator's decision, not this stage's.
+            //
+            // The property is read once more: a direct install may have
+            // landed between the check and this stage, and a head unit that
+            // reads false now needs nothing planted at all.
+            if adb.install_property(serial, password, log)? == Some(false) {
+                log(format!(
+                    "< {} reads false — the unlock stage has nothing to plant.",
+                    crate::unlock::PROPERTY
+                ));
+                return Ok(AlreadyPresent);
+            }
             match adb.unlock_installs(serial, password, log)? {
                 UnlockState::Ready | UnlockState::Unlocked => {}
                 UnlockState::Blocked(reason) => bail!(
@@ -463,8 +474,8 @@ impl App {
             && outcome == Outcome::AlreadyPresent
         {
             self.log_text(
-                "The installer is already unlocked — the stage is skipped.",
-                "Установщик уже разблокирован — этап пропускается.",
+                "The installer is already unlocked — the risky stages are skipped.",
+                "Установщик уже разблокирован — рисковые этапы пропускаются.",
             );
         }
         if step == INSTALL && outcome == Outcome::Success {

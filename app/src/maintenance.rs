@@ -553,12 +553,21 @@ impl Progress {
                 }
                 self.index = SUMMARY;
             }
-            // Live: the installer is already unlocked, so only the unlock
-            // stage is skipped. The demo models a responding firmware
-            // installer API and jumps straight to the approval check.
+            // Live: the installer is already unlocked, so both risky stages
+            // are skipped — the property needs no planting, and the restart
+            // belongs to the firmware installer API a live run never
+            // performs. The demo models a responding firmware installer API
+            // and jumps straight to the approval check.
             Outcome::AlreadyPresent if self.live && self.index == INSTALLER_CHECK => {
                 self.outcomes[INSTALLER_PREPARE] = Outcome::Skipped;
                 self.index = INSTALLER_PREPARE + 1;
+                self.advance_past_firmware_steps();
+            }
+            // Live: the unlock stage found the property already false and
+            // planted nothing — the same outcome as the check above, from
+            // the stage of its own.
+            Outcome::AlreadyPresent if self.live && self.index == INSTALLER_PREPARE => {
+                self.index += 1;
                 self.advance_past_firmware_steps();
             }
             Outcome::AlreadyPresent => {

@@ -384,7 +384,21 @@ fn sample_apk() -> (PathBuf, String, Option<u64>) {
 
 #[test]
 fn live_install_authorizes_transfers_installs_and_verifies() -> Result<()> {
+    run_live_install(adb::emulator::Head::fresh()?, true)
+}
+
+/// A head unit whose installer is already unlocked plants nothing: the
+/// property reads false at the check, both risky stages are skipped, and the
+/// run goes straight from the inventory to the transfer — the way an
+/// operator who never wants the red steps wants it.
+#[test]
+fn an_unlocked_head_unit_installs_without_the_risky_stages() -> Result<()> {
     let head = adb::emulator::Head::fresh()?;
+    head.write("state/unlocked", b"")?;
+    run_live_install(head, false)
+}
+
+fn run_live_install(head: adb::emulator::Head, expect_unlock: bool) -> Result<()> {
     let mut app = with_saved_vin();
     app.window = std::ptr::dangling_mut::<std::ffi::c_void>();
     app.animate = false;
@@ -425,18 +439,32 @@ fn live_install_authorizes_transfers_installs_and_verifies() -> Result<()> {
     assert_eq!(app.maintenance.steps().status(INSTALL), Outcome::Success);
     assert_eq!(app.maintenance.steps().status(SUMMARY), Outcome::Success);
 
-    // The live stages run the unlock between checking the property and
-    // transferring: the property the firmware reads, and the payload that
-    // lets an ADB shell write it. Both commands have to reach the head unit.
+    // The property is read at the check, and — when the head unit is still
+    // locked — the unlock plants its payload between the check and the
+    // transfer. An unlocked head unit plants nothing at all.
     let calls = head.calls();
     assert!(
-        calls.contains(&format!("sh {}", crate::unlock::SCRIPT)),
-        "the unlock script was never sent:\n{calls}"
-    );
-    assert!(
         calls.contains(&format!("getprop {}", crate::unlock::PROPERTY)),
-        "the property was never read back:\n{calls}"
+        "the property was never read:\n{calls}"
     );
+    if expect_unlock {
+        assert!(
+            calls.contains(&format!("sh {}", crate::unlock::SCRIPT)),
+            "the unlock script was never sent:\n{calls}"
+        );
+    } else {
+        assert!(
+            !calls.contains(&format!("sh {}", crate::unlock::SCRIPT)),
+            "an unlocked head unit must not be planted:\n{calls}"
+        );
+        assert!(
+            app.maintenance
+                .steps()
+                .status(crate::maintenance::INSTALLER_PREPARE)
+                == Outcome::Skipped,
+            "the unlock stage must be skipped"
+        );
+    }
     // The install itself is the plain command MazdaUnlock runs: no helper,
     // no session, no app_process.
     assert!(
