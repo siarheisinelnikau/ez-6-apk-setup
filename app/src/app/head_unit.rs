@@ -74,7 +74,7 @@ pub(super) fn install_stage(
                 if cancelled.load(Ordering::Relaxed) {
                     return Ok(Cancelled);
                 }
-                adb.install_apk(transport, snapshot.path(), snapshot.size, log)
+                adb.install_apk(serial, &apk.package, snapshot.path(), snapshot.size, log)
                     .with_context(|| format!("Install {}", apk.package))?;
             }
             Ok(Complete)

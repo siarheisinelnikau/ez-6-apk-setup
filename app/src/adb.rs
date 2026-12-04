@@ -387,8 +387,17 @@ impl Adb {
             ids.next().is_none(),
             "ADB returned an ambiguous USB transport"
         );
-        id.filter(|&id| id > 0)
-            .context("ADB did not identify this USB transport")
+        let id = id
+            .filter(|&id| id > 0)
+            .context("ADB did not identify this USB transport")?;
+        // Ask ADB to select the only USB transport, independent of how the
+        // display serial is spelled in devices -l.
+        let usb = self.run_with_timeout(&["-d", "get-serialno"], SHELL_TIMEOUT, log)?;
+        ensure!(
+            exact_stdout(&usb, serial.as_bytes()),
+            "ADB did not confirm the selected Mazda as the only USB device"
+        );
+        Ok(id)
     }
 
     pub fn installed_versions(
@@ -399,7 +408,7 @@ impl Adb {
         self.package_versions(transport, false, log)
     }
 
-    /// Include system packages even if user 0 has hidden or uninstalled them.
+    /// Include preloaded system packages even when hidden or uninstalled for user 0.
     pub fn system_packages(
         &self,
         transport: u64,
@@ -423,7 +432,7 @@ impl Adb {
             "0",
         ];
         if system {
-            args.extend(["-s", "-u"]);
+            args.extend(["-s", "-u", "-a"]);
         }
         let output = self.shell_for(
             ["-t", &transport.to_string()],
@@ -457,23 +466,29 @@ impl Adb {
     /// permission grant (-g) covered by the live workflow test.
     pub fn install_apk(
         &self,
-        transport: u64,
+        serial: &str,
+        package: &str,
         path: &Path,
         apk_size: u64,
         log: &mut impl FnMut(String),
     ) -> Result<()> {
         let path = path.to_str().context("The APK path is not valid Unicode")?;
+        // An ADB server can reuse a numeric transport ID after restarting.
+        // Select the approved serial for the actual write so an unrelated
+        // device with the reused numeric ID cannot inherit that write.
         let output = self
             .run_with_timeout(
                 &[
-                    "-t",
-                    &transport.to_string(),
+                    "-s",
+                    serial,
                     "install",
                     "--streaming",
                     "-r",
                     "-g",
                     "--user",
                     "0",
+                    "--pkg",
+                    package,
                     path,
                 ],
                 sized_timeout(INSTALL_TIMEOUT, apk_size, INSTALL_RATE),

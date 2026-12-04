@@ -1,7 +1,7 @@
 ## 0.3.0
 
 - APK installation uses standard streamed ADB on supported firmware. A denied or unreadable firmware policy stops the next APK before it is streamed. Installing or updating apps requires explicit confirmation at the red installation step.
-- The installer binds writes and version checks to an authorized USB session, targets Android user 0, and verifies that selected APK bytes are unchanged before sending them. Confirmed installs use `-g` by default so Android grants eligible requested runtime permissions at install time. The red confirmation displays this effect.
+- Live installation requires a single confirmed Mazda USB connection. The app checks the transport before sending each APK and addresses the install command by verified serial number, user 0, and package name. It excludes hidden system preloads and verifies the APK bytes before sending them. Confirmed installs use `-g` by default so Android grants eligible requested runtime permissions at install time. The red confirmation displays this effect.
 - After an interrupted or unconfirmed install, retry starts with a fresh inventory. Already-matching versions are skipped. The scripted head unit exercises the install and verification workflow without a vehicle.
 - Streamed installation on physical Mazda firmware still requires verification.
 
@@ -25,7 +25,7 @@
 
 - Launching the application twice opened a second window, and both could take the same head unit in parallel. The first window holds a lease on its settings profile now, and a second launch brings that window forward and steps aside; a development build keeps its own profile and its own lease.
 - The startup splash could not be avoided. **Preferences** has a **Show splash screen on launch** switch, and clearing it opens the workspace directly.
-- The selected head unit is checked again before anything is sent to its shell, so a device that stopped being connected in the middle of an operation receives no command at all. Which device that is remains a matter of the cable: no `product:` or `model:` value in ADB is required, because firmware of another market reports other identifiers, and an authorized head unit should not be locked out by the name it answers to.
+- The selected USB device is checked again before opening Android Settings for language or time zone changes.
 - An update no longer replaces the installed executable blind: the running application is waited for, the previous executable is kept until the new workspace has been seen, and a new version that fails to start brings the old one back. Closing the window during a download cancels it.
 - The startup splash, the window icon and both themes were redrawn; the icon carries its ten sizes in a third of the bytes it used to.
 

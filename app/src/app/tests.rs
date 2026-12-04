@@ -495,7 +495,7 @@ fn live_install_waits_for_confirmation_then_streams_and_verifies() -> Result<()>
     let calls = head.calls();
     assert_eq!(
         calls
-            .matches("-t 1 install --streaming -r -g --user 0 ")
+            .matches("-s EMULATOR install --streaming -r -g --user 0 --pkg com.example.sample ")
             .count(),
         1,
         "{calls}"
@@ -552,6 +552,23 @@ fn a_new_transport_cannot_inherit_install_approval() -> Result<()> {
     wait_for_step(&mut app, INSTALL, Outcome::Failure)?;
     assert_eq!(app.maintenance.steps().retry_start(), Some(DISCOVERY));
     assert!(!head.calls().contains(" install "), "{}", head.calls());
+    Ok(())
+}
+
+#[test]
+fn the_approved_identity_must_be_the_actual_usb_device() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    let mut app = live_app(&head, INVENTORY)?;
+    head.write("state/usb-serial", b"OTHER\r\n")?;
+    app.perform(Action::OpenProgress);
+    wait_for_step(&mut app, INVENTORY, Outcome::Failure)?;
+    assert_eq!(app.maintenance.steps().retry_start(), Some(DISCOVERY));
+    let calls = head.calls();
+    assert!(calls.contains("-d get-serialno"), "{calls}");
+    assert!(
+        !calls.contains(" shell ") && !calls.contains(" install "),
+        "{calls}"
+    );
     Ok(())
 }
 
@@ -677,9 +694,11 @@ fn a_rejected_install_does_not_restart_the_head_unit() -> Result<()> {
 fn a_system_package_stops_the_entire_batch_before_streaming() -> Result<()> {
     let head = adb::emulator::Head::fresh()?;
     let sample = selected_apk(&head)?;
+    head.write("system/com.mazda.hidden.apk", b"31\r\n")?;
+    assert!(head.read("installed/com.mazda.hidden.apk").is_empty());
     let system_path = head.write(
         "built-in.apk",
-        &crate::apk::tests::sample_apk_for("com.mazda.settings"),
+        &crate::apk::tests::sample_apk_for("com.mazda.hidden"),
     )?;
     let system = crate::apk::Apk::from_path(system_path);
     let work = [install_file(&sample), install_file(&system)];
@@ -694,7 +713,9 @@ fn a_system_package_stops_the_entire_batch_before_streaming() -> Result<()> {
     )
     .unwrap_err();
     assert!(format!("{error:#}").contains("system package"));
-    assert!(!head.calls().contains(" install "), "{}", head.calls());
+    let calls = head.calls();
+    assert!(calls.contains("--user 0 -s -u -a"), "{calls}");
+    assert!(!calls.contains(" install "), "{calls}");
     Ok(())
 }
 
@@ -762,6 +783,25 @@ fn retry_after_a_lost_install_answer_requires_fresh_inventory_and_consent() -> R
 }
 
 #[test]
+fn the_install_command_carries_the_expected_package_name() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    let apk = selected_apk(&head)?;
+    let result = head.adb().install_apk(
+        "EMULATOR",
+        "com.example.other",
+        &apk.path,
+        apk.size,
+        &mut |_| {},
+    );
+    assert!(result.is_err());
+    let calls = head.calls();
+    assert!(calls.contains("--pkg com.example.other"), "{calls}");
+    assert!(head.read("installed/com.example.sample.apk").is_empty());
+    assert!(head.read("installed/com.example.other.apk").is_empty());
+    Ok(())
+}
+
+#[test]
 fn inconsistent_success_answers_do_not_confirm_installation() -> Result<()> {
     for (stdout, stderr, zero_exit) in [
         (
@@ -782,7 +822,13 @@ fn inconsistent_success_answers_do_not_confirm_installation() -> Result<()> {
         if zero_exit {
             head.write("state/install-zero-exit", b"")?;
         }
-        let response = head.adb().install_apk(1, &apk.path, apk.size, &mut |_| {});
+        let response = head.adb().install_apk(
+            "EMULATOR",
+            "com.example.sample",
+            &apk.path,
+            apk.size,
+            &mut |_| {},
+        );
         assert!(response.is_err(), "{stdout:?}, {stderr:?}, {zero_exit}");
         assert_eq!(
             head.calls().matches(" install ").count(),

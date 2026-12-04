@@ -146,6 +146,7 @@ impl Drop for Head {
 /// Keep policy checks and installed packages in separate fixture state.
 const SCRIPT: &str = r#"
 if "%~1"=="devices" goto :devices
+if "%~1"=="-d" goto :onlyUsb
 if "%~1"=="-t" goto :transport
 if "%~1"=="-s" goto :serial
 exit /b 90
@@ -167,11 +168,20 @@ if exist "state\transport" (
   set "transport=1"
 )
 if not "%~2"=="%transport%" exit /b 91
-if "%~3"=="install" goto :install
 goto :shell
+
+:onlyUsb
+if not "%~2"=="get-serialno" exit /b 91
+if exist "state\usb-serial" (
+  type "state\usb-serial"
+) else (
+  echo @@SERIAL@@
+)
+exit /b 0
 
 :serial
 if not "%~2"=="@@SERIAL@@" exit /b 91
+if "%~3"=="install" goto :install
 goto :shell
 
 :shell
@@ -203,7 +213,18 @@ if not "%~8"=="--user" exit /b 94
 if not "%~9"=="0" exit /b 95
 set "packages=installed"
 shift
-if "%~9"=="-s" set "packages=system"
+if "%~9"=="-s" goto :systemPackages
+if not "%~9"=="" exit /b 94
+goto :readPackages
+
+:systemPackages
+shift
+if not "%~9"=="-u" exit /b 94
+shift
+if not "%~9"=="-a" exit /b 94
+set "packages=system"
+
+:readPackages
 setlocal EnableDelayedExpansion
 for %%f in ("!packages!\*.apk") do (
   set /p version=<"%%f"
@@ -249,6 +270,11 @@ if not "%~5"=="-r" exit /b 97
 if not "%~6"=="-g" exit /b 97
 if not "%~7"=="--user" exit /b 97
 if not "%~8"=="0" exit /b 97
+if not "%~9"=="--pkg" exit /b 97
+shift
+set "expectedPackage=%~9"
+if not defined expectedPackage exit /b 97
+shift
 set "apk=%~9"
 if not exist "%apk%" exit /b 97
 shift
@@ -259,7 +285,7 @@ if exist "state\install-answer" (
   if exist "state\install-zero-exit" exit /b 0
   exit /b 98
 )
-for /d %%p in ("fixtures\*") do (
+for /d %%p in ("fixtures\*") do if "%%~nxp"=="%expectedPackage%" (
   for %%f in ("%%p\*.apk") do (
     fc /b "%apk%" "%%f" >nul && (
       >"installed\%%~nxp.apk" echo %%~nf
