@@ -709,7 +709,7 @@ impl Adb {
             "Install {package}: Android user {} is active; the installer runs as user 0",
             current.trim()
         );
-        let remote = remote_apk(package);
+        let remote = remote_apk(package, Some(version_code));
         // The expected version never reaches the head unit — `pm install`
         // takes no such argument — but the log names what this installation
         // is asked to produce, so the version check can be read against it.
@@ -747,7 +747,7 @@ impl Adb {
                     log(format!(
                         "< {package}: the head unit reported Success before the shell timed out"
                     ));
-                    self.remove_remote_apk(serial, password, package, log);
+                    self.remove_remote_apk(serial, password, package, Some(version_code), log);
                     return Ok(());
                 }
                 let cause = redact_password(&detail, password);
@@ -824,16 +824,17 @@ impl Adb {
         complaint
     }
 
-    /// Uploads one APK to `/data/local/tmp/<package>.apk` — the only folder
-    /// the system installer can read.
+    /// Uploads one APK to `/data/local/tmp/<package>[-<version>].apk` — the
+    /// only folder the system installer can read.
     pub fn push_apk(
         &self,
         serial: &str,
         local: &Path,
         package: &str,
+        version: Option<u64>,
         log: &mut impl FnMut(String),
     ) -> Result<()> {
-        let remote = remote_apk(package);
+        let remote = remote_apk(package, version);
         let size = fs::metadata(local)
             .with_context(|| format!("Read {}", local.display()))?
             .len();
@@ -848,9 +849,10 @@ impl Adb {
         serial: &str,
         password: &str,
         package: &str,
+        version: Option<u64>,
         log: &mut impl FnMut(String),
     ) {
-        let remote = remote_apk(package);
+        let remote = remote_apk(package, version);
         let result = self
             .shell(serial, &["rm", "-f", &remote], password, SHELL_TIMEOUT, log)
             .and_then(|output| {
@@ -867,9 +869,16 @@ impl Adb {
     }
 }
 
-/// The only path the system installer accepts for a transferred APK.
-fn remote_apk(package: &str) -> String {
-    format!("{REMOTE_APK_DIR}/{package}.apk")
+/// The only path the system installer accepts for a transferred APK. The
+/// expected version rides in the file name — a package name carries no
+/// hyphen, so `<package>-<version>.apk` is unambiguous — which is how the
+/// emulated head unit remembers the version it is asked to install; the real
+/// package manager reads it from the APK's manifest and never sees it.
+fn remote_apk(package: &str, version: Option<u64>) -> String {
+    match version {
+        Some(version) => format!("{REMOTE_APK_DIR}/{package}-{version}.apk"),
+        None => format!("{REMOTE_APK_DIR}/{package}.apk"),
+    }
 }
 
 
@@ -1239,8 +1248,10 @@ mod tests {
             &mut |line| log.push(line),
         )?;
         let calls = head.calls();
+        // The expected version rides in the transferred file name, so the
+        // emulated head unit can remember it; `pm install` itself stays plain.
         assert!(
-            calls.contains("shell pm install -r -g /data/local/tmp/com.example.sample.apk"),
+            calls.contains("shell pm install -r -g /data/local/tmp/com.example.sample-7.apk"),
             "{calls}"
         );
         assert!(

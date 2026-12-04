@@ -383,6 +383,33 @@ fn sample_apk() -> (PathBuf, String, Option<u64>) {
 }
 
 #[test]
+fn a_device_scan_waits_for_the_head_unit_to_be_free() {
+    let mut app = with_saved_vin();
+    app.window = std::ptr::dangling_mut::<std::ffi::c_void>();
+    // The head unit answers one operation at a time: a scan started beside an
+    // installation stage would interleave with it in the log and on the cable.
+    app.maintenance.install = Some(PackageRequest::new(1, INSTALL));
+    app.refresh_devices();
+    assert!(
+        !app.scanning,
+        "a device scan must not run beside an installation stage"
+    );
+
+    app.maintenance.install = None;
+    app.maintenance.package_request = Some(PackageRequest::new(2, APP_CHECK));
+    app.refresh_devices();
+    assert!(
+        !app.scanning,
+        "a device scan must not run beside a package check"
+    );
+
+    // With the head unit free, the same call does start a scan.
+    app.maintenance.package_request = None;
+    app.refresh_devices();
+    assert!(app.scanning, "a free head unit accepts a device scan");
+}
+
+#[test]
 fn live_install_authorizes_transfers_installs_and_verifies() -> Result<()> {
     run_live_install(adb::emulator::Head::fresh()?, true)
 }
@@ -399,14 +426,26 @@ fn an_unlocked_head_unit_installs_without_the_risky_stages() -> Result<()> {
 }
 
 fn run_live_install(head: adb::emulator::Head, expect_unlock: bool) -> Result<()> {
+    // A real APK, so the whole round trip is honest: the manifest is read on
+    // the PC, the version rides to the head unit in the transferred file
+    // name, the emulated head unit installs it, and the version check reads
+    // the same version back.
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "mazda-live-{}-{}.apk",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::write(&path, crate::apk::tests::sample_apk())?;
+    let apk = crate::apk::Apk::from_path(path.clone());
+    assert_eq!(apk.metadata.as_ref().unwrap().version_code, Some(123));
+
     let mut app = with_saved_vin();
     app.window = std::ptr::dangling_mut::<std::ffi::c_void>();
     app.animate = false;
     app.adb = Some(head.adb());
     app.settings.password = "fixture".to_owned();
     app.maintenance.target_serial = Some("EMULATOR".to_owned());
-    let mut apk = example_apk("com.example.sample.apk", "com.example.sample");
-    apk.path = sample_apk().0;
     app.apks.push(apk);
     advance_live(&mut app, INVENTORY);
     app.perform(Action::OpenProgress);
@@ -466,12 +505,21 @@ fn run_live_install(head: adb::emulator::Head, expect_unlock: bool) -> Result<()
         );
     }
     // The install itself is the plain command MazdaUnlock runs: no helper,
-    // no session, no app_process.
+    // no session, no app_process. The expected version rides in the
+    // transferred file name so the emulated head unit can remember it.
     assert!(
-        calls.contains("shell pm install -r -g /data/local/tmp/com.example.sample.apk"),
+        calls.contains("shell pm install -r -g /data/local/tmp/com.example.sample-123.apk"),
         "the plain install never reached the head unit:\n{calls}"
     );
     assert!(!calls.contains("app_process"), "{calls}");
+    // The head unit installed it under the clean package name, at the
+    // requested version — the version check reads exactly that back.
+    assert!(
+        head.folder("installed").contains(&"com.example.sample.apk".to_owned()),
+        "{:?}",
+        head.folder("installed")
+    );
+    assert_eq!(head.read("installed/com.example.sample.apk").trim(), "123");
     assert!(app.maintenance.package_report.as_ref().unwrap().all_match());
     let calls = head.calls();
     assert_eq!(
@@ -553,12 +601,12 @@ fn the_install_stage_runs_the_plain_pm_install_and_cleans_up() -> Result<()> {
     // The way MazdaUnlock installs: no app_process, no helper, no session —
     // a plain `pm install -r` of the transferred copy.
     assert!(
-        calls.contains("shell pm install -r -g /data/local/tmp/com.example.sample.apk"),
+        calls.contains("shell pm install -r -g /data/local/tmp/com.example.sample-7.apk"),
         "{calls}"
     );
     assert!(!calls.contains("app_process"), "{calls}");
     assert!(
-        calls.contains("rm -f /data/local/tmp/com.example.sample.apk"),
+        calls.contains("rm -f /data/local/tmp/com.example.sample-7.apk"),
         "{calls}"
     );
     assert!(

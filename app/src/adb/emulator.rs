@@ -107,6 +107,13 @@ impl Head {
             .unwrap_or_default()
     }
 
+    /// The content of a file the emulated head unit holds, for the tests that
+    /// read its memory rather than its command lines.
+    #[cfg(test)]
+    pub(crate) fn read(&self, name: &str) -> String {
+        fs::read_to_string(self.dir.join(name)).unwrap_or_default()
+    }
+
     fn create(script: &str) -> Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let root = std::env::temp_dir();
@@ -250,17 +257,22 @@ exit /b 0
 :install
 rem A plain `pm install -r <apk>`: the transferred copy must be on the head
 rem unit, and the head unit then reports the package manager's own verdict.
-rem The expected version is not passed — the installed version is not known
-rem to the head unit here; the version check of the workflow decides it.
-rem The file name is read back through `for`, which strips the quotes of the
-rem command line: a batch parameter with a space in it would split `if`.
+rem The expected version rides in the file name (`<package>-<version>.apk`);
+rem a package name carries no hyphen, so the last hyphen separates it, and
+rem the installed record keeps the clean package name. The file name is read
+rem back through `for`, which strips the quotes of the command line: a batch
+rem parameter with a space in it would split `if`.
 setlocal EnableDelayedExpansion
-for %%f in ("%~8") do set "name=%%~nxf"
-if not exist "pushed\!name!" (
+for %%f in ("%~8") do set "fn=%%~nf"
+set "pkg=!fn!"
+set "ver=1"
+for /f "tokens=1 delims=-" %%p in ("!fn!") do set "pkg=%%p"
+for /f "tokens=2 delims=-" %%v in ("!fn!") do set "ver=%%v"
+if not exist "pushed\!fn!.apk" (
   echo Failure [INSTALL_FAILED_INTERNAL_ERROR]
   exit /b 98
 )
->"installed\!name!" echo 1
+>"installed\!pkg!.apk" echo !ver!
 echo Performing Streamed Install
 echo Success
 exit /b 0

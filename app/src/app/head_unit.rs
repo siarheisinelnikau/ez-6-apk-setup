@@ -85,11 +85,11 @@ pub(super) fn install_stage(
                 !work.is_empty(),
                 "The version comparison left no APK to transfer"
             );
-            for (path, package, _) in work {
+            for (path, package, version) in work {
                 if cancelled.load(Ordering::Relaxed) {
                     return Ok(Cancelled);
                 }
-                adb.push_apk(serial, path, package, log)?;
+                adb.push_apk(serial, path, package, *version, log)?;
             }
             Ok(Complete)
         }
@@ -117,7 +117,13 @@ pub(super) fn install_stage(
                         log(format!("< {package}: the head unit reported Success."));
                         // The package manager has the APK now; the staging
                         // copy is no longer needed.
-                        adb.remove_remote_apk(serial, password, package, log);
+                        adb.remove_remote_apk(
+                            serial,
+                            password,
+                            package,
+                            Some(*version_code),
+                            log,
+                        );
                     }
                     Err(error) => {
                         // A package the head unit refuses while the property
@@ -149,7 +155,10 @@ pub(super) fn install_stage(
 
 impl App {
     pub(super) fn refresh_devices(&mut self) {
-        if self.scanning || self.opening_settings || self.update_in_progress() {
+        // The head unit answers one operation at a time: a device scan never
+        // runs beside an installation stage, a package check, opening
+        // Settings, or a removal, so the log and the head unit stay in step.
+        if self.scanning || self.head_unit_busy() || self.update_in_progress() {
             return;
         }
         self.scanning = true;
