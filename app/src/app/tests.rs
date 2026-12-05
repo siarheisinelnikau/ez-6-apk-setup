@@ -825,7 +825,48 @@ fn cancellation_during_preflight_prevents_the_install_command() -> Result<()> {
         },
     )?;
     assert_eq!(result, InstallStageOutcome::Cancelled);
-    assert!(!head.calls().contains(" install "), "{}", head.calls());
+    let calls = head.calls();
+    assert!(
+        !calls.contains("--show-versioncode --user 0 com.example.sample"),
+        "{calls}"
+    );
+    assert!(!calls.contains(" install "), "{calls}");
+    Ok(())
+}
+
+#[test]
+fn cancellation_after_an_expanded_owner_read_stops_the_remaining_preflight() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    let first = selected_apk(&head)?;
+    let second = crate::apk::Apk::from_path(head.write(
+        "second.apk",
+        &crate::apk::tests::sample_apk_for("com.example.second"),
+    )?);
+    let cancelled = AtomicBool::new(false);
+    let mut reading_first = false;
+    let result = install_stage(
+        &head.adb(),
+        "EMULATOR",
+        1,
+        INSTALL,
+        &[install_file(&first), install_file(&second)],
+        &cancelled,
+        &mut |line| {
+            if reading_first && line.starts_with("< [exit ") {
+                cancelled.store(true, Ordering::Release);
+            }
+            if line.starts_with("> adb ")
+                && line.contains("--show-versioncode --user 0 -u com.example.sample")
+            {
+                reading_first = true;
+            }
+        },
+    )?;
+    assert_eq!(result, InstallStageOutcome::Cancelled);
+    let calls = head.calls();
+    assert!(calls.contains("--user 0 -u com.example.sample"), "{calls}");
+    assert!(!calls.contains("--user 0 -u com.example.second"), "{calls}");
+    assert!(!calls.contains(" install "), "{calls}");
     Ok(())
 }
 
@@ -1129,7 +1170,7 @@ fn the_final_version_read_blocks_replacement_after_a_concurrent_update() -> Resu
             &[install_file(&apk)],
             &AtomicBool::new(false),
             &mut |line| {
-                if !changed_version && line.contains("Android profile query") {
+                if !changed_version && line == "< [exit 0] false" {
                     changed_version = true;
                     head.write(
                         "installed/com.example.sample.apk",
@@ -1199,7 +1240,7 @@ fn adb_acknowledgement_alone_cannot_verify_the_selected_versions() -> Result<()>
 fn a_timeout_after_success_stays_unconfirmed_until_a_new_inventory_and_consent() -> Result<()> {
     let head = adb::emulator::Head::fresh()?;
     let mut app = live_app(&head, INVENTORY)?;
-    app.adb = Some(head.adb().with_install_timeout(Duration::from_millis(650)));
+    app.adb = Some(head.adb().with_install_timeout(Duration::from_millis(1200)));
     let path = head.write(
         "next.apk",
         &crate::apk::tests::sample_apk_for("com.example.second"),

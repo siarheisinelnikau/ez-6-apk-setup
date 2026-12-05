@@ -101,6 +101,10 @@ impl StepKind {
                 "The install step finished. The selected versions are checked separately.",
                 "Этап установки завершён. Выбранные версии сверяются отдельно.",
             )),
+            (Self::AppCheck, Outcome::Failure) => Some((
+                "Could not verify the selected package versions.",
+                "Не удалось сверить версии выбранных приложений.",
+            )),
             _ => None,
         }
     }

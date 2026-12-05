@@ -37,11 +37,20 @@ pub(super) fn install_stage(
                 "No verified APKs were selected for installation"
             );
             require_approved_transport(adb, serial, transport, log)?;
+            if cancelled.load(Ordering::Acquire) {
+                return Ok(Cancelled);
+            }
             let versions = adb.installed_versions(serial, log)?;
+            if cancelled.load(Ordering::Acquire) {
+                return Ok(Cancelled);
+            }
             let system = adb.system_packages(serial, log)?;
             // Validate the entire selection before issuing the first install.
             let mut candidates = Vec::new();
             for apk in work {
+                if cancelled.load(Ordering::Acquire) {
+                    return Ok(Cancelled);
+                }
                 ensure!(
                     !system.contains_key(&apk.package),
                     "{} is a system package. Installation stopped before sending any APK",
@@ -54,6 +63,9 @@ pub(super) fn install_stage(
                     }
                     candidates.push(apk);
                 }
+            }
+            if cancelled.load(Ordering::Acquire) {
+                return Ok(Cancelled);
             }
             if candidates.is_empty() {
                 return Ok(Complete);
@@ -93,9 +105,6 @@ pub(super) fn install_stage(
                     return Ok(Cancelled);
                 }
                 require_approved_transport(adb, serial, transport, log)?;
-                if !needs_install(apk, adb.installed_version(serial, &apk.package, log)?, log)? {
-                    continue;
-                }
                 if !adb.require_packages_outside_other_profiles(
                     serial,
                     &[&apk.package],
@@ -105,6 +114,16 @@ pub(super) fn install_stage(
                     return Ok(Cancelled);
                 }
                 adb.install_ready(serial, log)?;
+                if cancelled.load(Ordering::Acquire) {
+                    return Ok(Cancelled);
+                }
+                let version = adb.installed_version(serial, &apk.package, log)?;
+                if cancelled.load(Ordering::Acquire) {
+                    return Ok(Cancelled);
+                }
+                if !needs_install(apk, version, log)? {
+                    continue;
+                }
                 require_approved_transport(adb, serial, transport, log)?;
                 log(format!(
                     "< Ready to install {} version {}",
