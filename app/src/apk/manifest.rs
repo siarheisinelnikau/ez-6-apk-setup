@@ -9,9 +9,11 @@ const XML: u16 = 0x0003;
 const STRING_POOL: u16 = 0x0001;
 const RESOURCE_MAP: u16 = 0x0180;
 const START_ELEMENT: u16 = 0x0102;
+const END_ELEMENT: u16 = 0x0103;
 const NO_STRING: u32 = u32::MAX;
 const ANDROID_NS: &str = "http://schemas.android.com/apk/res/android";
 const SPLITS_REQUIRED: &str = "This APK declares required splits. Select a complete standalone APK";
+const MIN_SDK_RESOURCE_ID: u32 = 0x0101_020c;
 
 // Nonzero IDs come from AOSP core/res/res/values/public-final.xml.
 const ROOT_ATTRIBUTES: [(&str, u32); 8] = [
@@ -63,7 +65,10 @@ pub(super) fn read(bytes: &[u8]) -> Result<Metadata> {
                     resource_map.len() <= pool.offsets.len(),
                     "Android XML resource map exceeds the string pool"
                 );
-                return read_manifest(&chunk.bytes[chunk.header_size..], &pool, resource_map);
+                let mut metadata =
+                    read_manifest(&chunk.bytes[chunk.header_size..], &pool, resource_map)?;
+                metadata.min_sdk = read_min_sdk(&chunks[chunk.bytes.len()..], &pool, resource_map)?;
+                return Ok(metadata);
             }
             // Android reads its string pool and resource map before the first XML node.
             0x0100..=0x017f => nodes_started = true,
@@ -169,26 +174,13 @@ fn read_manifest(element: &[u8], pool: &StringPool<'_>, resource_map: &[u8]) -> 
         pool.string(u32_at(element, 4)?)? == "manifest",
         "Missing Android manifest root"
     );
-    let start = usize::from(u16_at(element, 8)?);
-    let size = usize::from(u16_at(element, 10)?);
-    let count = usize::from(u16_at(element, 12)?);
-    ensure!(start >= 20 && size >= 20, "Invalid manifest attributes");
-    let end = start
-        .checked_add(
-            size.checked_mul(count)
-                .context("Too many manifest attributes")?,
-        )
-        .context("Too many manifest attributes")?;
-    let attributes = element
-        .get(start..end)
-        .context("Truncated manifest attributes")?;
     let mut package = None;
     let mut version_name = None;
     let mut version_code = None;
     let mut version_major = None;
     let mut seen = [false; ROOT_ATTRIBUTES.len()];
 
-    for attribute in attributes.chunks_exact(size) {
+    for attribute in element_attributes(element)? {
         let namespace = u32_at(attribute, 0)?;
         let namespace = (namespace != NO_STRING)
             .then(|| pool.string(namespace))
@@ -229,8 +221,8 @@ fn read_manifest(element: &[u8], pool: &StringPool<'_>, resource_map: &[u8]) -> 
             "versionName" => {
                 version_name = attribute_string(attribute, pool)?.filter(|name| !name.is_empty())
             }
-            "versionCode" => version_code = attribute_number(attribute, pool)?,
-            "versionCodeMajor" => version_major = attribute_number(attribute, pool)?,
+            "versionCode" => version_code = Some(integer_attribute(attribute, &name)?),
+            "versionCodeMajor" => version_major = Some(integer_attribute(attribute, &name)?),
             "isSplitRequired" => ensure!(
                 (0x10..=0x1f).contains(&attribute[15]) && u32_at(attribute, 16)? == 0,
                 SPLITS_REQUIRED
@@ -256,7 +248,96 @@ fn read_manifest(element: &[u8], pool: &StringPool<'_>, resource_map: &[u8]) -> 
         package,
         version_name,
         version_code,
+        min_sdk: None,
     })
+}
+
+fn read_min_sdk(
+    mut chunks: &[u8],
+    pool: &StringPool<'_>,
+    resource_map: &[u8],
+) -> Result<Option<u32>> {
+    let mut depth = 1;
+    let mut seen_uses_sdk = false;
+    let mut minimum = None;
+    while !chunks.is_empty() {
+        let chunk = Chunk::read(chunks)?;
+        let element = &chunk.bytes[chunk.header_size..];
+        match chunk.kind {
+            START_ELEMENT => {
+                if depth == 1 && pool.string(u32_at(element, 4)?)? == "uses-sdk" {
+                    ensure!(
+                        u32_at(element, 0)? == NO_STRING,
+                        "Invalid uses-sdk namespace"
+                    );
+                    ensure!(!seen_uses_sdk, "Duplicate uses-sdk declarations");
+                    seen_uses_sdk = true;
+                    minimum = min_sdk_attribute(element, pool, resource_map)?;
+                }
+                depth += 1;
+            }
+            END_ELEMENT => {
+                depth -= 1;
+                if depth == 0 {
+                    ensure!(
+                        pool.string(u32_at(element, 4)?)? == "manifest",
+                        "Invalid Android manifest closing element"
+                    );
+                    return Ok(minimum);
+                }
+            }
+            _ => {}
+        }
+        chunks = &chunks[chunk.bytes.len()..];
+    }
+    bail!("Missing Android manifest closing element")
+}
+
+fn min_sdk_attribute(
+    element: &[u8],
+    pool: &StringPool<'_>,
+    resource_map: &[u8],
+) -> Result<Option<u32>> {
+    let mut minimum = None;
+    for attribute in element_attributes(element)? {
+        let namespace = u32_at(attribute, 0)?;
+        let name_index = u32_at(attribute, 4)?;
+        let android_name = pool.string(name_index)? == "minSdkVersion"
+            && namespace != NO_STRING
+            && pool.string(namespace)? == ANDROID_NS;
+        let android_id = attribute_resource_id(resource_map, name_index)? == MIN_SDK_RESOURCE_ID;
+        ensure!(
+            android_name == android_id,
+            "Conflicting minSdkVersion resource ID"
+        );
+        if android_name {
+            ensure!(minimum.is_none(), "Duplicate minSdkVersion attributes");
+            let value = integer_attribute(attribute, "minSdkVersion")?;
+            ensure!(
+                value > 0 && i32::try_from(value).is_ok(),
+                "Invalid minSdkVersion"
+            );
+            minimum = Some(value);
+        }
+    }
+    Ok(minimum)
+}
+
+fn element_attributes(element: &[u8]) -> Result<std::slice::ChunksExact<'_, u8>> {
+    let start = usize::from(u16_at(element, 8)?);
+    let size = usize::from(u16_at(element, 10)?);
+    let count = usize::from(u16_at(element, 12)?);
+    ensure!(start >= 20 && size >= 20, "Invalid manifest attributes");
+    let end = start
+        .checked_add(
+            size.checked_mul(count)
+                .context("Too many manifest attributes")?,
+        )
+        .context("Too many manifest attributes")?;
+    let attributes = element
+        .get(start..end)
+        .context("Truncated manifest attributes")?;
+    Ok(attributes.chunks_exact(size))
 }
 
 fn attribute_resource_id(resource_map: &[u8], name_index: u32) -> Result<u32> {
@@ -279,12 +360,12 @@ fn attribute_string(attribute: &[u8], pool: &StringPool<'_>) -> Result<Option<St
     (index != NO_STRING).then(|| pool.string(index)).transpose()
 }
 
-fn attribute_number(attribute: &[u8], pool: &StringPool<'_>) -> Result<Option<u32>> {
-    if matches!(attribute[15], 0x10 | 0x11) {
-        Ok(Some(u32_at(attribute, 16)?))
-    } else {
-        Ok(attribute_string(attribute, pool)?.and_then(|text| text.parse().ok()))
-    }
+fn integer_attribute(attribute: &[u8], name: &str) -> Result<u32> {
+    ensure!(
+        matches!(attribute[15], 0x10 | 0x11),
+        "{name} must be a compiled Android integer"
+    );
+    u32_at(attribute, 16)
 }
 
 fn read_utf8_len(data: &mut &[u8]) -> Result<usize> {

@@ -5,7 +5,7 @@
 //! argument of `adb shell password` and on the stdin of shell commands) and
 //! never reaches a log line.
 
-use crate::model::{data_dir, write_atomic, Device, InstallBlock, DEFAULT_PASSWORD};
+use crate::model::{data_dir, write_atomic, Device, DeviceScan, InstallBlock, DEFAULT_PASSWORD};
 use anyhow::{ensure, Context, Result};
 use std::collections::BTreeMap;
 use std::fs;
@@ -363,6 +363,10 @@ impl Adb {
     }
 
     pub fn device(&self, log: &mut impl FnMut(String)) -> Result<Device> {
+        Ok(self.device_scan(log)?.device)
+    }
+
+    pub fn device_scan(&self, log: &mut impl FnMut(String)) -> Result<DeviceScan> {
         let output = self.run_with_timeout(&["devices", "-l"], Duration::from_secs(10), log)?;
         ensure!(output.status.success(), "adb devices: {}", text(&output));
         let listing = String::from_utf8_lossy(&output.stdout);
@@ -373,7 +377,17 @@ impl Adb {
                 skipped.join(", ")
             ));
         }
-        select_device(&listing)
+        let device = select_device(&listing)?;
+        let transport_id = match &device {
+            Device::Ready(serial) => {
+                ready_device_row(&listing, serial).and_then(listed_transport_id)
+            }
+            _ => None,
+        };
+        Ok(DeviceScan {
+            device,
+            transport_id,
+        })
     }
 
     /// Validates the selected head unit before an operation touches its shell.
@@ -398,12 +412,7 @@ impl Adb {
             matches!(select_device(listing)?, Device::Ready(found) if found == serial),
             "The selected head unit is unavailable"
         );
-        let line = listing
-            .lines()
-            .find(|line| {
-                let mut fields = line.split_whitespace();
-                fields.next() == Some(serial) && fields.next() == Some("device")
-            })
+        let line = ready_device_row(listing, serial)
             .context("ADB did not identify this USB connection")?;
         let fields: Vec<_> = line.split_whitespace().skip(2).collect();
         ensure!(
@@ -417,17 +426,8 @@ impl Adb {
                     .eq(["MZ680"]),
             "This USB device does not report the supported Mazda EZ-6 identity (j90a / MZ680)"
         );
-        let mut ids = fields
-            .iter()
-            .filter_map(|field| field.strip_prefix("transport_id:"));
-        let id = ids.next().and_then(|id| id.parse::<u64>().ok());
-        ensure!(
-            ids.next().is_none(),
-            "ADB returned an ambiguous USB transport"
-        );
-        let id = id
-            .filter(|&id| id > 0)
-            .context("ADB did not identify this USB transport")?;
+        let id = listed_transport_id(line)
+            .context("ADB did not identify an unambiguous USB transport")?;
         // Ask ADB to select the only USB transport, independent of how the
         // display serial is spelled in devices -l.
         let usb = self.run_with_timeout(&["-d", "get-serialno"], SHELL_TIMEOUT, log)?;
@@ -435,45 +435,67 @@ impl Adb {
             exact_stdout(&usb, serial.as_bytes()),
             "ADB did not confirm the selected Mazda as the only USB device"
         );
+        let numbered =
+            self.run_with_timeout(&["-t", &id.to_string(), "get-serialno"], SHELL_TIMEOUT, log)?;
+        ensure!(
+            exact_stdout(&numbered, serial.as_bytes()),
+            "ADB transport no longer has the approved Mazda serial"
+        );
         Ok(id)
     }
 
     pub fn installed_versions(
         &self,
-        transport: u64,
+        serial: &str,
         log: &mut impl FnMut(String),
     ) -> Result<BTreeMap<String, u64>> {
-        self.package_versions(transport, false, None, log)
+        self.package_versions(serial, &[], None, log)
     }
 
     /// Include preloaded system packages even when hidden or uninstalled for user 0.
     pub fn system_packages(
         &self,
-        transport: u64,
+        serial: &str,
         log: &mut impl FnMut(String),
     ) -> Result<BTreeMap<String, u64>> {
-        self.package_versions(transport, true, None, log)
+        self.package_versions(serial, &["-s", "-u", "-a"], None, log)
     }
 
     pub fn installed_version(
         &self,
-        transport: u64,
+        serial: &str,
         package: &str,
         log: &mut impl FnMut(String),
     ) -> Result<Option<u64>> {
-        ensure!(
-            crate::apk::valid_package_name(package),
-            "Invalid selected Android package name"
-        );
-        let records = self.package_versions(transport, false, Some(package), log)?;
+        let records = self.package_versions(serial, &[], Some(package), log)?;
         // Android's optional filter matches substrings, so use the exact key.
-        Ok(records.get(package).copied())
+        let installed = records.get(package).copied();
+        if installed.is_none() {
+            self.require_owner_package_absent(serial, package, log)?;
+        }
+        Ok(installed)
+    }
+
+    /// A clean ordinary miss can still be an installed but hidden package
+    /// or retained user data. Refuse an unnecessary reinstall in either case.
+    pub fn require_owner_package_absent(
+        &self,
+        serial: &str,
+        package: &str,
+        log: &mut impl FnMut(String),
+    ) -> Result<()> {
+        let known = self.package_versions(serial, &["-u"], Some(package), log)?;
+        ensure!(
+            !known.contains_key(package),
+            "{package} is absent from the normal inventory but known to Android user 0. No APK was sent for this package"
+        );
+        Ok(())
     }
 
     fn package_versions(
         &self,
-        transport: u64,
-        system: bool,
+        serial: &str,
+        switches: &[&str],
         package: Option<&str>,
         log: &mut impl FnMut(String),
     ) -> Result<BTreeMap<String, u64>> {
@@ -485,17 +507,15 @@ impl Adb {
             "--user",
             "0",
         ];
-        if system {
-            args.extend(["-s", "-u", "-a"]);
+        if let Some(package) = package {
+            ensure!(
+                crate::apk::valid_package_name(package),
+                "Invalid selected Android package name"
+            );
         }
+        args.extend_from_slice(switches);
         args.extend(package);
-        let output = self.shell_for(
-            ["-t", &transport.to_string()],
-            &args,
-            "",
-            SHELL_TIMEOUT,
-            log,
-        )?;
+        let output = self.shell_for(["-s", serial], &args, "", SHELL_TIMEOUT, log)?;
         ensure!(
             output.status.success() && output.stderr.trim_ascii().is_empty(),
             "Read package inventory from the authorized ADB shell: {}",
@@ -509,8 +529,28 @@ impl Adb {
         Ok(versions)
     }
 
-    pub fn install_ready(&self, transport: u64, log: &mut impl FnMut(String)) -> Result<()> {
-        let target = ["-t", &transport.to_string()];
+    pub fn install_sdk(&self, serial: &str, log: &mut impl FnMut(String)) -> Result<u32> {
+        let output = self.shell_for(
+            ["-s", serial],
+            &["getprop", "ro.build.version.sdk"],
+            "",
+            SHELL_TIMEOUT,
+            log,
+        )?;
+        let sdk = std::str::from_utf8(&output.stdout)
+            .ok()
+            .and_then(|value| value.trim().parse::<i32>().ok())
+            .filter(|&value| value > 0)
+            .context("Could not read the head unit Android SDK level")?;
+        ensure!(
+            exact_stdout(&output, sdk.to_string().as_bytes()),
+            "Could not read an unambiguous Android SDK level"
+        );
+        Ok(sdk as u32)
+    }
+
+    pub fn install_ready(&self, serial: &str, log: &mut impl FnMut(String)) -> Result<()> {
+        let target = ["-s", serial];
         let user = self.shell_for(target, &["am", "get-current-user"], "", SHELL_TIMEOUT, log)?;
         ensure!(exact_stdout(&user, b"0"), InstallBlock::UserUnavailable);
         let policy =
@@ -815,6 +855,22 @@ fn network_serials(output: &str) -> Vec<&str> {
         .filter_map(|line| line.split_whitespace().next())
         .filter(|serial| !serial.ends_with(':') && reached_over_network(serial))
         .collect()
+}
+
+fn ready_device_row<'a>(listing: &'a str, serial: &str) -> Option<&'a str> {
+    listing.lines().find(|line| {
+        let mut fields = line.split_whitespace();
+        fields.next() == Some(serial) && fields.next() == Some("device")
+    })
+}
+
+fn listed_transport_id(line: &str) -> Option<u64> {
+    let mut ids = line
+        .split_whitespace()
+        .skip(2)
+        .filter_map(|field| field.strip_prefix("transport_id:"));
+    let id = ids.next()?.parse().ok()?;
+    (id > 0 && ids.next().is_none()).then_some(id)
 }
 
 fn select_device(output: &str) -> Result<Device> {

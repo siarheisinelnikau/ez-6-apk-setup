@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 impl Adb {
     pub(crate) fn require_packages_outside_other_profiles(
         &self,
-        transport: u64,
+        serial: &str,
         packages: &[&str],
         cancelled: &AtomicBool,
         log: &mut impl FnMut(String),
@@ -21,8 +21,7 @@ impl Adb {
             packages.iter().all(|package| valid_package_name(package)),
             "Invalid selected Android package name"
         );
-        let transport = transport.to_string();
-        let target = ["-t", transport.as_str()];
+        let target = ["-s", serial];
         let users = self
             .profile_query(target, &["pm", "list", "users"], log)
             .context("Read Android profiles")?;

@@ -436,14 +436,18 @@ impl App {
             }
             Event::DeviceScan(result) => {
                 self.scanning = false;
-                match result {
-                    Ok(device) => self.device = device,
+                let transport_id = match result {
+                    Ok(scan) => {
+                        self.device = scan.device;
+                        scan.transport_id
+                    }
                     Err(error) => {
                         self.log(error);
                         self.device = Device::ScanFailed;
+                        None
                     }
-                }
-                self.invalidate_changed_install_target();
+                };
+                self.invalidate_changed_install_target(transport_id);
                 self.finish_adb_check();
                 self.removal_device_scanned();
                 self.request_progress_check();

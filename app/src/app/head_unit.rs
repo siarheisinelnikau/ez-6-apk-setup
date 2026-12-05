@@ -7,6 +7,7 @@ pub(super) struct InstallFile {
     pub(super) path: PathBuf,
     pub(super) package: String,
     pub(super) version: u64,
+    pub(super) min_sdk: Option<u32>,
     pub(super) digest: [u8; 32],
 }
 
@@ -27,7 +28,7 @@ pub(super) fn install_stage(
     }
     match step {
         INSTALLER_CHECK => {
-            adb.install_ready(transport, log)?;
+            adb.install_ready(serial, log)?;
             Ok(Complete)
         }
         INSTALL => {
@@ -36,8 +37,8 @@ pub(super) fn install_stage(
                 "No verified APKs were selected for installation"
             );
             require_approved_transport(adb, serial, transport, log)?;
-            let versions = adb.installed_versions(transport, log)?;
-            let system = adb.system_packages(transport, log)?;
+            let versions = adb.installed_versions(serial, log)?;
+            let system = adb.system_packages(serial, log)?;
             // Validate the entire selection before issuing the first install.
             let mut candidates = Vec::new();
             for apk in work {
@@ -46,15 +47,31 @@ pub(super) fn install_stage(
                     "{} is a system package. Installation stopped before sending any APK",
                     apk.package
                 );
-                if needs_install(apk, versions.get(&apk.package).copied(), log)? {
+                let visible = versions.get(&apk.package).copied();
+                if needs_install(apk, visible, log)? {
+                    if visible.is_none() {
+                        adb.require_owner_package_absent(serial, &apk.package, log)?;
+                    }
                     candidates.push(apk);
                 }
             }
             if candidates.is_empty() {
                 return Ok(Complete);
             }
+            if candidates.iter().any(|apk| apk.min_sdk.is_some()) {
+                let sdk = adb.install_sdk(serial, log)?;
+                for apk in &candidates {
+                    if let Some(minimum) = apk.min_sdk {
+                        ensure!(
+                            sdk >= minimum,
+                            "{} requires Android SDK {minimum}. The head unit reports SDK {sdk}. No APKs were sent",
+                            apk.package
+                        );
+                    }
+                }
+            }
             let packages: Vec<_> = candidates.iter().map(|apk| apk.package.as_str()).collect();
-            if !adb.require_packages_outside_other_profiles(transport, &packages, cancelled, log)? {
+            if !adb.require_packages_outside_other_profiles(serial, &packages, cancelled, log)? {
                 return Ok(Cancelled);
             }
 
@@ -72,22 +89,18 @@ pub(super) fn install_stage(
                     return Ok(Cancelled);
                 }
                 require_approved_transport(adb, serial, transport, log)?;
-                if !needs_install(
-                    apk,
-                    adb.installed_version(transport, &apk.package, log)?,
-                    log,
-                )? {
+                if !needs_install(apk, adb.installed_version(serial, &apk.package, log)?, log)? {
                     continue;
                 }
                 if !adb.require_packages_outside_other_profiles(
-                    transport,
+                    serial,
                     &[&apk.package],
                     cancelled,
                     log,
                 )? {
                     return Ok(Cancelled);
                 }
-                adb.install_ready(transport, log)?;
+                adb.install_ready(serial, log)?;
                 require_approved_transport(adb, serial, transport, log)?;
                 log(format!(
                     "< Ready to install {} version {}",
@@ -177,17 +190,27 @@ impl App {
                         adb
                     }
                 };
-                let device = adb.map_or(Ok(Device::Unavailable), |adb| adb.device(&mut log));
-                Event::DeviceScan(device.map_err(|error| format!("{error:#}")))
+                let scan = adb.map_or(Ok(Device::Unavailable.into()), |adb| {
+                    adb.device_scan(&mut log)
+                });
+                Event::DeviceScan(scan.map_err(|error| format!("{error:#}")))
             },
             |error| Event::DeviceScan(Err(error)),
         );
     }
 
-    pub(super) fn invalidate_changed_install_target(&mut self) {
-        let changed = self.maintenance.target_serial.as_ref().is_some_and(
-            |approved| !matches!(&self.device, Device::Ready(found) if found == approved),
-        );
+    pub(super) fn invalidate_changed_install_target(&mut self, transport_id: Option<u64>) {
+        let changed = self
+            .maintenance
+            .target_serial
+            .as_ref()
+            .is_some_and(|approved| {
+                !matches!(&self.device, Device::Ready(found) if found == approved)
+                    || self
+                        .maintenance
+                        .install_transport
+                        .is_some_and(|id| transport_id != Some(id))
+            });
         if !changed {
             return;
         }
@@ -408,6 +431,7 @@ impl App {
                     path: file.path.clone(),
                     package: metadata.package.clone(),
                     version,
+                    min_sdk: metadata.min_sdk,
                     digest,
                 });
             }
@@ -617,7 +641,7 @@ impl App {
                         ))
                     }
                     Ok(transport) => adb
-                        .installed_versions(transport, &mut log)
+                        .installed_versions(&serial, &mut log)
                         .map(|versions| (transport, versions))
                         .map_err(|error| HeadUnitError::Operation(format!("{error:#}"))),
                     Err(error) => Err(HeadUnitError::Target(format!("{error:#}"))),

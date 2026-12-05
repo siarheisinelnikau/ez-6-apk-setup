@@ -36,16 +36,11 @@ impl Head {
             .replace("@@SERIAL@@", SERIAL)
             .replace("@@PROPERTY@@", super::INSTALL_POLICY);
         let head = Self::create(&script)?;
-        for folder in ["state", "fixtures", "installed", "system"] {
+        for folder in ["state", "fixtures", "installed", "system", "owner-known"] {
             fs::create_dir(head.dir.join(folder)).context("Prepare the emulated head unit")?;
         }
         fs::write(head.dir.join("state/authorized"), [])?;
-        fs::write(
-            head.dir.join("state/policy"),
-            b"false
-
-",
-        )?;
+        fs::write(head.dir.join("state/policy"), b"false\r\n")?;
         for (package, version) in [("com.mazda.vehicle", "1"), ("com.mazda.settings", "31")] {
             fs::write(
                 head.dir.join("installed").join(format!("{package}.apk")),
@@ -168,7 +163,13 @@ if exist "state\transport" (
   set "transport=1"
 )
 if not "%~2"=="%transport%" exit /b 91
-goto :shell
+if not "%~3"=="get-serialno" exit /b 91
+if exist "state\transport-serial" (
+  type "state\transport-serial"
+) else (
+  echo @@SERIAL@@
+)
+exit /b 0
 
 :onlyUsb
 if not "%~2"=="get-serialno" exit /b 91
@@ -219,6 +220,7 @@ if not "%~9"=="0" exit /b 95
 set "packages=installed"
 shift
 if "%~9"=="-s" goto :systemPackages
+if "%~9"=="-u" goto :ownerKnownPackages
 set "filter=%~9"
 goto :readPackages
 
@@ -229,6 +231,12 @@ shift
 if not "%~9"=="-a" exit /b 94
 set "packages=system"
 set "filter="
+goto :readPackages
+
+:ownerKnownPackages
+shift
+set "filter=%~9"
+set "packages=owner-known"
 
 :readPackages
 setlocal EnableDelayedExpansion
@@ -274,8 +282,17 @@ if exist "state\user" (
 exit /b 0
 
 :getprop
+if "%~5"=="ro.build.version.sdk" goto :sdk
 if not "%~5"=="@@PROPERTY@@" exit /b 99
 if exist "state\policy" type "state\policy"
+exit /b 0
+
+:sdk
+if exist "state\sdk" (
+  type "state\sdk"
+) else (
+  echo 30
+)
 exit /b 0
 
 :install

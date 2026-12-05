@@ -40,6 +40,7 @@ pub struct Metadata {
     pub package: String,
     pub version_name: Option<String>,
     pub version_code: Option<u64>,
+    pub min_sdk: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -296,50 +297,7 @@ pub(crate) mod tests {
     }
 
     fn sample_manifest(package: &str) -> Vec<u8> {
-        let strings = [
-            "manifest",
-            "package",
-            package,
-            "versionName",
-            "1.2.3",
-            "versionCode",
-            "http://schemas.android.com/apk/res/android",
-        ];
-        let mut offsets = Vec::new();
-        let mut data = Vec::new();
-        for string in strings {
-            offsets.extend((data.len() as u32).to_le_bytes());
-            let len = string.len() as u8;
-            data.extend([len, len]);
-            data.extend(string.as_bytes());
-            data.push(0);
-        }
-        offsets.extend(data);
-        let header: Vec<u8> = [7_u32, 0, 0x100, 28 + 7 * 4, 0]
-            .into_iter()
-            .flat_map(u32::to_le_bytes)
-            .collect();
-        let mut children = chunk(1, &header, &offsets);
-        children.extend(resource_map(&[0, 0, 0, 0x0101_021c, 0, 0x0101_021b]));
-        let mut element = Vec::new();
-        element.extend(u32::MAX.to_le_bytes());
-        element.extend(0_u32.to_le_bytes());
-        for value in [20_u16, 20, 3, 0, 0, 0] {
-            element.extend(value.to_le_bytes());
-        }
-        for (namespace, name, value_type, value) in [
-            (u32::MAX, 1_u32, 0x03, 2_u32),
-            (6, 3, 0x03, 4),
-            (6, 5, 0x10, 123),
-        ] {
-            for field in [namespace, name, u32::MAX] {
-                element.extend(field.to_le_bytes());
-            }
-            element.extend([8, 0, 0, value_type]);
-            element.extend(value.to_le_bytes());
-        }
-        children.extend(chunk(0x0102, &[0; 8], &element));
-        chunk(3, &[], &children)
+        sdk_manifest(package, 0x0101_020c, &[])
     }
 
     pub(crate) fn sample_apk() -> Vec<u8> {
@@ -347,10 +305,22 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn sample_apk_for(package: &str) -> Vec<u8> {
+        zip_manifest(&sample_manifest(package))
+    }
+
+    pub(crate) fn sample_apk_with_min_sdk(package: &str, minimum: u32) -> Vec<u8> {
+        zip_manifest(&sdk_manifest(
+            package,
+            0x0101_020c,
+            &[start_element(9, &[(NS, 10, 0x10, minimum)]), end_element(9)],
+        ))
+    }
+
+    fn zip_manifest(manifest: &[u8]) -> Vec<u8> {
         let mut apk = ZipWriter::new(Cursor::new(Vec::new()));
         let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
         apk.start_file("AndroidManifest.xml", options).unwrap();
-        apk.write_all(&sample_manifest(package)).unwrap();
+        apk.write_all(manifest).unwrap();
         apk.finish().unwrap().into_inner()
     }
 
@@ -445,13 +415,31 @@ pub(crate) mod tests {
         preamble: &[Vec<u8>],
         attributes: &[(u32, u32, u8, u32)],
     ) -> Vec<u8> {
-        let mut children = pool;
+        manifest_with_children(pool, preamble, attributes, &[])
+    }
+
+    fn manifest_with_children(
+        pool: Vec<u8>,
+        preamble: &[Vec<u8>],
+        attributes: &[(u32, u32, u8, u32)],
+        children: &[Vec<u8>],
+    ) -> Vec<u8> {
+        let mut xml = pool;
         for extra in preamble {
-            children.extend(extra);
+            xml.extend(extra);
         }
+        xml.extend(start_element(0, attributes));
+        for child in children {
+            xml.extend(child);
+        }
+        xml.extend(end_element(0));
+        chunk(3, &[], &xml)
+    }
+
+    fn start_element(name: u32, attributes: &[(u32, u32, u8, u32)]) -> Vec<u8> {
         let mut element = Vec::new();
         element.extend(u32::MAX.to_le_bytes());
-        element.extend(0_u32.to_le_bytes());
+        element.extend(name.to_le_bytes());
         for value in [20_u16, 20, attributes.len() as u16, 0, 0, 0] {
             element.extend(value.to_le_bytes());
         }
@@ -462,8 +450,15 @@ pub(crate) mod tests {
             element.extend([8, 0, 0, value_type]);
             element.extend(value.to_le_bytes());
         }
-        children.extend(chunk(0x0102, &[0; 8], &element));
-        chunk(3, &[], &children)
+        chunk(0x0102, &[0; 8], &element)
+    }
+
+    fn end_element(name: u32) -> Vec<u8> {
+        let element: Vec<u8> = [u32::MAX, name]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        chunk(0x0103, &[0; 8], &element)
     }
 
     const MANIFEST_STRINGS: [&str; 9] = [
@@ -494,6 +489,22 @@ pub(crate) mod tests {
     fn android_namespace() -> Vec<u8> {
         let namespace: Vec<u8> = [8_u32, NS].into_iter().flat_map(u32::to_le_bytes).collect();
         chunk(0x0100, &[0; 8], &namespace)
+    }
+
+    fn sdk_manifest(package: &str, minimum_resource_id: u32, children: &[Vec<u8>]) -> Vec<u8> {
+        let mut strings = MANIFEST_STRINGS.to_vec();
+        strings[2] = package;
+        strings[4] = "1.2.3";
+        strings.extend(["uses-sdk", "minSdkVersion", "31", "application"]);
+        manifest_with_children(
+            string_pool(&strings, true),
+            &[
+                root_resource_map(&[0, minimum_resource_id]),
+                android_namespace(),
+            ],
+            &[(u32::MAX, 1, 0x03, 2), (NS, 3, 0x03, 4), (NS, 5, 0x10, 123)],
+            children,
+        )
     }
 
     #[test]
@@ -602,23 +613,96 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_version_code_written_as_text_or_a_reference_is_handled() {
+    fn version_codes_require_compiled_android_integers() -> Result<()> {
         let mut strings = MANIFEST_STRINGS.to_vec();
         strings[4] = "456";
-        let as_text = manifest_with(
-            string_pool(&strings, false),
-            &[root_resource_map(&[])],
-            &[(u32::MAX, 1, 0x03, 2), (NS, 5, 0x03, 4)],
+        for attribute in [
+            (NS, 5, 0x03, 4),
+            (NS, 5, 0x01, 0x7f0a_0001),
+            (NS, 7, 0x03, 4),
+        ] {
+            let bytes = manifest_with(
+                string_pool(&strings, false),
+                &[root_resource_map(&[])],
+                &[(u32::MAX, 1, 0x03, 2), attribute],
+            );
+            let error = manifest::read(&bytes)
+                .err()
+                .context("Accepted a non-integer Android version code")?;
+            assert!(
+                error.to_string().contains("compiled Android integer"),
+                "{error}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reads_only_a_minimum_sdk_declared_directly_in_the_manifest() -> Result<()> {
+        let package = "com.example.sample";
+        let apk = sample_apk_with_min_sdk(package, 31);
+        assert_eq!(read_metadata(Cursor::new(apk))?.min_sdk, Some(31));
+        assert_eq!(manifest::read(&sample_manifest(package))?.min_sdk, None);
+
+        let nested = sdk_manifest(
+            package,
+            0x0101_020c,
+            &[
+                start_element(12, &[]),
+                start_element(9, &[(NS, 10, 0x10, 31)]),
+                end_element(9),
+                end_element(12),
+            ],
         );
-        assert_eq!(manifest::read(&as_text).unwrap().version_code, Some(456));
-        // A reference into the resources table cannot be resolved from the
-        // manifest alone, so the version stays unknown rather than wrong.
-        let as_reference = manifest_with(
-            string_pool(&strings, false),
-            &[root_resource_map(&[])],
-            &[(u32::MAX, 1, 0x03, 2), (NS, 5, 0x01, 0x7f0a_0001)],
+        assert_eq!(manifest::read(&nested)?.min_sdk, None);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_ambiguous_or_non_integer_minimum_sdk_declarations() -> Result<()> {
+        let valid = (NS, 10, 0x10, 31);
+        for attributes in [
+            vec![(NS, 10, 0x03, 11)],
+            vec![(NS, 10, 0x01, 0x7f0a_0001)],
+            vec![(NS, 10, 0x10, 0)],
+            vec![(NS, 10, 0x10, u32::MAX)],
+            vec![valid, valid],
+        ] {
+            let bytes = sdk_manifest(
+                "com.example.sample",
+                0x0101_020c,
+                &[start_element(9, &attributes), end_element(9)],
+            );
+            let error = manifest::read(&bytes)
+                .err()
+                .context("Accepted ambiguous minimum SDK metadata")?;
+            assert!(error.to_string().contains("minSdkVersion"), "{error}");
+        }
+        let names_only = sdk_manifest(
+            "com.example.sample",
+            0,
+            &[start_element(9, &[valid]), end_element(9)],
         );
-        assert_eq!(manifest::read(&as_reference).unwrap().version_code, None);
+        let error = manifest::read(&names_only)
+            .err()
+            .context("Accepted a minimum SDK without the Android resource ID")?;
+        assert!(error.to_string().contains("resource ID"), "{error}");
+
+        let twice = sdk_manifest(
+            "com.example.sample",
+            0x0101_020c,
+            &[
+                start_element(9, &[]),
+                end_element(9),
+                start_element(9, &[valid]),
+                end_element(9),
+            ],
+        );
+        let error = manifest::read(&twice)
+            .err()
+            .context("Accepted duplicate uses-sdk declarations")?;
+        assert!(error.to_string().contains("Duplicate uses-sdk"), "{error}");
+        Ok(())
     }
 
     #[test]
@@ -768,6 +852,7 @@ pub(crate) mod tests {
                 package: package.to_owned(),
                 version_name: None,
                 version_code,
+                min_sdk: None,
             }),
         };
         let files = [

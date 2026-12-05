@@ -108,7 +108,7 @@ pub(super) fn preview(
                 Some(AdbCheck::Cancelled)
             };
             if screen == "progress-live-checking" {
-                app.apply(Event::DeviceScan(Ok(Device::Unauthorized)));
+                app.apply(Event::DeviceScan(Ok(Device::Unauthorized.into())));
             }
         }
         "progress-live-install" | "progress-live-review-install" | "progress-live-blocked" => {
@@ -223,6 +223,7 @@ pub(super) fn preview(
                         package: "com.example.companion".to_owned(),
                         version_name: Some("1.0.0".to_owned()),
                         version_code: Some(1),
+                        min_sdk: None,
                     }),
                 });
             }
@@ -279,6 +280,7 @@ pub(super) fn example_apk(name: &str, package: &str) -> Apk {
             package: package.to_owned(),
             version_name: Some("1.0.0".to_owned()),
             version_code: Some(1),
+            min_sdk: None,
         }),
     }
 }

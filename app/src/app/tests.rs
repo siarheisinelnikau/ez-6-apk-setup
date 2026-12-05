@@ -151,6 +151,7 @@ fn apk_log_keeps_numeric_version_and_escapes_single_line_fields() {
             package: "info.test\n\u{202e}".to_owned(),
             version_name: None,
             version_code: Some(123),
+            min_sdk: None,
         }),
     }]));
 
@@ -244,12 +245,14 @@ fn adb_client_check_is_independent_of_the_head_unit_connection() {
     app.apply(Event::AdbClientChecked(Some(Adb {
         path: "fixture-adb.exe".into(),
     })));
-    app.apply(Event::DeviceScan(Ok(Device::Disconnected)));
+    app.apply(Event::DeviceScan(Ok(Device::Disconnected.into())));
     assert_eq!(app.maintenance.steps().status(ADB_CLIENT), Outcome::Success);
     assert_eq!(app.maintenance.steps().current(), Some(USB_DEVICE));
     assert_eq!(app.maintenance.steps().status(ADB_READY), Outcome::Pending);
 
-    app.apply(Event::DeviceScan(Ok(Device::Ready("head-unit".into()))));
+    app.apply(Event::DeviceScan(Ok(
+        Device::Ready("head-unit".into()).into()
+    )));
     assert_eq!(app.maintenance.steps().current(), Some(ADB_READY));
     assert_eq!(app.maintenance.steps().outcome(), Outcome::Success);
     app.perform(Action::ProgressNext);
@@ -261,7 +264,7 @@ fn polling_waits_for_adb_and_ignores_a_late_result_after_cancellation() {
     let mut app = with_saved_vin();
     app.dialog = Some(Dialog::Progress);
     begin_check(&mut app);
-    app.apply(Event::DeviceScan(Ok(Device::Unauthorized)));
+    app.apply(Event::DeviceScan(Ok(Device::Unauthorized.into())));
     assert_eq!(app.maintenance.steps().current(), Some(ADB_READY));
     assert_eq!(app.maintenance.steps().outcome(), Outcome::Pending);
     assert!(matches!(
@@ -273,7 +276,7 @@ fn polling_waits_for_adb_and_ignores_a_late_result_after_cancellation() {
     ));
 
     app.perform(Action::CancelProgressCheck);
-    app.apply(Event::DeviceScan(Ok(Device::Ready("test".into()))));
+    app.apply(Event::DeviceScan(Ok(Device::Ready("test".into()).into())));
     assert!(matches!(app.maintenance.adb, Some(AdbCheck::Cancelled)));
     assert_eq!(app.maintenance.steps().outcome(), Outcome::Pending);
 }
@@ -293,7 +296,9 @@ fn a_late_scan_only_restarts_polling_after_an_explicit_check() -> Result<()> {
             app.perform(Action::CheckProgressAdb);
             assert!(app.maintenance.adb.is_none());
         }
-        app.apply(Event::DeviceScan(Ok(Device::Ready("EMULATOR".into()))));
+        app.apply(Event::DeviceScan(Ok(
+            Device::Ready("EMULATOR".into()).into()
+        )));
         assert_eq!(app.device, Device::Ready("EMULATOR".into()));
         if !retry_while_scanning {
             assert!(matches!(app.maintenance.adb, Some(AdbCheck::Cancelled)));
@@ -334,7 +339,7 @@ fn a_changed_or_disconnected_device_expires_previous_install_results() {
         advance_live(&mut app, SUMMARY);
         assert!(app.maintenance.steps_mut().mark(Outcome::Success));
         assert!(app.maintenance.steps_mut().advance());
-        app.apply(Event::DeviceScan(Ok(device)));
+        app.apply(Event::DeviceScan(Ok(device.into())));
 
         assert!(app.maintenance.target_serial.is_none());
         assert!(app.maintenance.install_transport.is_none());
@@ -342,6 +347,31 @@ fn a_changed_or_disconnected_device_expires_previous_install_results() {
         assert_eq!(app.maintenance.steps().current(), Some(DISCOVERY));
         assert_eq!(app.maintenance.steps().status(APP_CHECK), Outcome::Pending);
         assert_eq!(app.maintenance.steps().status(SUMMARY), Outcome::Pending);
+    }
+}
+
+#[test]
+fn the_same_serial_keeps_results_only_when_its_transport_still_matches() {
+    for transport_id in [Some(1), Some(2), None] {
+        let mut app = with_saved_vin();
+        app.device = Device::Ready("head-unit".into());
+        app.maintenance.target_serial = Some("head-unit".into());
+        app.maintenance.install_transport = Some(1);
+        app.maintenance.package_report = Some(PackageReport::compare(&[], BTreeMap::new()));
+        advance_live(&mut app, SUMMARY);
+
+        app.apply(Event::DeviceScan(Ok(crate::model::DeviceScan {
+            device: Device::Ready("head-unit".into()),
+            transport_id,
+        })));
+        if transport_id == Some(1) {
+            assert!(app.maintenance.package_report.is_some());
+            assert_eq!(app.maintenance.steps().current(), Some(SUMMARY));
+        } else {
+            assert!(app.maintenance.package_report.is_none());
+            assert!(app.maintenance.install_transport.is_none());
+            assert_eq!(app.maintenance.steps().current(), Some(DISCOVERY));
+        }
     }
 }
 
@@ -485,6 +515,7 @@ fn install_file(apk: &crate::apk::Apk) -> InstallFile {
         path: apk.path.clone(),
         package: meta.package.clone(),
         version: meta.version_code.unwrap(),
+        min_sdk: meta.min_sdk,
         digest: apk.digest.unwrap(),
     }
 }
@@ -602,7 +633,7 @@ fn live_install_waits_for_confirmation_then_streams_and_verifies() -> Result<()>
     );
     assert_eq!(
         calls.matches("shell pm list packages").count(),
-        5,
+        7,
         "{calls}"
     );
     assert!(
@@ -669,6 +700,89 @@ fn the_approved_identity_must_be_the_actual_usb_device() -> Result<()> {
         !calls.contains(" shell ") && !calls.contains(" install "),
         "{calls}"
     );
+    Ok(())
+}
+
+#[test]
+fn the_numeric_transport_must_report_the_approved_usb_serial() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    let mut app = live_app(&head, INVENTORY)?;
+    head.write("state/transport-serial", b"OTHER\r\n")?;
+    app.perform(Action::OpenProgress);
+    wait_for_step(&mut app, INVENTORY, Outcome::Failure)?;
+    assert_eq!(app.maintenance.steps().retry_start(), Some(DISCOVERY));
+    let calls = head.calls();
+    assert!(calls.contains("-t 1 get-serialno"), "{calls}");
+    assert!(
+        !calls.contains(" shell ") && !calls.contains(" install "),
+        "{calls}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_hidden_owner_package_stops_the_entire_batch_before_streaming() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    let first = selected_apk(&head)?;
+    let path = head.write(
+        "hidden.apk",
+        &crate::apk::tests::sample_apk_for("com.example.hidden"),
+    )?;
+    let second = crate::apk::Apk::from_path(path);
+    head.write("owner-known/com.example.hidden.apk", b"123\r\n")?;
+
+    let error = install_stage(
+        &head.adb(),
+        "EMULATOR",
+        1,
+        INSTALL,
+        &[install_file(&first), install_file(&second)],
+        &AtomicBool::new(false),
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("known to Android user 0"));
+    let calls = head.calls();
+    assert!(calls.contains("--user 0 -u com.example.hidden"), "{calls}");
+    assert!(!calls.contains(" install "), "{calls}");
+    Ok(())
+}
+
+#[test]
+fn incompatible_or_unreadable_sdk_stops_the_entire_batch_before_streaming() -> Result<()> {
+    for sdk in ["30", "30\r\n35"] {
+        let head = adb::emulator::Head::fresh()?;
+        let first = selected_apk(&head)?;
+        let path = head.write(
+            "requires-new-sdk.apk",
+            &crate::apk::tests::sample_apk_with_min_sdk("com.example.second", 35),
+        )?;
+        let second = crate::apk::Apk::from_path(path);
+        assert_eq!(second.metadata.as_ref().unwrap().min_sdk, Some(35));
+        head.write("state/sdk", format!("{sdk}\r\n").as_bytes())?;
+        let error = install_stage(
+            &head.adb(),
+            "EMULATOR",
+            1,
+            INSTALL,
+            &[install_file(&first), install_file(&second)],
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .unwrap_err();
+        let reason = error.to_string();
+        assert!(
+            reason.contains(if sdk == "30" {
+                "requires Android SDK 35"
+            } else {
+                "Could not read"
+            }),
+            "{reason}"
+        );
+        let calls = head.calls();
+        assert!(calls.contains("getprop ro.build.version.sdk"), "{calls}");
+        assert!(!calls.contains(" install "), "{calls}");
+    }
     Ok(())
 }
 
@@ -1296,7 +1410,8 @@ fn retry_can_adopt_a_new_head_unit_only_after_discovery() {
     begin_check(&mut app);
     app.apply(Event::DeviceScan(Ok(Device::Ready(
         "replacement".to_owned(),
-    ))));
+    )
+    .into())));
     assert_eq!(
         app.maintenance.target_serial.as_deref(),
         Some("replacement")
@@ -1599,7 +1714,9 @@ fn a_different_head_unit_drops_the_list_and_refuses_removal() {
     });
     app.removal.selected.insert(0);
 
-    app.apply(Event::DeviceScan(Ok(Device::Ready("second".to_owned()))));
+    app.apply(Event::DeviceScan(Ok(
+        Device::Ready("second".to_owned()).into()
+    )));
     app.perform(Action::InstalledRemove);
 
     assert!(app

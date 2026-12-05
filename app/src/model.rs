@@ -18,6 +18,20 @@ pub enum Device {
     Ready(String),
 }
 
+pub struct DeviceScan {
+    pub device: Device,
+    pub transport_id: Option<u64>,
+}
+
+impl From<Device> for DeviceScan {
+    fn from(device: Device) -> Self {
+        Self {
+            device,
+            transport_id: None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InstallStageOutcome {
     Complete,
@@ -77,7 +91,7 @@ impl std::fmt::Display for HeadUnitError {
 pub enum Event {
     Log(String),
     AdbClientChecked(Option<crate::adb::Adb>),
-    DeviceScan(Result<Device, String>),
+    DeviceScan(Result<DeviceScan, String>),
     DeviceSettings(Result<(), String>),
     ApkFiles(Vec<crate::apk::Apk>),
     PackageVersions {
