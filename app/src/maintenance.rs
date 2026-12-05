@@ -46,10 +46,7 @@ impl StepKind {
     }
 
     pub fn is_risky(self) -> bool {
-        matches!(
-            self,
-            Self::InstallerPrepare | Self::InstallerRestart | Self::Install
-        )
+        matches!(self, Self::InstallerPrepare | Self::InstallerRestart)
     }
 
     /// The label the UI pins on a risky step: the chip on its row in the
@@ -64,12 +61,12 @@ impl StepKind {
     pub fn live_purpose(self) -> Option<(&'static str, &'static str)> {
         match self {
             Self::InstallerCheck => Some((
-                "Read the firmware policy and active Android user.",
-                "Читаем политику прошивки и активного пользователя Android.",
+                "Read the firmware policy and active user.\nStop if firmware blocks installation.",
+                "Читаем политику и активного пользователя.\nПри запрете прошивки установка остановится.",
             )),
             Self::Install => Some((
-                "Install or replace the selected apps on the head unit. Confirm below to begin.",
-                "Установка или обновление приложений на ГУ. Для начала подтвердите действие.",
+                "Install or update the selected APKs.\nConfirm to start.",
+                "Установка или обновление APK на ГУ.\nДля начала подтвердите действие.",
             )),
             Self::Summary => Some((
                 "Review matches, missing apps, other versions\nand packages that could not be verified.",
@@ -82,8 +79,8 @@ impl StepKind {
     pub fn live_outcome(self, outcome: Outcome) -> Option<(&'static str, &'static str)> {
         match (self, outcome) {
             (Self::InstallerCheck, Outcome::Success) => Some((
-                "Installer check passed. Android will verify the APK during installation.",
-                "Проверка пройдена. При установке APK проверит Android.",
+                "Firmware permits standard installation. System preparation is unnecessary.",
+                "Прошивка разрешает штатную установку. Системная подготовка не нужна.",
             )),
             (Self::InstallerCheck, Outcome::Failure) => Some((
                 "Installation stopped before sending APKs. See the command log for the reason.",
@@ -198,19 +195,19 @@ pub const STEPS: [Step; 17] = [
     },
     Step {
         kind: StepKind::InstallerPrepare,
-        name: ("Prepare the installer", "Подготовка установщика"),
-        purpose: ("Prepare the supported installer component.\nThe component in this demo starts at boot.", "Готовим штатный компонент установки.\nВ этом демо он загружается при старте ГУ."),
-        pending: ("Waiting for installer preparation.", "Ждём подготовки установщика."),
-        success: ("The component is ready for startup.", "Компонент подготовлен к запуску."),
-        failure: ("Installer preparation did not complete.", "Не удалось подготовить установщик."),
+        name: ("System setup", "Подготовка ГУ"),
+        purpose: ("Simulate the legacy setup, which changed\nthe head unit system.", "Симулируем старую подготовку,\nкоторая меняла систему ГУ."),
+        pending: ("Waiting for the preparation simulation.", "Ждём окончания симуляции."),
+        success: ("The preparation simulation is complete.", "Подготовка в демо завершена."),
+        failure: ("Preparation did not finish in the demo.", "В демо подготовка не завершилась."),
     },
     Step {
         kind: StepKind::InstallerRestart,
-        name: ("Restart to activate", "Перезапуск для активации"),
-        purpose: ("The prepared component loads once the head\nunit restarts. USB can return to Host mode.", "Перезапуск загружает подготовленный\nкомпонент. USB может вернуться в Host."),
-        pending: ("Waiting for the head unit to restart.", "Ждём перезапуска ГУ."),
-        success: ("The head unit started. Restore USB Device mode.", "ГУ запустилось. Восстановите режим Device."),
-        failure: ("The head unit did not restart.", "Перезапуск ГУ не подтвердился."),
+        name: ("Restart the head unit", "Перезапуск ГУ"),
+        purpose: ("Simulate a restart after a system change.\nUSB can return to Host mode.", "Симулируем перезапуск после подготовки.\nUSB может вернуться в Host."),
+        pending: ("Waiting for the restart simulation.", "Ждём окончания симуляции."),
+        success: ("The restart simulation is complete.", "Перезапуск в демо завершён."),
+        failure: ("Restart did not finish in the demo.", "В демо перезапуск не завершился."),
     },
     Step {
         kind: StepKind::Reconnect,
@@ -601,10 +598,8 @@ mod tests {
         assert_eq!(progress.next(), None);
     }
 
-    /// Installation changes the head unit. The demo also marks its simulated
-    /// preparation and restart as risky.
     #[test]
-    fn steps_that_would_change_the_head_unit_are_marked_risky() {
+    fn only_legacy_preparation_and_restart_are_marked_risky() {
         let risky: Vec<StepKind> = STEPS
             .iter()
             .map(|step| step.kind)
@@ -612,11 +607,7 @@ mod tests {
             .collect();
         assert_eq!(
             risky,
-            vec![
-                StepKind::InstallerPrepare,
-                StepKind::InstallerRestart,
-                StepKind::Install
-            ]
+            vec![StepKind::InstallerPrepare, StepKind::InstallerRestart]
         );
     }
 
@@ -669,22 +660,17 @@ mod tests {
     }
 
     #[test]
-    fn a_live_run_lists_install_as_the_only_risky_stage() {
+    fn a_live_run_offers_install_without_legacy_preparation() {
         let restart = STEPS
             .iter()
             .position(|step| step.kind == StepKind::InstallerRestart)
             .expect("the workflow carries the restart step");
 
         let live = Progress::live();
-        assert!(!live.shown().contains(&INSTALLER_PREPARE));
-        assert_eq!(
-            live.shown()
-                .into_iter()
-                .filter(|&step| STEPS[step].kind.is_risky())
-                .collect::<Vec<_>>(),
-            vec![INSTALL]
-        );
-        assert!(!live.shown().contains(&restart));
+        let shown = live.shown();
+        assert!(shown.contains(&INSTALL));
+        assert!(!shown.iter().any(|&step| STEPS[step].kind.is_risky()));
+        assert_eq!(live.status(INSTALLER_PREPARE), Outcome::Unavailable);
         assert_eq!(live.status(restart), Outcome::Unavailable);
 
         let demo = Progress::default();

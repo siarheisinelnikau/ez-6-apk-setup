@@ -6,7 +6,14 @@ use crate::canvas::{blend, with_opacity, Color};
 use crate::maintenance::{Outcome, StepKind};
 
 impl Draw<'_> {
-    pub(super) fn step_scene(&mut self, area: A, kind: StepKind, outcome: Outcome, t: f32) {
+    pub(super) fn step_scene(
+        &mut self,
+        area: A,
+        kind: StepKind,
+        outcome: Outcome,
+        t: f32,
+        demo: bool,
+    ) {
         let p = self.palette;
         let t = t.clamp(0., 1.);
         let color = match outcome {
@@ -152,7 +159,9 @@ impl Draw<'_> {
                 let (x, _) = area.center();
                 self.scene_screen(x, mid_y, 152. * scale, 47. * scale, color);
                 let adb = kind == StepKind::AdbReady;
-                let label = if !adb {
+                let label = if kind == StepKind::InstallerCheck && !demo {
+                    self.t("ADB policy", "Допуск ADB")
+                } else if !adb {
                     self.t("Installer API", "API установки")
                 } else if outcome == Outcome::Success {
                     "device"
@@ -236,7 +245,11 @@ impl Draw<'_> {
                         .panel(tile, 6., blend(color, p.panel, 44), Some(color));
                     self.text(
                         tile,
-                        if preparing { "API" } else { "APK" },
+                        if preparing {
+                            self.t("SYS", "ГУ")
+                        } else {
+                            "APK"
+                        },
                         (10. * scale).max(7.) as u8,
                         true,
                         color,
@@ -247,7 +260,7 @@ impl Draw<'_> {
                     self.scene_result(right, mid_y, scale, color, outcome, t);
                 }
                 let label = if preparing {
-                    self.t("Installer component", "Компонент")
+                    self.t("System", "Система")
                 } else {
                     self.t("Package", "APK-файл")
                 };

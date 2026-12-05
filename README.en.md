@@ -33,7 +33,7 @@ Run the standalone EXE. It includes `adb.exe`, `AdbWinApi.dll`, and `AdbWinUsbAp
 1. Enter the last four VIN digits. A saved VIN completes this step. The calculated service codes for yesterday, today, and tomorrow on the head unit's clock appear beside them.
 2. Connect the diagnostic cable and use the head unit’s approved USB Device mode. Complete the head unit’s normal ADB authorization before installing. The app waits for a single authorized USB device.
 3. Select **Language, time zone** and make your changes on the head unit screen.
-4. Select **Add APKs…** and open **Maintenance steps**. Review the selected versions and connected device. The red **Install APKs** step begins only after you confirm it in its own details. **Review installation** returns you to the permission notice and the USB serial.
+4. Select **Add APKs…** and open **Maintenance steps**. Review the selected versions and connected device. Confirm **Install APKs** in its step details. **Review installation** returns you to the permission notice and the USB serial.
 
 ## Installation requirements and results
 
@@ -90,7 +90,7 @@ The shell password is stored as plain text in `%LOCALAPPDATA%\MazdaEZ6Installer\
 
 ## Demo and command log
 
-The demo uses sample data. Its preparation, restart, and transfer scenes are simulations. The working ADB flow shows the installer check, explicit confirmation, and version verification.
+The demo uses sample data. Red risk markers identify the simulated system preparation and restart. The live workflow skips both stages. **Check the installer** highlights the disabled legacy MazdaUnlock scripts `unlock1.txt` and `unlock2.txt` in red and reads the firmware policy and active Android user. A denied or unknown policy stops installation.
 
 ```powershell
 .\EZ6APKSetup-vVERSION.exe --demo en graphite
@@ -102,7 +102,7 @@ To exercise the working flow without a vehicle, start the installer with the scr
 .\EZ6APKSetup-vVERSION.exe --emulated-head-unit
 ```
 
-![Red APK installation confirmation](docs/screenshots/progress.png)
+![APK installation confirmation with permission notice](docs/screenshots/progress.png)
 
 ![Application settings](docs/screenshots/settings.png)
 

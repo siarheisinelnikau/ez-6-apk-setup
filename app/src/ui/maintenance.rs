@@ -115,9 +115,7 @@ impl Draw<'_> {
             } else {
                 p.window
             };
-            // The unlock stages wear a red wash: they rewrite the firmware's
-            // payload and bounce the head unit, and the red says so before
-            // the step is even opened.
+            // Highlight the legacy system changes in the demo step list.
             if risky {
                 fill = blend(p.bad, fill, 58);
             }
@@ -288,6 +286,7 @@ impl Draw<'_> {
             step.kind,
             outcome,
             motion.scene,
+            demo,
         );
 
         let adb_step = !demo && step.kind.can_check_adb();
@@ -322,7 +321,7 @@ impl Draw<'_> {
             ),
             Outcome::Pending if selected_current && installing => (step.pending, p.accent),
             Outcome::Pending if !demo && selected_current && step.kind == StepKind::Install => {
-                (live.unwrap_or(step.pending), p.bad)
+                (live.unwrap_or(step.pending), p.warning)
             }
             Outcome::Pending => (live.unwrap_or(step.pending), p.muted),
             Outcome::Success | Outcome::AlreadyPresent if live.is_some() => {
@@ -505,6 +504,25 @@ impl Draw<'_> {
                     Left,
                 );
             }
+        }
+        if !demo && step.kind == StepKind::InstallerCheck {
+            let first = A::new(notice.x + 11., notice.y + 82., 86., 21.);
+            let second = A::new(first.right() + 6., first.y, first.w, first.h);
+            self.risky_chip(first, 11, ("unlock1.txt", "unlock1.txt"));
+            self.risky_chip(second, 11, ("unlock2.txt", "unlock2.txt"));
+            self.text(
+                A::new(
+                    second.right() + 9.,
+                    second.y,
+                    notice.right() - second.right() - 20.,
+                    21.,
+                ),
+                self.t("Disabled", "Недоступны"),
+                11,
+                false,
+                p.muted,
+                Left,
+            );
         }
     }
     /// The row of buttons at the bottom of the dialog, and the step navigation
@@ -849,7 +867,12 @@ impl Draw<'_> {
                 p.text,
                 Left,
             );
-            for (line, text) in self.t(step.purpose.0, step.purpose.1).lines().enumerate() {
+            let purpose = if demo {
+                step.purpose
+            } else {
+                step.kind.live_purpose().unwrap_or(step.purpose)
+            };
+            for (line, text) in self.t(purpose.0, purpose.1).lines().enumerate() {
                 self.text(
                     A::new(
                         42.,
@@ -864,7 +887,7 @@ impl Draw<'_> {
                     Left,
                 );
             }
-            self.step_scene(scene, step.kind, outcome, motion.scene);
+            self.step_scene(scene, step.kind, outcome, motion.scene, demo);
             self.hit(Action::ReplayScene, scene);
         } else {
             self.text(
@@ -886,7 +909,13 @@ impl Draw<'_> {
                 p.muted,
                 Left,
             );
-            self.step_scene(scene, StepKind::Summary, Outcome::Success, motion.scene);
+            self.step_scene(
+                scene,
+                StepKind::Summary,
+                Outcome::Success,
+                motion.scene,
+                demo,
+            );
         }
         let divider = CURRENT_CARD.y + 111.;
         self.progress(A::new(42., divider - 7., text_width, 4.), motion.completion);
@@ -941,9 +970,7 @@ impl Draw<'_> {
         }
     }
 
-    /// The small red marker the risky steps carry: a chip that reads
-    /// "risky" / "риск" and nothing else — the reason lives in the step's
-    /// purpose and in the log.
+    /// Marks risky demo steps and names the disabled legacy scripts.
     fn risky_chip(&mut self, area: A, size: u8, label: (&'static str, &'static str)) {
         let p = self.palette;
         self.canvas
