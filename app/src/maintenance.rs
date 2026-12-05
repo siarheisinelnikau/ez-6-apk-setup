@@ -92,14 +92,6 @@ impl StepKind {
 
     pub fn live_outcome(self, outcome: Outcome) -> Option<(&'static str, &'static str)> {
         match (self, outcome) {
-            (Self::InstallerCheck, Outcome::Success) => Some((
-                "Firmware permits standard installation. System preparation is unnecessary.",
-                "Прошивка разрешает штатную установку. Системная подготовка не нужна.",
-            )),
-            (Self::InstallerCheck, Outcome::Failure) => Some((
-                "Installation stopped before sending APKs. See the command log for the reason.",
-                "Установка остановлена до отправки APK. Причина указана в журнале.",
-            )),
             (Self::Install, Outcome::Pending) => Some((
                 "Android grants all eligible requested permissions.",
                 "Android выдаёт запрошенные разрешения, которые допускает система.",

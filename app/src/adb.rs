@@ -449,13 +449,23 @@ impl Adb {
             exact_stdout(&usb, serial.as_bytes()),
             "ADB did not confirm the selected Mazda as the only USB device"
         );
+        self.confirm_transport_serial(serial, id, log)?;
+        Ok(id)
+    }
+
+    pub fn confirm_transport_serial(
+        &self,
+        serial: &str,
+        id: u64,
+        log: &mut impl FnMut(String),
+    ) -> Result<()> {
         let numbered =
             self.run_with_timeout(&["-t", &id.to_string(), "get-serialno"], SHELL_TIMEOUT, log)?;
         ensure!(
             exact_stdout(&numbered, serial.as_bytes()),
             "ADB transport no longer has the approved Mazda serial"
         );
-        Ok(id)
+        Ok(())
     }
 
     pub fn installed_versions(
@@ -559,8 +569,10 @@ impl Adb {
         Ok(sdk as u32)
     }
 
-    pub fn install_ready(&self, serial: &str, log: &mut impl FnMut(String)) -> Result<()> {
-        let target = ["-s", serial];
+    /// Read both parts of the install policy from the approved USB transport.
+    pub fn install_ready(&self, transport: u64, log: &mut impl FnMut(String)) -> Result<()> {
+        let transport = transport.to_string();
+        let target = ["-t", transport.as_str()];
         let user = self.shell_for(target, &["am", "get-current-user"], "", SHELL_TIMEOUT, log)?;
         ensure!(exact_stdout(&user, b"0"), InstallBlock::UserUnavailable);
         let policy =

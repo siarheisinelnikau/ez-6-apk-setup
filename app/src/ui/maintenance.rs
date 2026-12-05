@@ -521,11 +521,16 @@ impl Draw<'_> {
         let p = self.palette;
         let progress = view.state;
         let checked = progress.status(INSTALLER_CHECK);
+        let user_unavailable = checked == Outcome::Failure
+            && view.install_block == Some(InstallBlock::UserUnavailable);
         let (policy, color) = match checked {
             Outcome::Success => (self.t("Off · allowed", "Выкл. · разрешено"), p.good),
             Outcome::Skipped => (self.t("Not required", "Не требовался"), p.muted),
             Outcome::Failure if view.install_block == Some(InstallBlock::FirmwareDenied) => {
                 (self.t("On · blocked", "Вкл. · запрещено"), p.bad)
+            }
+            Outcome::Failure if user_unavailable => {
+                (self.t("Not checked", "Не проверялся"), p.muted)
             }
             Outcome::Failure => (self.t("Unconfirmed", "Не подтверждён"), p.bad),
             Outcome::Pending if progress.current() == Some(INSTALLER_CHECK) && view.installing => {
@@ -561,6 +566,16 @@ impl Draw<'_> {
                     "Simulation. No changes to the head unit.",
                     "Симуляция. ГУ остаётся без изменений.",
                 )
+            } else if user_unavailable {
+                self.t(
+                    "Authorized ADB and Android user 0 required.",
+                    "Нужны авторизация ADB и пользователь Android 0.",
+                )
+            } else if checked == Outcome::Failure && view.install_block.is_none() {
+                self.t(
+                    "Check the command log for the reason.",
+                    "Причина указана в журнале команд.",
+                )
             } else {
                 self.t(
                     "Initial policy check. Read-only.",
@@ -574,7 +589,7 @@ impl Draw<'_> {
         );
         for (index, (name, status, tone)) in [
             (
-                self.t("ADB install flag", "Запрет APK через ADB"),
+                self.t("ADB install block", "Запрет APK через ADB"),
                 policy,
                 color,
             ),
@@ -618,6 +633,22 @@ impl Draw<'_> {
                 false,
                 tone,
                 Right,
+            );
+        }
+        if checked == Outcome::Success
+            && progress.status(INSTALL) == Outcome::Failure
+            && view.install_block.is_some()
+        {
+            self.text(
+                A::new(area.x, area.y + 210., area.w, 24.),
+                self.t(
+                    "A later check stopped APK transfer.",
+                    "Повторная проверка остановила отправку APK.",
+                ),
+                12,
+                true,
+                p.bad,
+                Left,
             );
         }
     }

@@ -11,7 +11,7 @@ use super::{
     screenshots::example_apk,
 };
 use crate::maintenance::{INSTALLER_PREPARE, VIN};
-use crate::model::{HeadUnitError, InstallStageOutcome};
+use crate::model::{HeadUnitError, InstallBlock, InstallStageOutcome};
 
 fn with_saved_vin() -> App {
     App::new(
@@ -609,6 +609,7 @@ fn live_install_waits_for_confirmation_then_streams_and_verifies() -> Result<()>
     let mut app = live_app(&head, INVENTORY)?;
     app.perform(Action::OpenProgress);
     wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
+    let before_check = head.calls();
     app.perform(Action::ProgressNext);
     assert_eq!(app.maintenance.steps().current(), Some(INSTALLER_CHECK));
     wait_for_install_confirmation(&mut app)?;
@@ -620,14 +621,32 @@ fn live_install_waits_for_confirmation_then_streams_and_verifies() -> Result<()>
         app.maintenance.steps().status(INSTALLER_CHECK),
         Outcome::Success
     );
-    assert!(app
+    let calls = head.calls();
+    assert_eq!(
+        calls
+            .strip_prefix(&before_check)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        [
+            "devices -l",
+            "-d get-serialno",
+            "-t 1 get-serialno",
+            "-t 1 shell am get-current-user",
+            "-t 1 shell getprop sys.config.app_install_disabled",
+            "devices -l",
+            "-d get-serialno",
+            "-t 1 get-serialno",
+        ]
+    );
+    let audit: Vec<_> = app
         .logs
         .iter()
-        .any(|row| row.contains("Risk check entered")));
-    assert!(app
-        .logs
-        .iter()
-        .any(|row| row.contains("Risk check exited: ADB allowed")));
+        .filter(|row| row.contains("Risk check"))
+        .collect();
+    assert_eq!(audit.len(), 2);
+    assert!(audit[0].contains("Risk check entered"));
+    assert!(audit[1].contains("Risk check exited: ADB allowed"));
     app.perform(Action::ProgressInspect(INSTALLER_CHECK));
     app.perform(Action::InstallApks);
     assert!(app.maintenance.install.is_none());
@@ -667,12 +686,12 @@ fn live_install_waits_for_confirmation_then_streams_and_verifies() -> Result<()>
 
 #[test]
 fn denied_unknown_and_wrong_user_stop_before_install() -> Result<()> {
-    for (policy, user) in [
-        ("true", "0"),
-        ("", "0"),
-        ("false\r\ntrue", "0"),
-        ("false in warning", "0"),
-        ("false", "10"),
+    for (policy, user, reason) in [
+        ("true", "0", InstallBlock::FirmwareDenied),
+        ("", "0", InstallBlock::PolicyUnknown),
+        ("false\r\ntrue", "0", InstallBlock::PolicyUnknown),
+        ("false in warning", "0", InstallBlock::PolicyUnknown),
+        ("false", "10", InstallBlock::UserUnavailable),
     ] {
         let head = adb::emulator::Head::fresh()?;
         head.write("state/policy", format!("{policy}\r\n").as_bytes())?;
@@ -680,8 +699,28 @@ fn denied_unknown_and_wrong_user_stop_before_install() -> Result<()> {
         let mut app = live_app(&head, INVENTORY)?;
         app.perform(Action::OpenProgress);
         wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
+        let before_check = head.calls();
         app.perform(Action::ProgressNext);
         wait_for_step(&mut app, INSTALLER_CHECK, Outcome::Failure)?;
+        assert_eq!(app.maintenance.install_block, Some(reason));
+        let mut expected = vec![
+            "devices -l",
+            "-d get-serialno",
+            "-t 1 get-serialno",
+            "-t 1 shell am get-current-user",
+        ];
+        if user == "0" {
+            expected.push("-t 1 shell getprop sys.config.app_install_disabled");
+        }
+        let calls = head.calls();
+        assert_eq!(
+            calls
+                .strip_prefix(&before_check)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            expected
+        );
         assert_eq!(
             app.maintenance.steps().status(INSTALLER_PREPARE),
             Outcome::Unavailable
@@ -699,7 +738,6 @@ fn denied_unknown_and_wrong_user_stop_before_install() -> Result<()> {
             "Risk check exited: access unconfirmed"
         };
         assert_eq!(app.logs.iter().filter(|row| row.contains(exit)).count(), 1);
-        let calls = head.calls();
         app.perform(Action::ProgressInspect(INSTALLER_CHECK));
         app.perform(Action::CheckProgressAdb);
         assert_eq!(head.calls(), calls);
@@ -709,6 +747,51 @@ fn denied_unknown_and_wrong_user_stop_before_install() -> Result<()> {
         assert!(!head.calls().contains("password"), "{}", head.calls());
         assert!(head.read("installed/com.example.sample.apk").is_empty());
     }
+    Ok(())
+}
+
+#[test]
+fn matching_versions_skip_preparation_even_on_blocked_firmware() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    let mut app = live_app(&head, INVENTORY)?;
+    head.write("installed/com.example.sample.apk", b"123\r\n")?;
+    head.write("state/policy", b"true\r\n")?;
+    app.perform(Action::OpenProgress);
+    wait_for_step(&mut app, INVENTORY, Outcome::AlreadyPresent)?;
+    let inventory = head.calls();
+    app.perform(Action::ProgressNext);
+    assert_eq!(app.maintenance.steps().current(), Some(SUMMARY));
+    assert_eq!(
+        app.maintenance.steps().status(INSTALLER_CHECK),
+        Outcome::Skipped
+    );
+    assert_eq!(app.maintenance.steps().status(INSTALL), Outcome::Skipped);
+    assert_eq!(head.calls(), inventory);
+    assert!(!inventory.contains(" getprop ") && !inventory.contains(" install "));
+    assert!(!app.logs.iter().any(|row| row.contains("Risk check")));
+    Ok(())
+}
+
+#[test]
+fn preparation_rejects_a_same_serial_reattach_during_the_policy_read() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    let mut app = live_app(&head, INVENTORY)?;
+    app.perform(Action::OpenProgress);
+    wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
+    head.write("state/transport-after-policy", b"2\r\n")?;
+    app.perform(Action::ProgressNext);
+    wait_for_step(&mut app, INSTALLER_CHECK, Outcome::Failure)?;
+    assert_eq!(app.maintenance.steps().retry_start(), Some(DISCOVERY));
+    assert!(head.calls().contains("-t 2 get-serialno"));
+    assert!(!head.calls().contains(" install "));
+    assert!(!app
+        .logs
+        .iter()
+        .any(|row| row.contains("Risk check exited: ADB allowed")));
+    assert!(app
+        .logs
+        .iter()
+        .any(|row| row.contains("Risk check exited: access unconfirmed")));
     Ok(())
 }
 
@@ -731,6 +814,57 @@ fn cancelling_the_read_only_policy_check_ignores_a_late_allow() {
         .logs
         .iter()
         .any(|row| row.contains("Risk check exited: cancelled")));
+    assert!(!app
+        .logs
+        .iter()
+        .any(|row| row.contains("Recheck installed apps")));
+}
+
+#[test]
+fn cancelling_preparation_still_expires_an_unverified_target() {
+    let mut app = with_saved_vin();
+    advance_live(&mut app, INSTALLER_CHECK);
+    let request = PackageRequest::new(1, INSTALLER_CHECK);
+    request.cancelled.store(true, Ordering::Release);
+    app.maintenance.install = Some(request);
+    app.finish_install_stage(
+        1,
+        INSTALLER_CHECK,
+        Err(HeadUnitError::Target("USB connection changed".into())),
+    );
+    assert!(app.maintenance.install.is_none());
+    assert_eq!(app.maintenance.steps().outcome(), Outcome::Failure);
+    assert_eq!(app.maintenance.steps().retry_start(), Some(DISCOVERY));
+}
+
+#[test]
+fn cancelling_preparation_through_the_ui_closes_one_audit_pair() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    let mut app = live_app(&head, INVENTORY)?;
+    app.perform(Action::OpenProgress);
+    wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
+    app.perform(Action::ProgressNext);
+    assert!(app.maintenance.install.is_some());
+    app.perform(Action::CancelProgressCheck);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while app.maintenance.install.is_some() {
+        let event = app
+            .events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
+        app.apply(event);
+    }
+    let audit: Vec<_> = app
+        .logs
+        .iter()
+        .filter(|row| row.contains("Risk check"))
+        .collect();
+    assert_eq!(audit.len(), 2);
+    assert!(audit[0].contains("Risk check entered"));
+    assert!(audit[1].contains("Risk check exited: cancelled"));
+    assert_eq!(app.maintenance.steps().current(), Some(INSTALLER_CHECK));
+    assert_eq!(app.maintenance.steps().outcome(), Outcome::Pending);
+    assert!(!head.calls().contains(" install "));
+    Ok(())
 }
 
 #[test]
@@ -1473,6 +1607,82 @@ fn denied_policy_after_consent_stops_before_streaming() -> Result<()> {
     );
     assert!(!head.calls().contains(" install "), "{}", head.calls());
     assert_eq!(app.maintenance.steps().retry_start(), Some(INVENTORY));
+    Ok(())
+}
+
+#[test]
+fn a_late_policy_or_active_user_change_stops_before_dispatch() -> Result<()> {
+    for (fixture, reply, expected) in [
+        (
+            "state/policy",
+            b"true\r\n".as_slice(),
+            InstallBlock::FirmwareDenied,
+        ),
+        (
+            "state/user",
+            b"10\r\n".as_slice(),
+            InstallBlock::UserUnavailable,
+        ),
+    ] {
+        let head = adb::emulator::Head::fresh()?;
+        let apk = selected_apk(&head)?;
+        let mut transport_checks = 0;
+        let error = install_stage(
+            &head.adb(),
+            "EMULATOR",
+            1,
+            INSTALL,
+            &[install_file(&apk)],
+            &AtomicBool::new(false),
+            &mut |line| {
+                if line == "> adb -t 1 get-serialno" {
+                    transport_checks += 1;
+                } else if transport_checks == 3 && line == "< [exit 0] EMULATOR" {
+                    head.write(fixture, reply).unwrap();
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(transport_checks, 3);
+        assert_eq!(error.downcast_ref::<InstallBlock>(), Some(&expected));
+        let calls = head.calls();
+        assert_eq!(
+            calls.matches("shell am get-current-user").count(),
+            2,
+            "{calls}"
+        );
+        assert!(!calls.contains(" install "), "{calls}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_same_serial_reattach_during_the_last_policy_read_stops_before_dispatch() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    let apk = selected_apk(&head)?;
+    let mut policy_checks = 0;
+    let error = install_stage(
+        &head.adb(),
+        "EMULATOR",
+        1,
+        INSTALL,
+        &[install_file(&apk)],
+        &AtomicBool::new(false),
+        &mut |line| {
+            if line == "< [exit 0] false" {
+                policy_checks += 1;
+                if policy_checks == 2 {
+                    head.write("state/transport", b"2\r\n").unwrap();
+                }
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(policy_checks, 2);
+    assert!(error
+        .to_string()
+        .contains("ADB transport no longer has the approved Mazda serial"));
+    assert!(!head.calls().contains(" install "));
     Ok(())
 }
 

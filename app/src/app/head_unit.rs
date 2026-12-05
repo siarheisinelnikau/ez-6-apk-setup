@@ -28,7 +28,7 @@ pub(super) fn install_stage(
     }
     match step {
         INSTALLER_CHECK => {
-            adb.install_ready(serial, log)?;
+            adb.install_ready(transport, log)?;
             Ok(Complete)
         }
         INSTALL => {
@@ -123,7 +123,7 @@ pub(super) fn install_stage(
                 )? {
                     return Ok(Cancelled);
                 }
-                adb.install_ready(serial, log)?;
+                adb.install_ready(transport, log)?;
                 if cancelled.load(Ordering::Acquire) {
                     return Ok(Cancelled);
                 }
@@ -142,6 +142,16 @@ pub(super) fn install_stage(
                     }
                 }
                 require_approved_transport(adb, serial, transport, log)?;
+                if cancelled.load(Ordering::Acquire) {
+                    return Ok(Cancelled);
+                }
+                // The exact package and USB checks also take time. Read the
+                // current policy and Android user again at the write boundary.
+                adb.install_ready(transport, log)?;
+                if cancelled.load(Ordering::Acquire) {
+                    return Ok(Cancelled);
+                }
+                adb.confirm_transport_serial(serial, transport, log)?;
                 log(format!(
                     "< Ready to install {} version {}",
                     apk.package, apk.version
@@ -503,13 +513,23 @@ impl App {
                                 "The approved USB connection changed. Recheck the head unit".into(),
                             ));
                         }
-                        install_stage(&adb, &serial, transport, step, &work, &cancelled, &mut log)
-                            .map_err(|error| {
-                                error.downcast_ref::<InstallBlock>().map_or_else(
-                                    || HeadUnitError::Operation(format!("{error:#}")),
-                                    |reason| HeadUnitError::InstallBlocked(*reason),
-                                )
-                            })
+                        let outcome = install_stage(
+                            &adb, &serial, transport, step, &work, &cancelled, &mut log,
+                        )
+                        .map_err(|error| {
+                            error.downcast_ref::<InstallBlock>().map_or_else(
+                                || HeadUnitError::Operation(format!("{error:#}")),
+                                |reason| HeadUnitError::InstallBlocked(*reason),
+                            )
+                        })?;
+                        if step == INSTALLER_CHECK
+                            && outcome == InstallStageOutcome::Complete
+                            && !cancelled.load(Ordering::Acquire)
+                        {
+                            require_approved_transport(&adb, &serial, transport, &mut log)
+                                .map_err(|error| HeadUnitError::Target(format!("{error:#}")))?;
+                        }
+                        Ok(outcome)
                     });
                 Event::InstallStage {
                     request,
@@ -546,7 +566,10 @@ impl App {
         if step != active_step {
             return;
         }
-        let result = if step == INSTALLER_CHECK && cancelled {
+        let result = if step == INSTALLER_CHECK
+            && cancelled
+            && !matches!(&result, Err(HeadUnitError::Target(_)))
+        {
             Ok(InstallStageOutcome::Cancelled)
         } else {
             result
@@ -588,11 +611,11 @@ impl App {
                 if step == INSTALL {
                     self.maintenance.package_report = None;
                     self.maintenance.steps_mut().recheck_install_inventory();
+                    self.log_text(
+                        "Stopped before completing the stage. Recheck installed apps before continuing.",
+                        "Этап остановлен. Перед продолжением сверьте установленные приложения.",
+                    );
                 }
-                self.log_text(
-                    "Stopped before completing the stage. Recheck installed apps before continuing.",
-                    "Этап остановлен. Перед продолжением сверьте установленные приложения.",
-                );
                 self.reset_dialog_hits();
                 self.start_motion(Motion::Step { from });
                 return;
@@ -632,10 +655,17 @@ impl App {
             if request.cancelled.swap(true, Ordering::AcqRel) {
                 return;
             }
-            self.log_text(
-                "Installation stops after the current operation.",
-                "Установка остановится после текущей операции.",
-            );
+            if request.step == INSTALLER_CHECK {
+                self.log_text(
+                    "Stopping the policy check…",
+                    "Останавливаем проверку допуска…",
+                );
+            } else {
+                self.log_text(
+                    "Installation stops after the current operation.",
+                    "Установка остановится после текущей операции.",
+                );
+            }
             self.mark_dirty();
         }
     }

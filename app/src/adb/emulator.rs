@@ -161,6 +161,7 @@ if exist "state\transport" (
   set "transport=1"
 )
 if not "%~2"=="%transport%" exit /b 91
+if "%~3"=="shell" goto :shell
 if not "%~3"=="get-serialno" exit /b 91
 if exist "state\transport-serial" (
   type "state\transport-serial"
@@ -287,6 +288,10 @@ exit /b 0
 if "%~5"=="ro.build.version.sdk" goto :sdk
 if not "%~5"=="@@PROPERTY@@" exit /b 99
 if exist "state\policy" type "state\policy"
+if exist "state\transport-after-policy" (
+  type "state\transport-after-policy" >"state\transport"
+  del "state\transport-after-policy"
+)
 exit /b 0
 
 :sdk

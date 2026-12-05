@@ -37,7 +37,7 @@ Run the standalone EXE. It includes `adb.exe`, `AdbWinApi.dll`, and `AdbWinUsbAp
 
 ## Installation requirements and results
 
-- The installation workflow currently accepts the USB identity `j90a / MZ680`. The app also verifies that the approved serial belongs to the single attached USB device. ADB must confirm that the numbered transport reports the same serial. Install reads and writes target that serial.
+- The installation workflow currently accepts the USB identity `j90a / MZ680`. ADB confirms that the approved serial belongs to the single attached USB device and matches the numbered transport. The app reads the install policy on that transport and sends the APK to the approved serial.
 - Firmware must permit installation through ADB, and Android user 0 must be active. A denied or unreadable policy stops the next APK before it is sent. If policy changes mid-batch, earlier installs may remain.
 - Each selected file must be a complete APK from a trusted source. Split APK sets, XAPK files and APKs that declare a shared Android UID are outside this workflow. The compiled manifest must contain a numeric version code. If it declares a minimum Android SDK, that value must be numeric. Before sending the batch, the app checks each APK scheduled for installation against the head unit’s SDK version.
 - Installation uses standard streamed ADB with replacement and explicit Android user 0. **Keep `-g` enabled by default for confirmed installs.** This project intentionally requests all eligible runtime permissions at install time. Android decides which permissions can be granted. A version match confirms the package version.
@@ -90,7 +90,9 @@ The shell password is stored as plain text in `%LOCALAPPDATA%\MazdaEZ6Installer\
 
 ## Demo and command log
 
-The demo uses sample data and simulates system changes. **Prepare for installation** is the only step with a red risk marker. Its card shows **ADB install flag**, **Android settings**, and **Install policy** together. The rows display status. The retry button repeats the permission check. Permission marks both system changes as skipped and opens the standard installation confirmation. A denied or unknown result leaves the system changes disabled and stops APK transfer. The command log records the start, finish, and result of the check.
+The demo uses sample data and simulates system changes.
+
+In the live workflow, **Prepare for installation** is the only step with a red risk marker. Its card shows **ADB install block**, **Android settings**, and **Install policy** together. If all APK versions already match, the whole step is skipped without reading the flag. The retry button repeats the permission check. Permission marks both system changes as skipped and opens the standard installation confirmation. A denied or unknown result leaves the system changes disabled and stops APK transfer. The command log records the start, finish, and result of the check.
 
 ```powershell
 .\EZ6APKSetup-vVERSION.exe --demo en graphite
