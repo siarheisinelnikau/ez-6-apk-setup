@@ -874,6 +874,38 @@ fn cancellation_after_an_expanded_owner_read_stops_the_remaining_preflight() -> 
 }
 
 #[test]
+fn cancellation_after_item_transport_proof_prevents_the_version_query() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    let apk = selected_apk(&head)?;
+    let cancelled = AtomicBool::new(false);
+    let mut transport_checks = 0;
+    let result = install_stage(
+        &head.adb(),
+        "EMULATOR",
+        1,
+        INSTALL,
+        &[install_file(&apk)],
+        &cancelled,
+        &mut |line| {
+            if line == "> adb -t 1 get-serialno" {
+                transport_checks += 1;
+            } else if transport_checks == 2 && line == "< [exit 0] EMULATOR" {
+                cancelled.store(true, Ordering::Release);
+            }
+        },
+    )?;
+    assert_eq!(transport_checks, 2);
+    assert_eq!(result, InstallStageOutcome::Cancelled);
+    let calls = head.calls();
+    assert!(
+        !calls.contains("--show-versioncode --user 0 com.example.sample"),
+        "{calls}"
+    );
+    assert!(!calls.contains(" install "), "{calls}");
+    Ok(())
+}
+
+#[test]
 fn two_versions_from_one_selection_keep_only_the_last_package() {
     let mut app = with_saved_vin();
     let mut last = example_apk("Last.apk", "com.example.sample");
@@ -1182,6 +1214,14 @@ fn an_already_matching_version_skips_checks_required_only_for_writes() -> Result
     assert!(matched_during_preflight);
     assert_eq!(result, InstallStageOutcome::Complete);
     let calls = head.calls();
+    assert_eq!(
+        calls
+            .matches("--show-versioncode --user 0 com.example.sample")
+            .count(),
+        1,
+        "{calls}"
+    );
+    assert_eq!(calls.matches("shell pm list users").count(), 1, "{calls}");
     assert!(!calls.contains(" getprop "), "{calls}");
     assert!(!calls.contains(" install "), "{calls}");
     Ok(())

@@ -105,6 +105,9 @@ pub(super) fn install_stage(
                     return Ok(Cancelled);
                 }
                 require_approved_transport(adb, serial, transport, log)?;
+                if cancelled.load(Ordering::Acquire) {
+                    return Ok(Cancelled);
+                }
                 let version = adb.installed_version(serial, &apk.package, log)?;
                 if cancelled.load(Ordering::Acquire) {
                     return Ok(Cancelled);
