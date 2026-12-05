@@ -105,6 +105,13 @@ pub(super) fn install_stage(
                     return Ok(Cancelled);
                 }
                 require_approved_transport(adb, serial, transport, log)?;
+                let version = adb.installed_version(serial, &apk.package, log)?;
+                if cancelled.load(Ordering::Acquire) {
+                    return Ok(Cancelled);
+                }
+                if !needs_install(apk, version, log)? {
+                    continue;
+                }
                 if !adb.require_packages_outside_other_profiles(
                     serial,
                     &[&apk.package],
@@ -123,6 +130,13 @@ pub(super) fn install_stage(
                 }
                 if !needs_install(apk, version, log)? {
                     continue;
+                }
+                // Only an ordinary miss needs the expanded owner inventory.
+                if version.is_none() {
+                    adb.require_owner_package_absent(serial, &apk.package, log)?;
+                    if cancelled.load(Ordering::Acquire) {
+                        return Ok(Cancelled);
+                    }
                 }
                 require_approved_transport(adb, serial, transport, log)?;
                 log(format!(

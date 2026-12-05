@@ -483,11 +483,7 @@ impl Adb {
     ) -> Result<Option<u64>> {
         let records = self.package_versions(serial, &[], Some(package), log)?;
         // Android's optional filter matches substrings, so use the exact key.
-        let installed = records.get(package).copied();
-        if installed.is_none() {
-            self.require_owner_package_absent(serial, package, log)?;
-        }
-        Ok(installed)
+        Ok(records.get(package).copied())
     }
 
     /// A clean ordinary miss can still be an installed but hidden package

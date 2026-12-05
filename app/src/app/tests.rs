@@ -633,7 +633,7 @@ fn live_install_waits_for_confirmation_then_streams_and_verifies() -> Result<()>
     );
     assert_eq!(
         calls.matches("shell pm list packages").count(),
-        7,
+        8,
         "{calls}"
     );
     assert!(
@@ -826,8 +826,11 @@ fn cancellation_during_preflight_prevents_the_install_command() -> Result<()> {
     )?;
     assert_eq!(result, InstallStageOutcome::Cancelled);
     let calls = head.calls();
-    assert!(
-        !calls.contains("--show-versioncode --user 0 com.example.sample"),
+    assert_eq!(
+        calls
+            .matches("--show-versioncode --user 0 com.example.sample")
+            .count(),
+        1,
         "{calls}"
     );
     assert!(!calls.contains(" install "), "{calls}");
@@ -1156,6 +1159,35 @@ fn explicit_update_skips_the_matching_package_and_uses_the_exact_version_record(
 }
 
 #[test]
+fn an_already_matching_version_skips_checks_required_only_for_writes() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    let apk = selected_apk(&head)?;
+    let mut matched_during_preflight = false;
+    let result = install_stage(
+        &head.adb(),
+        "EMULATOR",
+        1,
+        INSTALL,
+        &[install_file(&apk)],
+        &AtomicBool::new(false),
+        &mut |line| {
+            if !matched_during_preflight && line.contains("Android profile query") {
+                matched_during_preflight = true;
+                head.write("installed/com.example.sample.apk", b"123\r\n")
+                    .unwrap();
+                head.write("state/policy", b"true\r\n").unwrap();
+            }
+        },
+    )?;
+    assert!(matched_during_preflight);
+    assert_eq!(result, InstallStageOutcome::Complete);
+    let calls = head.calls();
+    assert!(!calls.contains(" getprop "), "{calls}");
+    assert!(!calls.contains(" install "), "{calls}");
+    Ok(())
+}
+
+#[test]
 fn the_final_version_read_blocks_replacement_after_a_concurrent_update() -> Result<()> {
     for version in [123, 124] {
         let head = adb::emulator::Head::fresh()?;
@@ -1190,8 +1222,11 @@ fn the_final_version_read_blocks_replacement_after_a_concurrent_update() -> Resu
                 .contains("newer version (124)"));
         }
         let calls = head.calls();
-        assert!(
-            calls.contains("--show-versioncode --user 0 com.example.sample"),
+        assert_eq!(
+            calls
+                .matches("--show-versioncode --user 0 com.example.sample")
+                .count(),
+            2,
             "{calls}"
         );
         assert!(!calls.contains(" install "), "{calls}");
