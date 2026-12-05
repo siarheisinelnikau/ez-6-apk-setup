@@ -98,6 +98,8 @@ const BUNDLED_FILES: &[(&str, &[u8])] = &[
 #[derive(Clone)]
 pub struct Adb {
     pub path: PathBuf,
+    #[cfg(test)]
+    install_timeout: Option<Duration>,
 }
 
 pub fn locate(log: &mut impl FnMut(String)) -> Option<Adb> {
@@ -136,9 +138,7 @@ fn bundled_adb(folder: &Path, log: &mut impl FnMut(String)) -> Result<Adb> {
             log(format!("< Prepared {name}"));
         }
     }
-    let adb = Adb {
-        path: folder.join("adb.exe"),
-    };
+    let adb = Adb::new(folder.join("adb.exe"));
     let output = adb.run_logged(&["version"], log)?;
     ensure!(
         output.status.success(),
@@ -169,6 +169,20 @@ fn matches_bundle(path: &Path, bytes: &[u8]) -> Result<bool> {
 }
 
 impl Adb {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            #[cfg(test)]
+            install_timeout: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_install_timeout(mut self, timeout: Duration) -> Self {
+        self.install_timeout = Some(timeout);
+        self
+    }
+
     fn run_logged(&self, args: &[&str], log: &mut impl FnMut(String)) -> Result<Output> {
         self.run_with_timeout(args, Duration::from_secs(4), log)
     }
@@ -577,6 +591,9 @@ impl Adb {
         // An ADB server can reuse a numeric transport ID after restarting.
         // Select the approved serial for the actual write so an unrelated
         // device with the reused numeric ID cannot inherit that write.
+        let timeout = sized_timeout(INSTALL_TIMEOUT, apk_size, INSTALL_RATE);
+        #[cfg(test)]
+        let timeout = self.install_timeout.unwrap_or(timeout);
         let output = self
             .run_with_dispatch_check(
                 &[
@@ -592,7 +609,7 @@ impl Adb {
                     package,
                     path,
                 ],
-                sized_timeout(INSTALL_TIMEOUT, apk_size, INSTALL_RATE),
+                timeout,
                 Some(cancelled),
                 log,
             )

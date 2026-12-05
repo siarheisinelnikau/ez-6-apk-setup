@@ -2,7 +2,7 @@
 
 - APK installation uses standard streamed ADB on supported firmware. A denied or unreadable firmware policy stops the next APK before it is streamed. Installing or updating apps requires explicit confirmation at the red installation step.
 - Live installation requires a single confirmed Mazda USB connection. The app checks the transport before sending each APK and addresses the install command by verified serial number, user 0, and package name. It excludes hidden system preloads and packages reported by the expanded inventory of another Android profile. It verifies package metadata, the declared minimum SDK of the whole batch, the exact APK bytes, and expanded user 0 inventory before streaming. Confirmed installs use `-g` by default so Android grants eligible requested runtime permissions at install time. The red confirmation displays this effect.
-- After an interrupted or unconfirmed install, retry starts with a fresh inventory. Already-matching versions are skipped. The scripted head unit exercises the install and verification workflow without a vehicle.
+- Cancellation also stops local APK preparation. After an interrupted or unconfirmed install, retry starts with a fresh inventory. Already-matching versions are skipped. The scripted head unit exercises the install and verification workflow without a vehicle.
 - Streamed installation on physical Mazda firmware still requires verification.
 
 - The developer harnesses `--screenshot` and `--render-diagnostics` are no longer part of the release EXE; they are built with `--features dev-tools`.

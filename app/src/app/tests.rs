@@ -242,9 +242,9 @@ fn adb_client_check_is_independent_of_the_head_unit_connection() {
     app.apply(Event::AdbClientChecked(None));
     assert_eq!(app.maintenance.steps().status(ADB_CLIENT), Outcome::Failure);
 
-    app.apply(Event::AdbClientChecked(Some(Adb {
-        path: "fixture-adb.exe".into(),
-    })));
+    app.apply(Event::AdbClientChecked(Some(Adb::new(
+        "fixture-adb.exe".into(),
+    ))));
     app.apply(Event::DeviceScan(Ok(Device::Disconnected.into())));
     assert_eq!(app.maintenance.steps().status(ADB_CLIENT), Outcome::Success);
     assert_eq!(app.maintenance.steps().current(), Some(USB_DEVICE));
@@ -1079,6 +1079,172 @@ fn the_approved_transport_is_checked_before_reading_the_install_inventory() -> R
 }
 
 #[test]
+fn explicit_update_skips_the_matching_package_and_uses_the_exact_version_record() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    let mut app = live_app(&head, INVENTORY)?;
+    let path = head.write(
+        "moderate-sdk.apk",
+        &crate::apk::tests::sample_apk_with_min_sdk("com.example.second", 30),
+    )?;
+    let apk = crate::apk::Apk::from_path(path);
+    head.track_apk(&apk.path, "com.example.second", 123)?;
+    app.apks.push(apk);
+    head.write("installed/com.example.sample.apk", b"123\r\n")?;
+    head.write("installed/com.example.second.apk", b"122\r\n")?;
+    head.write("installed/com.example.second.extra.apk", b"999\r\n")?;
+    app.perform(Action::OpenProgress);
+    wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
+    app.perform(Action::ProgressNext);
+    wait_for_install_confirmation(&mut app)?;
+    assert!(!head.calls().contains(" install "), "{}", head.calls());
+    app.perform(Action::InstallApks);
+    wait_for_step(&mut app, APP_CHECK, Outcome::Success)?;
+
+    let calls = head.calls();
+    assert_eq!(calls.matches(" install ").count(), 1, "{calls}");
+    assert!(
+        calls.contains("install --streaming -r -g --user 0 --pkg com.example.second "),
+        "{calls}"
+    );
+    assert_eq!(head.read("installed/com.example.second.apk").trim(), "123");
+    assert_eq!(
+        head.read("installed/com.example.second.extra.apk").trim(),
+        "999"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_final_version_read_blocks_replacement_after_a_concurrent_update() -> Result<()> {
+    for version in [123, 124] {
+        let head = adb::emulator::Head::fresh()?;
+        let apk = selected_apk(&head)?;
+        head.write("installed/com.example.sample.apk", b"122\r\n")?;
+        let mut changed_version = false;
+        let result = install_stage(
+            &head.adb(),
+            "EMULATOR",
+            1,
+            INSTALL,
+            &[install_file(&apk)],
+            &AtomicBool::new(false),
+            &mut |line| {
+                if !changed_version && line.contains("Android profile query") {
+                    changed_version = true;
+                    head.write(
+                        "installed/com.example.sample.apk",
+                        format!("{version}\r\n").as_bytes(),
+                    )
+                    .unwrap();
+                }
+            },
+        );
+        assert!(changed_version);
+        if version == 123 {
+            assert_eq!(result?, InstallStageOutcome::Complete);
+        } else {
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("newer version (124)"));
+        }
+        let calls = head.calls();
+        assert!(
+            calls.contains("--show-versioncode --user 0 com.example.sample"),
+            "{calls}"
+        );
+        assert!(!calls.contains(" install "), "{calls}");
+    }
+    Ok(())
+}
+
+#[test]
+fn adb_acknowledgement_alone_cannot_verify_the_selected_versions() -> Result<()> {
+    for reconnect in [
+        None,
+        Some("state/transport-after-install"),
+        Some("state/change-transport-on-verification"),
+    ] {
+        let head = adb::emulator::Head::fresh()?;
+        let mut app = live_app(&head, INVENTORY)?;
+        app.perform(Action::OpenProgress);
+        wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
+        app.perform(Action::ProgressNext);
+        wait_for_install_confirmation(&mut app)?;
+        if let Some(marker) = reconnect {
+            head.write(marker, b"2\r\n")?;
+        } else {
+            head.write("state/install-answer", b"Success\r\n")?;
+            head.write("state/install-zero-exit", b"")?;
+        }
+        app.perform(Action::InstallApks);
+        wait_for_step(&mut app, APP_CHECK, Outcome::Failure)?;
+
+        assert_eq!(app.maintenance.steps().status(INSTALL), Outcome::Success);
+        assert_eq!(app.maintenance.steps().status(SUMMARY), Outcome::Pending);
+        if reconnect.is_some() {
+            assert_eq!(app.maintenance.steps().retry_start(), Some(DISCOVERY));
+        }
+        assert!(!app
+            .maintenance
+            .package_report
+            .as_ref()
+            .is_some_and(PackageReport::all_match));
+        assert_eq!(head.calls().matches(" install ").count(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_timeout_after_success_stays_unconfirmed_until_a_new_inventory_and_consent() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    let mut app = live_app(&head, INVENTORY)?;
+    app.adb = Some(head.adb().with_install_timeout(Duration::from_millis(650)));
+    let path = head.write(
+        "next.apk",
+        &crate::apk::tests::sample_apk_for("com.example.second"),
+    )?;
+    let second = crate::apk::Apk::from_path(path);
+    head.track_apk(&second.path, "com.example.second", 123)?;
+    app.apks.push(second);
+    app.perform(Action::OpenProgress);
+    wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
+    app.perform(Action::ProgressNext);
+    wait_for_install_confirmation(&mut app)?;
+    head.write("state/install-timeout", b"")?;
+    app.perform(Action::InstallApks);
+    wait_for_step(&mut app, INSTALL, Outcome::Failure)?;
+
+    assert!(
+        app.logs.join("\n").contains("timed out"),
+        "{}",
+        app.logs.join("\n")
+    );
+    assert!(
+        app.logs
+            .iter()
+            .any(|line| line.trim_end().ends_with("Success)")),
+        "Expected Success in captured partial ADB output: {}",
+        app.logs.join("\n")
+    );
+    assert!(app.maintenance.package_report.is_none());
+    assert_eq!(head.read("installed/com.example.sample.apk").trim(), "123");
+    assert!(head.read("installed/com.example.second.apk").is_empty());
+    assert_eq!(head.calls().matches(" install ").count(), 1);
+
+    app.perform(Action::ProgressRetry);
+    wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
+    app.perform(Action::ProgressNext);
+    wait_for_install_confirmation(&mut app)?;
+    assert_eq!(head.calls().matches(" install ").count(), 1);
+    app.perform(Action::InstallApks);
+    wait_for_step(&mut app, APP_CHECK, Outcome::Success)?;
+    assert_eq!(head.calls().matches(" install ").count(), 2);
+    assert_eq!(head.read("installed/com.example.second.apk").trim(), "123");
+    Ok(())
+}
+
+#[test]
 fn profiles_are_rechecked_before_streaming_and_partial_answers_stop_the_batch() -> Result<()> {
     let head = adb::emulator::Head::fresh()?;
     let apk = selected_apk(&head)?;
@@ -1697,9 +1863,7 @@ fn a_cancelled_package_check_holds_the_head_unit_until_it_answers() {
 fn a_different_head_unit_drops_the_list_and_refuses_removal() {
     let mut app = with_saved_vin();
     app.page = Page::Installed;
-    app.adb = Some(adb::Adb {
-        path: PathBuf::from("adb-that-is-never-started.exe"),
-    });
+    app.adb = Some(Adb::new(PathBuf::from("adb-that-is-never-started.exe")));
     app.device = Device::Ready("first".to_owned());
     app.removal.inventory = Some(removal::Inventory {
         target: removal::Target {
@@ -1734,9 +1898,7 @@ fn a_different_head_unit_drops_the_list_and_refuses_removal() {
 fn app_with_unstarted_adb() -> App {
     let mut app = with_saved_vin();
     app.window = std::ptr::dangling_mut::<std::ffi::c_void>();
-    app.adb = Some(adb::Adb {
-        path: PathBuf::from("adb-that-is-never-started.exe"),
-    });
+    app.adb = Some(Adb::new(PathBuf::from("adb-that-is-never-started.exe")));
     app.device = Device::Ready("head-unit".to_owned());
     app.maintenance.target_serial = Some("head-unit".to_owned());
     app

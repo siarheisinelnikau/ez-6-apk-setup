@@ -80,8 +80,12 @@ pub(super) fn install_stage(
                 if cancelled.load(Ordering::Relaxed) {
                     return Ok(Cancelled);
                 }
-                let snapshot = crate::apk::InstallSnapshot::new(&apk.path, &apk.digest)
-                    .with_context(|| format!("Check selected APK for {}", apk.package))?;
+                let Some(snapshot) =
+                    crate::apk::InstallSnapshot::new(&apk.path, &apk.digest, cancelled)
+                        .with_context(|| format!("Check selected APK for {}", apk.package))?
+                else {
+                    return Ok(Cancelled);
+                };
                 files.push((apk, snapshot));
             }
             for (apk, snapshot) in files {
@@ -642,8 +646,21 @@ impl App {
                     }
                     Ok(transport) => adb
                         .installed_versions(&serial, &mut log)
-                        .map(|versions| (transport, versions))
-                        .map_err(|error| HeadUnitError::Operation(format!("{error:#}"))),
+                        .map_err(|error| HeadUnitError::Operation(format!("{error:#}")))
+                        .and_then(|versions| {
+                            if cancelled.load(Ordering::Acquire) {
+                                return stopped();
+                            }
+                            let confirmed = adb
+                                .install_transport(&serial, &mut log)
+                                .map_err(|error| HeadUnitError::Target(format!("{error:#}")))?;
+                            if confirmed != transport {
+                                return Err(HeadUnitError::Target(
+                                    "The USB connection changed while reading installed versions. Recheck the head unit".into(),
+                                ));
+                            }
+                            Ok((transport, versions))
+                        }),
                     Err(error) => Err(HeadUnitError::Target(format!("{error:#}"))),
                 };
                 Event::PackageVersions { request, result }

@@ -57,9 +57,7 @@ impl Head {
 
     /// The `adb` the installer should talk to.
     pub fn adb(&self) -> Adb {
-        Adb {
-            path: self.dir.join("adb.bat"),
-        }
+        Adb::new(self.dir.join("adb.bat"))
     }
 
     /// Teach the emulator which exact APK bytes map to a package and version.
@@ -249,6 +247,10 @@ for %%f in ("!packages!\*.apk") do (
     echo package:!name! versionCode:!version!
   )
 )
+if exist "state\transport-after-inventory" (
+  type "state\transport-after-inventory" >"state\transport"
+  del "state\transport-after-inventory"
+)
 exit /b 0
 
 :profiles
@@ -338,6 +340,14 @@ for /d %%p in ("fixtures\*") do if "%%~nxp"=="%expectedPackage%" (
         type "state\policy-after-install" >"state\policy"
         del "state\policy-after-install"
       )
+      if exist "state\transport-after-install" (
+        type "state\transport-after-install" >"state\transport"
+        del "state\transport-after-install"
+      )
+      if exist "state\change-transport-on-verification" (
+        type "state\change-transport-on-verification" >"state\transport-after-inventory"
+        del "state\change-transport-on-verification"
+      )
       if exist "state\install-lose-ack" (
         del "state\install-lose-ack"
         echo error: connection closed >&2
@@ -345,6 +355,11 @@ for /d %%p in ("fixtures\*") do if "%%~nxp"=="%expectedPackage%" (
       )
       echo Performing Streamed Install
       echo Success
+      if exist "state\install-timeout" (
+        del "state\install-timeout"
+        cd /d "%SystemRoot%"
+        "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "Start-Sleep -Seconds 2"
+      )
       exit /b 0
     )
   )

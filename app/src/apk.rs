@@ -5,10 +5,10 @@ use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek};
+use std::io::{Read, Seek, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
@@ -165,6 +165,13 @@ impl Apk {
             let mut file = locked_apk(&path)?;
             size = file.metadata()?.len();
             let metadata = read_metadata(&mut file)?;
+            let version = metadata
+                .version_code
+                .context("Missing Android manifest versionCode")?;
+            ensure!(
+                i64::try_from(version).is_ok(),
+                "Android versionCode is out of range"
+            );
             file.rewind()?;
             digest = Some(apk_digest(&mut file)?);
             Ok(metadata)
@@ -193,8 +200,11 @@ pub struct InstallSnapshot {
 }
 
 impl InstallSnapshot {
-    pub fn new(source: &Path, digest: &[u8; 32]) -> Result<Self> {
+    pub fn new(source: &Path, digest: &[u8; 32], cancelled: &AtomicBool) -> Result<Option<Self>> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
+        if cancelled.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         let mut source = locked_apk(source)?;
         let folder = std::env::temp_dir().join(format!(
             "ez6-install-{}-{}-{}",
@@ -215,16 +225,29 @@ impl InstallSnapshot {
             .share_mode(0)
             .open(&snapshot.path)
             .context("Create the local APK snapshot")?;
-        snapshot.size = std::io::copy(&mut source, &mut copy).context("Copy the selected APK")?;
+        let Some(size) = copy_until_cancelled(&mut source, &mut copy, cancelled)
+            .context("Copy the selected APK")?
+        else {
+            return Ok(None);
+        };
+        snapshot.size = size;
         drop(copy);
         // Verify the exact file protected from writes and replacements while ADB reads it.
         let mut locked = locked_apk(&snapshot.path)?;
+        let mut hasher = Sha256::new();
+        if copy_until_cancelled(&mut locked, &mut hasher, cancelled)
+            .context("Verify the local APK snapshot")?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let actual: [u8; 32] = hasher.finalize().into();
         ensure!(
-            &apk_digest(&mut locked)? == digest,
+            &actual == digest,
             "The selected APK has changed. Select it again before installing"
         );
         snapshot.locked = Some(locked);
-        Ok(snapshot)
+        Ok(Some(snapshot))
     }
 
     pub fn path(&self) -> &Path {
@@ -238,6 +261,30 @@ impl Drop for InstallSnapshot {
         let _ = fs::remove_file(&self.path);
         let _ = fs::remove_dir(&self.folder);
     }
+}
+
+fn copy_until_cancelled(
+    input: &mut impl Read,
+    output: &mut impl Write,
+    cancelled: &AtomicBool,
+) -> std::io::Result<Option<u64>> {
+    let mut buffer = [0; 64 * 1024];
+    let mut total = 0;
+    while !cancelled.load(Ordering::Acquire) {
+        let read = match input.read(&mut buffer) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if cancelled.load(Ordering::Acquire) {
+            break;
+        }
+        if read == 0 {
+            return Ok(Some(total));
+        }
+        output.write_all(&buffer[..read])?;
+        total += read as u64;
+    }
+    Ok(None)
 }
 
 fn locked_apk(path: &Path) -> Result<File> {
@@ -333,6 +380,46 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn missing_version_code_is_rejected_at_file_selection() -> Result<()> {
+        let bytes = zip_manifest(&manifest_with(
+            string_pool(&MANIFEST_STRINGS, false),
+            &[],
+            &[(u32::MAX, 1, 0x03, 2)],
+        ));
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("ez6-version-{}-{stamp}.apk", std::process::id()));
+        fs::write(&path, bytes)?;
+        let inspected = Apk::from_path(path.clone());
+        fs::remove_file(path)?;
+        assert!(inspected
+            .metadata
+            .err()
+            .is_some_and(|error| error.contains("Missing Android manifest versionCode")));
+        assert!(inspected.digest.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_during_a_local_read_discards_the_incomplete_chunk() -> Result<()> {
+        struct StopOnRead<'a>(&'a AtomicBool);
+        impl Read for StopOnRead<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                buffer[0] = 23;
+                self.0.store(true, Ordering::Release);
+                Ok(1)
+            }
+        }
+
+        let cancelled = AtomicBool::new(false);
+        let mut output = Vec::new();
+        let copied = copy_until_cancelled(&mut StopOnRead(&cancelled), &mut output, &cancelled)?;
+        assert_eq!(copied, None);
+        assert!(output.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn a_verified_snapshot_can_be_read_but_stays_locked_against_writes() -> Result<()> {
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let source =
@@ -340,15 +427,16 @@ pub(crate) mod tests {
         let bytes = sample_apk();
         fs::write(&source, &bytes)?;
         let digest = Sha256::digest(&bytes).into();
-        let mismatched = InstallSnapshot::new(&source, &[0; 32]);
-        let verified = InstallSnapshot::new(&source, &digest);
+        let running = AtomicBool::new(false);
+        let mismatched = InstallSnapshot::new(&source, &[0; 32], &running);
+        let verified = InstallSnapshot::new(&source, &digest, &running);
         fs::remove_file(source)?;
 
         let error = mismatched
             .err()
             .context("Accepted a mismatched APK digest")?;
         assert!(error.to_string().contains("APK has changed"));
-        let verified = verified?;
+        let verified = verified?.context("Snapshot did not complete")?;
         let path = verified.path().to_owned();
         assert_eq!(verified.size, bytes.len() as u64);
         assert_eq!(fs::read(&path)?, bytes);

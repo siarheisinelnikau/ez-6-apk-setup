@@ -91,7 +91,7 @@ impl StepKind {
             )),
             (Self::Install, Outcome::Pending) => Some((
                 "Android grants all eligible requested permissions.",
-                "Android сразу выдаёт допустимые запрошенные разрешения.",
+                "Android выдаёт запрошенные разрешения, которые допускает система.",
             )),
             (Self::Install, Outcome::Failure) => Some((
                 "Installation unconfirmed. Recheck installed apps before retrying.",
