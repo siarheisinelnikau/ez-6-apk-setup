@@ -111,7 +111,7 @@ pub(super) fn preview(
                 app.apply(Event::DeviceScan(Ok(Device::Unauthorized)));
             }
         }
-        "progress-live-install" | "progress-live-blocked" => {
+        "progress-live-install" | "progress-live-review-install" | "progress-live-blocked" => {
             app.dialog = Some(Dialog::Progress);
             app.device = Device::Ready("DEMO-HEAD-UNIT".to_owned());
             app.maintenance.target_serial = Some("DEMO-HEAD-UNIT".to_owned());
@@ -119,10 +119,10 @@ pub(super) fn preview(
                 .push(example_apk("Offline Maps.apk", "com.example.maps"));
             app.maintenance.package_report =
                 Some(PackageReport::compare(&app.apks, BTreeMap::new()));
-            let target = if screen == "progress-live-install" {
-                INSTALL
-            } else {
+            let target = if screen == "progress-live-blocked" {
                 INSTALLER_CHECK
+            } else {
+                INSTALL
             };
             while app
                 .maintenance
@@ -132,6 +132,9 @@ pub(super) fn preview(
             {
                 app.maintenance.steps_mut().mark(Outcome::Success);
                 app.maintenance.steps_mut().advance();
+            }
+            if screen == "progress-live-review-install" {
+                app.inspected_step = Some(INVENTORY);
             }
             if screen == "progress-live-blocked" {
                 app.maintenance.steps_mut().mark(Outcome::Failure);

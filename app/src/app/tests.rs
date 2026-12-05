@@ -279,6 +279,92 @@ fn polling_waits_for_adb_and_ignores_a_late_result_after_cancellation() {
 }
 
 #[test]
+fn a_late_scan_only_restarts_polling_after_an_explicit_check() -> Result<()> {
+    for retry_while_scanning in [false, true] {
+        let head = adb::emulator::Head::fresh()?;
+        let mut app = with_saved_vin();
+        app.window = std::ptr::dangling_mut::<std::ffi::c_void>();
+        app.dialog = Some(Dialog::Progress);
+        app.adb = Some(head.adb());
+        begin_check(&mut app);
+        app.scanning = true;
+        app.perform(Action::CancelProgressCheck);
+        if retry_while_scanning {
+            app.perform(Action::CheckProgressAdb);
+            assert!(app.maintenance.adb.is_none());
+        }
+        app.apply(Event::DeviceScan(Ok(Device::Ready("EMULATOR".into()))));
+        assert_eq!(app.device, Device::Ready("EMULATOR".into()));
+        if !retry_while_scanning {
+            assert!(matches!(app.maintenance.adb, Some(AdbCheck::Cancelled)));
+            assert!(!app.scanning);
+            assert!(head.calls().is_empty());
+            app.perform(Action::CheckProgressAdb);
+        }
+        assert!(app.scanning);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while app.scanning {
+            let event = app
+                .events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
+            app.apply(event);
+        }
+        assert_eq!(app.maintenance.steps().current(), Some(ADB_READY));
+        assert_eq!(app.maintenance.steps().outcome(), Outcome::Success);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_changed_or_disconnected_device_expires_previous_install_results() {
+    for device in [
+        Device::Ready("other-head-unit".into()),
+        Device::Disconnected,
+    ] {
+        let mut app = with_saved_vin();
+        app.device = Device::Ready("previous-head-unit".into());
+        app.maintenance.target_serial = Some("previous-head-unit".into());
+        app.maintenance.install_transport = Some(1);
+        app.apks
+            .push(example_apk("Sample.apk", "com.example.sample"));
+        app.maintenance.package_report = Some(PackageReport::compare(
+            &app.apks,
+            BTreeMap::from([("com.example.sample".to_owned(), 1)]),
+        ));
+        advance_live(&mut app, SUMMARY);
+        assert!(app.maintenance.steps_mut().mark(Outcome::Success));
+        assert!(app.maintenance.steps_mut().advance());
+        app.apply(Event::DeviceScan(Ok(device)));
+
+        assert!(app.maintenance.target_serial.is_none());
+        assert!(app.maintenance.install_transport.is_none());
+        assert!(app.maintenance.package_report.is_none());
+        assert_eq!(app.maintenance.steps().current(), Some(DISCOVERY));
+        assert_eq!(app.maintenance.steps().status(APP_CHECK), Outcome::Pending);
+        assert_eq!(app.maintenance.steps().status(SUMMARY), Outcome::Pending);
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn switching_workflow_modes_discards_previous_install_approval() {
+    let mut app = with_saved_vin();
+    app.dialog = Some(Dialog::Progress);
+    app.maintenance.target_serial = Some("previous-head-unit".into());
+    app.maintenance.install_transport = Some(1);
+    app.maintenance.package_report = Some(PackageReport::compare(&[], BTreeMap::new()));
+    advance_live(&mut app, INSTALL);
+    app.perform(Action::ProgressMode);
+    app.perform(Action::ProgressMode);
+
+    assert!(app.maintenance.mode.is_live());
+    assert_eq!(app.maintenance.steps().current(), Some(USB_DEVICE));
+    assert!(app.maintenance.target_serial.is_none());
+    assert!(app.maintenance.install_transport.is_none());
+    assert!(app.maintenance.package_report.is_none());
+}
+
+#[test]
 fn package_check_skips_unneeded_install_steps_and_rejects_a_late_result() {
     let mut app = with_saved_vin();
     app.dialog = Some(Dialog::Progress);
@@ -347,19 +433,29 @@ fn differing_versions_start_the_live_install_stages() {
 }
 
 #[test]
-fn the_live_installer_step_offers_the_install_action() -> Result<()> {
+fn install_action_is_only_reachable_with_the_consent_details_visible() -> Result<()> {
     let _graphics = GdiPlus::start()?;
     let mut app = with_saved_vin();
     app.dialog = Some(Dialog::Progress);
-    while app.maintenance.steps().current() != Some(INSTALL) {
-        if app.maintenance.steps().outcome() == Outcome::Pending {
-            assert!(app.maintenance.steps_mut().mark(Outcome::Success));
-        }
-        assert!(app.maintenance.steps_mut().advance());
-    }
+    advance_live(&mut app, INSTALL);
+    app.render_surface(ui::WIDTH, ui::HEIGHT, Some(1.));
+    assert!(app.hits.iter().any(|hit| hit.action == Action::InstallApks));
+
+    app.perform(Action::ProgressInspect(INVENTORY));
+    // A hit from the old frame can arrive before the next paint.
+    app.perform(Action::InstallApks);
+    assert_eq!(app.maintenance.steps().outcome(), Outcome::Pending);
+    assert!(app.maintenance.install.is_none());
 
     app.render_surface(ui::WIDTH, ui::HEIGHT, Some(1.));
+    assert!(!app.hits.iter().any(|hit| hit.action == Action::InstallApks));
+    assert!(app
+        .hits
+        .iter()
+        .any(|hit| hit.action == Action::ProgressInspect(INSTALL)));
 
+    app.perform(Action::ProgressInspect(INSTALL));
+    app.render_surface(ui::WIDTH, ui::HEIGHT, Some(1.));
     assert!(app.hits.iter().any(|hit| hit.action == Action::InstallApks));
     Ok(())
 }

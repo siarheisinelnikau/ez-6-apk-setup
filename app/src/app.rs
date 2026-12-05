@@ -443,6 +443,7 @@ impl App {
                         self.device = Device::ScanFailed;
                     }
                 }
+                self.invalidate_changed_install_target();
                 self.finish_adb_check();
                 self.removal_device_scanned();
                 self.request_progress_check();

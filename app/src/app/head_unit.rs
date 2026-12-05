@@ -184,6 +184,29 @@ impl App {
         );
     }
 
+    pub(super) fn invalidate_changed_install_target(&mut self) {
+        let changed = self.maintenance.target_serial.as_ref().is_some_and(
+            |approved| !matches!(&self.device, Device::Ready(found) if found == approved),
+        );
+        if !changed {
+            return;
+        }
+
+        self.cancel_package_check();
+        self.cancel_install_stage();
+        self.maintenance.target_serial = None;
+        self.maintenance.install_transport = None;
+        self.maintenance.install_block = None;
+        self.maintenance.package_report = None;
+        if matches!(self.maintenance.adb, Some(AdbCheck::Checked { .. })) {
+            self.maintenance.adb = None;
+        }
+        self.maintenance.steps_mut().reset_target();
+        self.inspected_step = None;
+        self.reset_dialog_hits();
+        self.mark_dirty();
+    }
+
     pub(super) fn finish_adb_check(&mut self) {
         if !self.maintenance.mode.accepts_head_unit_results() {
             return;

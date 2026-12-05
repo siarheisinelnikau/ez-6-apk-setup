@@ -434,6 +434,15 @@ impl Progress {
         }
     }
 
+    pub fn reset_target(&mut self) {
+        if self.live && self.index >= DISCOVERY {
+            self.index = DISCOVERY;
+            self.outcomes[DISCOVERY..].fill(Outcome::Pending);
+            self.redetect_target = false;
+            self.mark_firmware_only_steps();
+        }
+    }
+
     pub fn recheck_install_inventory(&mut self) {
         self.index = INVENTORY;
         self.outcomes[INVENTORY..].fill(Outcome::Pending);

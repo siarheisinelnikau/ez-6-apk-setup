@@ -256,14 +256,24 @@ impl App {
                 let vin_ready = self.vin_ready();
                 let adb_available = self.adb.is_some();
                 self.maintenance.mode = self.maintenance.mode.toggled(vin_ready, adb_available);
+                self.maintenance.adb = None;
+                self.maintenance.target_serial = None;
+                self.maintenance.install_transport = None;
+                self.maintenance.install_block = None;
+                self.maintenance.package_report = None;
                 true
             }
             Action::CheckProgressAdb => {
+                if matches!(self.maintenance.adb, Some(AdbCheck::Cancelled)) {
+                    self.maintenance.adb = None;
+                }
                 self.request_progress_check();
                 false
             }
             Action::InstallApks => {
-                self.start_install_stage(INSTALL);
+                if self.inspected_step.is_none_or(|step| step == INSTALL) {
+                    self.start_install_stage(INSTALL);
+                }
                 false
             }
             Action::CancelProgressCheck => {
@@ -339,6 +349,7 @@ impl App {
             || !self.maintenance.mode.polls_the_head_unit()
             || self.opening_settings
             || self.scanning
+            || matches!(self.maintenance.adb, Some(AdbCheck::Cancelled))
             || self.maintenance.install.is_some()
             || matches!(self.removal.phase, Phase::Running { .. } | Phase::Loading)
             || self.update_in_progress()

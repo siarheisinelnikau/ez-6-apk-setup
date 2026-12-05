@@ -1,7 +1,7 @@
 //! The maintenance dialog: the steps of the workflow and the current one.
 
 use super::*;
-use crate::maintenance::DISCOVERY;
+use crate::maintenance::{DISCOVERY, INSTALL};
 
 /// How wide the column of step rows is; the detail panel takes the rest of the
 /// dialog.
@@ -518,6 +518,7 @@ impl Draw<'_> {
             installing,
             stopping_install,
             scanning,
+            inspected_step,
             package_checking,
             ..
         } = view;
@@ -671,11 +672,16 @@ impl Draw<'_> {
                         !stopping_install,
                         13,
                     );
+                    let reviewing_other_step = progress.current() == Some(INSTALL)
+                        && inspected_step.is_some_and(|step| step != INSTALL);
                     let label = match progress.kind() {
                         _ if stopping_install => self.t("Stopping…", "Останавливаем…"),
                         _ if scanning => self.t("Checking USB…", "Проверяем USB…"),
                         Some(StepKind::Install) if installing => {
                             self.t("Installing…", "Устанавливаем…")
+                        }
+                        Some(StepKind::Install) if reviewing_other_step => {
+                            self.t("Review installation", "К установке")
                         }
                         Some(StepKind::Install) => self.t("Install APKs", "Установить APK"),
                         _ if installing => self.t("Checking…", "Проверяем…"),
@@ -683,7 +689,9 @@ impl Draw<'_> {
                     };
                     self.button(
                         primary,
-                        if progress.kind() == Some(StepKind::Install) {
+                        if reviewing_other_step {
+                            Action::ProgressInspect(INSTALL)
+                        } else if progress.kind() == Some(StepKind::Install) {
                             Action::InstallApks
                         } else {
                             Action::CheckProgressAdb
