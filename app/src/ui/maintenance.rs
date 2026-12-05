@@ -542,17 +542,17 @@ impl Draw<'_> {
         } else {
             (policy, color)
         };
-        let script_status = if view.demo {
+        let preparation_status = if view.demo {
             match progress.status(INSTALLER_PREPARE) {
-                Outcome::Skipped => self.t("Skipped", "Пропущен"),
-                Outcome::Success => self.t("Simulated", "Смоделирован"),
-                Outcome::Failure => self.t("Incomplete", "Не завершён"),
-                _ => self.t("Waiting", "Ожидает"),
+                Outcome::Skipped => self.t("Skipped", "Пропущено"),
+                Outcome::Success => self.t("Simulated", "Симуляция"),
+                Outcome::Failure => self.t("Incomplete", "Не завершено"),
+                _ => self.t("Waiting", "Ожидание"),
             }
         } else if checked.succeeded() {
-            self.t("Skipped", "Пропущен")
+            self.t("Skipped", "Пропущено")
         } else {
-            self.t("Disabled", "Недоступен")
+            self.t("Disabled", "Недоступно")
         };
         self.text(
             A::new(area.x, area.y, area.w, 24.),
@@ -578,8 +578,16 @@ impl Draw<'_> {
                 policy,
                 color,
             ),
-            ("unlock1.txt", script_status, p.muted),
-            ("unlock2.txt", script_status, p.muted),
+            (
+                self.t("Android settings", "Настройки Android"),
+                preparation_status,
+                p.muted,
+            ),
+            (
+                self.t("Install policy", "Политика установки"),
+                preparation_status,
+                p.muted,
+            ),
         ]
         .into_iter()
         .enumerate()

@@ -90,7 +90,7 @@ The shell password is stored as plain text in `%LOCALAPPDATA%\MazdaEZ6Installer\
 
 ## Demo and command log
 
-The demo uses sample data and simulates system changes. **Prepare for installation** is the only step with a red risk marker. Its card shows the ADB install restriction check, `unlock1.txt`, and `unlock2.txt` together. The rows display status. The retry button repeats the full check. Permission marks both scripts as skipped and opens the standard installation confirmation. A denied or unknown result leaves the scripts disabled and stops APK transfer. The command log records the start, finish, and result of the check.
+The demo uses sample data and simulates system changes. **Prepare for installation** is the only step with a red risk marker. Its card shows **ADB install flag**, **Android settings**, and **Install policy** together. The rows display status. The retry button repeats the permission check. Permission marks both system changes as skipped and opens the standard installation confirmation. A denied or unknown result leaves the system changes disabled and stops APK transfer. The command log records the start, finish, and result of the check.
 
 ```powershell
 .\EZ6APKSetup-vVERSION.exe --demo en graphite
