@@ -8,6 +8,12 @@ use crate::model::InstallBlock;
 /// dialog.
 const STEP_LIST_WIDTH: f32 = 224.;
 
+impl ProgressView<'_> {
+    fn firmware_blocks_install(self) -> bool {
+        !self.demo && self.install_block == Some(InstallBlock::FirmwareDenied)
+    }
+}
+
 impl Draw<'_> {
     pub(super) fn maintenance_workspace(&mut self, view: ProgressView<'_>, motion: &ModalFrame) {
         let steps = A::new(24., LOGS_CARD.y, LEFT_WIDTH, LOGS_CARD.h);
@@ -103,10 +109,14 @@ impl Draw<'_> {
             );
             let active = progress.current() == Some(step_index);
             let selected = index == step_index;
-            let (status, tone) =
-                self.step_status(step.kind, progress.status(step_index), active, demo);
+            let blocked = step_index == INSTALLER_CHECK && view.firmware_blocks_install();
+            let (status, tone) = if blocked {
+                (self.t("Blocked", "Запрещено"), p.bad)
+            } else {
+                self.step_status(step.kind, progress.status(step_index), active, demo)
+            };
             let action = Action::ProgressInspect(step_index);
-            let risky = step.kind.is_risky(demo);
+            let risk_label = step.kind.risky_label(demo).filter(|_| demo || blocked);
             let mut fill = if self.pressed == Some(action) {
                 blend(tone, p.window, 52)
             } else if active {
@@ -116,8 +126,7 @@ impl Draw<'_> {
             } else {
                 p.window
             };
-            // Highlight the legacy system changes in the demo step list.
-            if risky {
+            if risk_label.is_some() {
                 fill = blend(p.bad, fill, 58);
             }
             let edge = if selected {
@@ -131,7 +140,7 @@ impl Draw<'_> {
             self.canvas.panel(badge, 6., blend(tone, fill, 52), None);
             self.text(badge, &(row_index + 1).to_string(), 12, true, tone, Center);
             let text_width = row.w - 53.;
-            let status_width = text_width - if risky { 46. } else { 0. };
+            let status_width = text_width - if risk_label.is_some() { 46. } else { 0. };
             let (en, ru) = step.display_name(demo);
             self.text(
                 A::new(row.x + 44., row.y + 4., text_width, 19.),
@@ -149,7 +158,7 @@ impl Draw<'_> {
                 tone,
                 Left,
             );
-            if let Some(label) = step.kind.risky_label(demo) {
+            if let Some(label) = risk_label {
                 self.risky_chip(A::new(row.right() - 48., row.y + 23., 42., 17.), 10, label);
             }
             self.hit(action, row);
@@ -233,11 +242,18 @@ impl Draw<'_> {
         let selected_current = progress.current() == Some(index);
         let outcome = progress.status(index);
         let showing_preparation = step.kind.is_risky(demo);
-        self.canvas.panel(detail, 12., p.raised, Some(p.outline));
+        let blocked = index == INSTALLER_CHECK && view.firmware_blocks_install();
+        let risk_label = step.kind.risky_label(demo).filter(|_| demo || blocked);
+        let (fill, edge) = if blocked {
+            (blend(p.bad, p.raised, 30), blend(p.bad, p.outline, 80))
+        } else {
+            (p.raised, p.outline)
+        };
+        self.canvas.panel(detail, 12., fill, Some(edge));
         let dx = detail.x + 16.;
         let dw = detail.w - 32.;
         let replay_width = if showing_preparation { 0. } else { 115. };
-        let title_width = dw - replay_width - if showing_preparation { 52. } else { 0. };
+        let title_width = dw - replay_width - if risk_label.is_some() { 52. } else { 0. };
         let (en, ru) = step.display_name(demo);
         self.text(
             A::new(dx, detail.y + 10., title_width, 27.),
@@ -247,7 +263,7 @@ impl Draw<'_> {
             p.text,
             Left,
         );
-        if let Some(label) = step.kind.risky_label(demo) {
+        if let Some(label) = risk_label {
             self.risky_chip(
                 A::new(
                     detail.right() - 63. - replay_width,
@@ -521,18 +537,17 @@ impl Draw<'_> {
         let p = self.palette;
         let progress = view.state;
         let checked = progress.status(INSTALLER_CHECK);
+        let blocked = view.firmware_blocks_install();
         let user_unavailable = checked == Outcome::Failure
             && view.install_block == Some(InstallBlock::UserUnavailable);
         let (policy, color) = match checked {
-            Outcome::Success => (self.t("Off · allowed", "Выкл. · разрешено"), p.good),
+            _ if blocked => (self.t("On", "Включён"), p.bad),
+            Outcome::Success => (self.t("Off", "Выключен"), p.good),
             Outcome::Skipped => (self.t("Not required", "Не требовался"), p.muted),
-            Outcome::Failure if view.install_block == Some(InstallBlock::FirmwareDenied) => {
-                (self.t("On · blocked", "Вкл. · запрещено"), p.bad)
-            }
             Outcome::Failure if user_unavailable => {
                 (self.t("Not checked", "Не проверялся"), p.muted)
             }
-            Outcome::Failure => (self.t("Unconfirmed", "Не подтверждён"), p.bad),
+            Outcome::Failure => (self.t("Unconfirmed", "Не подтверждён"), p.warning),
             Outcome::Pending if progress.current() == Some(INSTALLER_CHECK) && view.installing => {
                 if view.stopping_install {
                     (self.t("Stopping", "Останавливаем"), p.warning)
@@ -554,7 +569,7 @@ impl Draw<'_> {
                 Outcome::Failure => self.t("Incomplete", "Не завершено"),
                 _ => self.t("Waiting", "Ожидание"),
             }
-        } else if checked.succeeded() {
+        } else if checked.succeeded() && !blocked {
             self.t("Skipped", "Пропущено")
         } else {
             self.t("Disabled", "Недоступно")
@@ -565,6 +580,11 @@ impl Draw<'_> {
                 self.t(
                     "Simulation. No changes to the head unit.",
                     "Симуляция. ГУ остаётся без изменений.",
+                )
+            } else if blocked {
+                self.t(
+                    "Firmware blocks APK installation via ADB.",
+                    "Прошивка запрещает установку APK через ADB.",
                 )
             } else if user_unavailable {
                 self.t(
@@ -608,14 +628,25 @@ impl Draw<'_> {
         .enumerate()
         {
             let row = A::new(area.x, area.y + 43. + index as f32 * 51., area.w, 42.);
-            self.canvas
-                .panel(row, 8., p.panel, Some(blend(p.bad, p.outline, 68)));
+            let (fill, edge, label_color) = if view.demo || (blocked && index == 0) {
+                let fill = if view.demo {
+                    p.panel
+                } else {
+                    blend(p.bad, p.panel, 16)
+                };
+                (fill, blend(p.bad, p.outline, 68), p.bad)
+            } else if index == 0 {
+                (p.panel, p.outline, p.text)
+            } else {
+                (p.panel, p.outline, p.muted)
+            };
+            self.canvas.panel(row, 8., fill, Some(edge));
             self.text(
                 A::new(row.x + 9., row.y, 22., row.h),
                 &(index + 1).to_string(),
                 12,
                 true,
-                p.bad,
+                label_color,
                 Center,
             );
             self.text(
@@ -623,7 +654,7 @@ impl Draw<'_> {
                 name,
                 12,
                 true,
-                p.bad,
+                label_color,
                 Left,
             );
             self.text(
@@ -1149,6 +1180,9 @@ impl Draw<'_> {
             Outcome::AlreadyPresent => (self.t("Already present", "Уже установлено"), p.good),
             Outcome::Skipped => (self.t("Skipped", "Пропущено"), p.muted),
             Outcome::Unavailable => (self.t("Unavailable", "Недоступно"), p.warning),
+            Outcome::Failure if !demo && step == StepKind::InstallerCheck => {
+                (self.t("Check failed", "Сбой проверки"), p.warning)
+            }
             Outcome::Failure => (self.t("Failed", "Сбой"), p.bad),
             Outcome::Denied => (self.t("Blocked", "Отклонено"), p.bad),
         }

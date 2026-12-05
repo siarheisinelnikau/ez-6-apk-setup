@@ -92,7 +92,7 @@ The shell password is stored as plain text in `%LOCALAPPDATA%\MazdaEZ6Installer\
 
 The demo uses sample data and simulates system changes.
 
-In the live workflow, **Prepare for installation** is the only step with a red risk marker. Its card shows **ADB install block**, **Android settings**, and **Install policy** together. If all APK versions already match, the whole step is skipped without reading the flag. The retry button repeats the permission check. Permission marks both system changes as skipped and opens the standard installation confirmation. A denied or unknown result leaves the system changes disabled and stops APK transfer. The command log records the start, finish, and result of the check.
+In the live workflow, **Prepare for installation** shows **ADB install block**, **Android settings**, and **Install policy** together. If all APK versions already match, the whole step is skipped without reading the flag. When the block is off, the flag status is green, both system changes are marked skipped, and the standard installation confirmation opens. A confirmed block tints the card red. A blocked or unconfirmed result stops APK transfer. The retry button repeats the check. The command log records the start, finish, and result.
 
 ```powershell
 .\EZ6APKSetup-vVERSION.exe --demo en graphite
