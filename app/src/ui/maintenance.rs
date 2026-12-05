@@ -1,7 +1,8 @@
 //! The maintenance dialog: the steps of the workflow and the current one.
 
 use super::*;
-use crate::maintenance::{DISCOVERY, INSTALL};
+use crate::maintenance::{DISCOVERY, INSTALL, INSTALLER_PREPARE};
+use crate::model::InstallBlock;
 
 /// How wide the column of step rows is; the detail panel takes the rest of the
 /// dialog.
@@ -105,7 +106,7 @@ impl Draw<'_> {
             let (status, tone) =
                 self.step_status(step.kind, progress.status(step_index), active, demo);
             let action = Action::ProgressInspect(step_index);
-            let risky = step.kind.is_risky();
+            let risky = step.kind.is_risky(demo);
             let mut fill = if self.pressed == Some(action) {
                 blend(tone, p.window, 52)
             } else if active {
@@ -129,29 +130,27 @@ impl Draw<'_> {
             let badge = A::new(row.x + 10., row.y + 11., 24., 24.);
             self.canvas.panel(badge, 6., blend(tone, fill, 52), None);
             self.text(badge, &(row_index + 1).to_string(), 12, true, tone, Center);
-            let text_width = if risky {
-                row.w - 53. - 46.
-            } else {
-                row.w - 53.
-            };
+            let text_width = row.w - 53.;
+            let status_width = text_width - if risky { 46. } else { 0. };
+            let (en, ru) = step.display_name(demo);
             self.text(
                 A::new(row.x + 44., row.y + 4., text_width, 19.),
-                self.t(step.name.0, step.name.1),
+                self.t(en, ru),
                 12,
                 selected,
                 p.text,
                 Left,
             );
             self.text(
-                A::new(row.x + 44., row.y + 24., text_width, 18.),
+                A::new(row.x + 44., row.y + 24., status_width, 18.),
                 status,
                 11,
                 false,
                 tone,
                 Left,
             );
-            if let Some(label) = step.kind.risky_label() {
-                self.risky_chip(A::new(row.right() - 48., row.y + 15., 42., 17.), 10, label);
+            if let Some(label) = step.kind.risky_label(demo) {
+                self.risky_chip(A::new(row.right() - 48., row.y + 23., 42., 17.), 10, label);
             }
             self.hit(action, row);
         }
@@ -233,25 +232,36 @@ impl Draw<'_> {
         let step = &STEPS[index];
         let selected_current = progress.current() == Some(index);
         let outcome = progress.status(index);
-        let risky = step.kind.is_risky();
+        let showing_preparation = step.kind.is_risky(demo);
         self.canvas.panel(detail, 12., p.raised, Some(p.outline));
         let dx = detail.x + 16.;
         let dw = detail.w - 32.;
-        let title_width = if risky { dw - 115. - 52. } else { dw - 115. };
+        let replay_width = if showing_preparation { 0. } else { 115. };
+        let title_width = dw - replay_width - if showing_preparation { 52. } else { 0. };
+        let (en, ru) = step.display_name(demo);
         self.text(
             A::new(dx, detail.y + 10., title_width, 27.),
-            self.t(step.name.0, step.name.1),
+            self.t(en, ru),
             15,
             true,
             p.text,
             Left,
         );
-        if let Some(label) = step.kind.risky_label() {
+        if let Some(label) = step.kind.risky_label(demo) {
             self.risky_chip(
-                A::new(detail.right() - 178., detail.y + 11., 46., 25.),
+                A::new(
+                    detail.right() - 63. - replay_width,
+                    detail.y + 11.,
+                    46.,
+                    25.,
+                ),
                 11,
                 label,
             );
+        }
+        if showing_preparation {
+            self.preparation_detail(A::new(dx, detail.y + 47., dw, 294.), view);
+            return;
         }
         self.choice(
             A::new(detail.right() - 126., detail.y + 11., 110., 25.),
@@ -505,26 +515,105 @@ impl Draw<'_> {
                 );
             }
         }
-        if !demo && step.kind == StepKind::InstallerCheck {
-            let first = A::new(notice.x + 11., notice.y + 82., 86., 21.);
-            let second = A::new(first.right() + 6., first.y, first.w, first.h);
-            self.risky_chip(first, 11, ("unlock1.txt", "unlock1.txt"));
-            self.risky_chip(second, 11, ("unlock2.txt", "unlock2.txt"));
+    }
+
+    fn preparation_detail(&mut self, area: A, view: ProgressView<'_>) {
+        let p = self.palette;
+        let progress = view.state;
+        let checked = progress.status(INSTALLER_CHECK);
+        let (policy, color) = match checked {
+            Outcome::Success => (self.t("Off · allowed", "Выкл. · разрешено"), p.good),
+            Outcome::Skipped => (self.t("Not required", "Не требовался"), p.muted),
+            Outcome::Failure if view.install_block == Some(InstallBlock::FirmwareDenied) => {
+                (self.t("On · blocked", "Вкл. · запрещено"), p.bad)
+            }
+            Outcome::Failure => (self.t("Unconfirmed", "Не подтверждён"), p.bad),
+            Outcome::Pending if progress.current() == Some(INSTALLER_CHECK) && view.installing => {
+                if view.stopping_install {
+                    (self.t("Stopping", "Останавливаем"), p.warning)
+                } else {
+                    (self.t("Checking", "Проверяем"), p.accent)
+                }
+            }
+            _ => (self.t("Not checked", "Не проверялся"), p.muted),
+        };
+        let (policy, color) = if view.demo {
+            (self.t("Simulated", "Демо"), p.muted)
+        } else {
+            (policy, color)
+        };
+        let script_status = if view.demo {
+            match progress.status(INSTALLER_PREPARE) {
+                Outcome::Skipped => self.t("Skipped", "Пропущен"),
+                Outcome::Success => self.t("Simulated", "Смоделирован"),
+                Outcome::Failure => self.t("Incomplete", "Не завершён"),
+                _ => self.t("Waiting", "Ожидает"),
+            }
+        } else if checked.succeeded() {
+            self.t("Skipped", "Пропущен")
+        } else {
+            self.t("Disabled", "Недоступен")
+        };
+        self.text(
+            A::new(area.x, area.y, area.w, 24.),
+            if view.demo {
+                self.t(
+                    "Simulation. No changes to the head unit.",
+                    "Симуляция. ГУ остаётся без изменений.",
+                )
+            } else {
+                self.t(
+                    "Initial policy check. Read-only.",
+                    "Первичная проверка допуска. Только чтение.",
+                )
+            },
+            12,
+            false,
+            p.muted,
+            Left,
+        );
+        for (index, (name, status, tone)) in [
+            (
+                self.t("ADB install flag", "Запрет APK через ADB"),
+                policy,
+                color,
+            ),
+            ("unlock1.txt", script_status, p.muted),
+            ("unlock2.txt", script_status, p.muted),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let row = A::new(area.x, area.y + 43. + index as f32 * 51., area.w, 42.);
+            self.canvas
+                .panel(row, 8., p.panel, Some(blend(p.bad, p.outline, 68)));
             self.text(
-                A::new(
-                    second.right() + 9.,
-                    second.y,
-                    notice.right() - second.right() - 20.,
-                    21.,
-                ),
-                self.t("Disabled", "Недоступны"),
-                11,
-                false,
-                p.muted,
+                A::new(row.x + 9., row.y, 22., row.h),
+                &(index + 1).to_string(),
+                12,
+                true,
+                p.bad,
+                Center,
+            );
+            self.text(
+                A::new(row.x + 41., row.y, row.w - 178., row.h),
+                name,
+                12,
+                true,
+                p.bad,
                 Left,
+            );
+            self.text(
+                A::new(row.right() - 132., row.y, 121., row.h),
+                status,
+                12,
+                false,
+                tone,
+                Right,
             );
         }
     }
+
     /// The row of buttons at the bottom of the dialog, and the step navigation
     /// under it. Which buttons exist depends on how the step on screen ended,
     /// so the whole decision is kept in one place.
@@ -542,6 +631,21 @@ impl Draw<'_> {
         } = view;
         let secondary = A::new(x, y + 490., 146., 42.);
         let primary = A::new(area.right() - 182., y + 490., 160., 42.);
+        if !demo
+            && inspected_step == Some(INSTALLER_CHECK)
+            && progress.current() != Some(INSTALLER_CHECK)
+        {
+            let (action, label) = if let Some(step) = progress.current() {
+                (
+                    Action::ProgressInspect(step),
+                    self.t("Current step", "К текущему этапу"),
+                )
+            } else {
+                (Action::DialogClose, self.t("Done", "Готово"))
+            };
+            self.choice(primary, action, label, true, 13);
+            return;
+        }
         if progress.current().is_none() {
             self.choice(
                 secondary,
@@ -703,7 +807,7 @@ impl Draw<'_> {
                         }
                         Some(StepKind::Install) => self.t("Install APKs", "Установить APK"),
                         _ if installing => self.t("Checking…", "Проверяем…"),
-                        _ => self.t("Check installer", "Проверить установщик"),
+                        _ => self.t("Check permission", "Проверить допуск"),
                     };
                     self.button(
                         primary,
@@ -800,9 +904,7 @@ impl Draw<'_> {
                         Some(USB_DEVICE | DISCOVERY) => {
                             self.t("Retry connection", "Повторить подключение")
                         }
-                        Some(INSTALLER_CHECK) => {
-                            self.t("Recheck installer", "Проверить установщик")
-                        }
+                        Some(INSTALLER_CHECK) => self.t("Recheck permission", "Повторить проверку"),
                         Some(RECONNECT) => self.t("Restore USB and check", "Проверить USB и API"),
                         Some(INVENTORY) => self.t("Recheck apps", "Перепроверить APK"),
                         _ => self.t("Retry", "Повторить"),
@@ -859,9 +961,10 @@ impl Draw<'_> {
                 color,
                 Left,
             );
+            let (en, ru) = step.display_name(demo);
             self.text(
                 A::new(42., CURRENT_CARD.y + 28., text_width, 25.),
-                self.t(step.name.0, step.name.1),
+                self.t(en, ru),
                 17,
                 true,
                 p.text,
@@ -930,6 +1033,7 @@ impl Draw<'_> {
             progress.previous(),
             self.t("Previous", "Предыдущий"),
             Left,
+            demo,
         );
         self.step_neighbor(
             A::new(
@@ -941,15 +1045,24 @@ impl Draw<'_> {
             progress.next(),
             self.t("Next", "Следующий"),
             Right,
+            demo,
         );
     }
 
-    fn step_neighbor(&mut self, area: A, step: Option<usize>, caption: &str, align: Align) {
+    fn step_neighbor(
+        &mut self,
+        area: A,
+        step: Option<usize>,
+        caption: &str,
+        align: Align,
+        demo: bool,
+    ) {
         let p = self.palette;
         if let Some(index) = step {
             let step = &STEPS[index];
             let action = Action::ProgressInspect(index);
-            let label = format!("{caption} · {}", self.t(step.name.0, step.name.1));
+            let (en, ru) = step.display_name(demo);
+            let label = format!("{caption} · {}", self.t(en, ru));
             let color = if self.hot == Some(action) {
                 p.accent
             } else {
@@ -970,7 +1083,7 @@ impl Draw<'_> {
         }
     }
 
-    /// Marks risky demo steps and names the disabled legacy scripts.
+    /// Marks steps involving system modification.
     fn risky_chip(&mut self, area: A, size: u8, label: (&'static str, &'static str)) {
         let p = self.palette;
         self.canvas

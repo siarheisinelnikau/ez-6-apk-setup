@@ -12,6 +12,16 @@ pub struct Step {
     pub failure: (&'static str, &'static str),
 }
 
+impl Step {
+    pub fn display_name(&self, demo: bool) -> (&'static str, &'static str) {
+        if !demo && self.kind == StepKind::InstallerCheck {
+            STEPS[INSTALLER_PREPARE].name
+        } else {
+            self.name
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StepKind {
     Vin,
@@ -45,16 +55,20 @@ impl StepKind {
         matches!(self, Self::InstallerCheck | Self::Install)
     }
 
-    pub fn is_risky(self) -> bool {
-        matches!(self, Self::InstallerPrepare | Self::InstallerRestart)
+    pub fn is_risky(self, demo: bool) -> bool {
+        self == if demo {
+            Self::InstallerPrepare
+        } else {
+            Self::InstallerCheck
+        }
     }
 
     /// The label the UI pins on a risky step: the chip on its row in the
     /// step list and the one on the detail panel. It lives next to
     /// `is_risky`, so the red row and the marker can never disagree about
     /// which step they mark.
-    pub fn risky_label(self) -> Option<(&'static str, &'static str)> {
-        self.is_risky().then_some(("risky", "риск"))
+    pub fn risky_label(self, demo: bool) -> Option<(&'static str, &'static str)> {
+        self.is_risky(demo).then_some(("risky", "риск"))
     }
 
     /// Explain the operations supported by the live ADB workflow.
@@ -115,7 +129,6 @@ pub const ADB_READY: usize = 4;
 pub const APK_READ: usize = 5;
 pub const INVENTORY: usize = 6;
 pub const INSTALLER_CHECK: usize = 7;
-#[cfg(test)]
 pub const INSTALLER_PREPARE: usize = 8;
 pub const RECONNECT: usize = 10;
 pub const ADMISSION: usize = 12;
@@ -195,7 +208,7 @@ pub const STEPS: [Step; 17] = [
     },
     Step {
         kind: StepKind::InstallerPrepare,
-        name: ("System setup", "Подготовка ГУ"),
+        name: ("Prepare for installation", "Подготовка к установке"),
         purpose: ("Simulate the legacy setup, which changed\nthe head unit system.", "Симулируем старую подготовку,\nкоторая меняла систему ГУ."),
         pending: ("Waiting for the preparation simulation.", "Ждём окончания симуляции."),
         success: ("The preparation simulation is complete.", "Подготовка в демо завершена."),
@@ -357,10 +370,7 @@ impl Progress {
         self.current().map(|i| STEPS[i].kind)
     }
 
-    /// The steps this run lists, in order: every step of the demo, and of a
-    /// live run the ones it can do. The firmware stages a live run never
-    /// performs are not shown as four rows that can only ever read
-    /// "Unavailable".
+    /// Hidden firmware operations are omitted from the live workflow.
     pub fn shown(self) -> Vec<usize> {
         (0..STEPS.len())
             .filter(|&step| self.outcomes[step] != Outcome::Unavailable)
@@ -380,7 +390,7 @@ impl Progress {
         let shown = self.shown();
         let done = shown
             .iter()
-            .filter(|&&step| self.outcomes[step].succeeded())
+            .filter(|&&step| self.status(step).succeeded())
             .count();
         done as f32 / shown.len().max(1) as f32
     }
@@ -389,7 +399,7 @@ impl Progress {
     pub fn shown_completed(self) -> usize {
         self.shown()
             .into_iter()
-            .filter(|&step| self.outcomes[step].succeeded())
+            .filter(|&step| self.status(step).succeeded())
             .count()
     }
 
@@ -599,39 +609,42 @@ mod tests {
     }
 
     #[test]
-    fn only_legacy_preparation_and_restart_are_marked_risky() {
-        let risky: Vec<StepKind> = STEPS
-            .iter()
-            .map(|step| step.kind)
-            .filter(|&kind| kind.is_risky())
-            .collect();
-        assert_eq!(
-            risky,
-            vec![StepKind::InstallerPrepare, StepKind::InstallerRestart]
-        );
+    fn only_installation_preparation_is_marked_risky_in_each_mode() {
+        for (demo, expected) in [
+            (true, StepKind::InstallerPrepare),
+            (false, StepKind::InstallerCheck),
+        ] {
+            let risky: Vec<StepKind> = STEPS
+                .iter()
+                .map(|step| step.kind)
+                .filter(|&kind| kind.is_risky(demo))
+                .collect();
+            assert_eq!(risky, vec![expected]);
+        }
     }
 
     /// Only the risky steps carry the marker, and the marker is written in
     /// both languages: an empty or untranslated chip would name nothing.
     #[test]
     fn only_risky_steps_carry_a_risky_label() {
-        for step in &STEPS {
-            match step.kind.risky_label() {
-                Some((english, russian)) => {
-                    assert!(step.kind.is_risky());
-                    assert!(!english.trim().is_empty(), "{english:?}");
-                    assert!(!russian.trim().is_empty(), "{russian:?}");
-                    assert_ne!(english, russian);
+        for demo in [true, false] {
+            for step in &STEPS {
+                match step.kind.risky_label(demo) {
+                    Some((english, russian)) => {
+                        assert!(step.kind.is_risky(demo));
+                        assert!(!english.trim().is_empty(), "{english:?}");
+                        assert!(!russian.trim().is_empty(), "{russian:?}");
+                        assert_ne!(english, russian);
+                    }
+                    None => assert!(!step.kind.is_risky(demo)),
                 }
-                None => assert!(!step.kind.is_risky()),
             }
         }
     }
 
     /// A failed prepare repeats the check that gates it; a failed restart
     /// repeats the cable, because the restart is what sends USB back to
-    /// Host. The risky pair retries like every other step — the red is a
-    /// warning, not a different rule.
+    /// Host.
     #[test]
     fn a_risky_stage_that_failed_repeats_what_it_depends_on() {
         let restart = STEPS
@@ -660,7 +673,7 @@ mod tests {
     }
 
     #[test]
-    fn a_live_run_offers_install_without_legacy_preparation() {
+    fn a_live_run_lists_preparation_as_an_informational_risk() {
         let restart = STEPS
             .iter()
             .position(|step| step.kind == StepKind::InstallerRestart)
@@ -669,7 +682,17 @@ mod tests {
         let live = Progress::live();
         let shown = live.shown();
         assert!(shown.contains(&INSTALL));
-        assert!(!shown.iter().any(|&step| STEPS[step].kind.is_risky()));
+        assert_eq!(
+            shown
+                .into_iter()
+                .filter(|&step| STEPS[step].kind.is_risky(false))
+                .collect::<Vec<_>>(),
+            vec![INSTALLER_CHECK]
+        );
+        assert_eq!(
+            STEPS[INSTALLER_CHECK].display_name(false),
+            STEPS[INSTALLER_PREPARE].name
+        );
         assert_eq!(live.status(INSTALLER_PREPARE), Outcome::Unavailable);
         assert_eq!(live.status(restart), Outcome::Unavailable);
 
@@ -794,6 +817,7 @@ mod tests {
         assert_eq!(progress.current(), Some(SUMMARY));
         assert_eq!(progress.shown().len(), STEPS.len() - 6);
         assert_eq!(progress.number(SUMMARY), STEPS.len() - 6);
+        assert_eq!(progress.status(INSTALLER_CHECK), Outcome::Skipped);
         assert_eq!(progress.status(RECONNECT), Outcome::Unavailable);
         assert_eq!(progress.status(TRANSFER), Outcome::Unavailable);
     }
@@ -807,6 +831,8 @@ mod tests {
         let progress = walk_live_to(INSTALL);
         assert_eq!(progress.previous(), Some(INSTALLER_CHECK));
         assert_eq!(progress.number(INSTALL), INSTALLER_CHECK + 2);
+        assert_eq!(progress.status(INSTALLER_CHECK), Outcome::Success);
+        assert_eq!(progress.status(INSTALLER_PREPARE), Outcome::Unavailable);
         // The demo lists every step, so its neighbours are adjacent.
         let demo = Progress::default();
         assert_eq!(demo.previous(), None);
@@ -875,10 +901,7 @@ mod tests {
         assert!(progress.mark(Outcome::Success));
         assert!(progress.advance());
         assert_eq!(progress.current(), None);
-        // The six demo-only stages were stepped over as not needed, so the
-        // run finishes with every stage accounted for.
         assert_eq!(progress.shown_completed(), progress.shown().len());
-        // The six demo-only stages a live run never performs are not listed.
         assert_eq!(progress.shown().len(), STEPS.len() - 6);
         assert_eq!(progress.fraction(), 1.);
     }

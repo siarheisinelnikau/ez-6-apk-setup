@@ -92,7 +92,7 @@ impl App {
             #[cfg(debug_assertions)]
             Action::ProgressMode => ("> Switch test mode", "> Переключить режим проверки"),
             Action::ProgressInspect(step) if step < STEPS.len() => {
-                let (en, ru) = STEPS[step].name;
+                let (en, ru) = STEPS[step].display_name(!self.maintenance.mode.is_live());
                 let title = if self.settings.language == Language::English {
                     en
                 } else {

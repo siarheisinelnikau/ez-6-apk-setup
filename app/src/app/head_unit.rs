@@ -404,19 +404,10 @@ impl App {
         {
             return;
         }
-        let (en, ru) = match step {
-            INSTALLER_CHECK => (
-                "Install stage: checking the installer…",
-                "Этап установки: проверяем установщик…",
-            ),
-            INSTALL => (
-                "Install stage: installing the selected APKs…",
-                "Этап установки: устанавливаем выбранные APK…",
-            ),
-            _ => ("Install stage…", "Этап установки…"),
-        };
+        if !matches!(step, INSTALLER_CHECK | INSTALL) {
+            return;
+        }
         self.maintenance.install_block = None;
-        self.log_text(en, ru);
         let (Some(adb), Some(serial)) = (self.adb.clone(), self.maintenance.target_serial.clone())
         else {
             self.maintenance.steps_mut().rediscover_on_retry();
@@ -483,9 +474,18 @@ impl App {
         let cancelled = Arc::clone(&pending.cancelled);
         self.maintenance.install = Some(pending);
         if step == INSTALL {
+            self.log_text(
+                "Install stage: installing the selected APKs…",
+                "Этап установки: устанавливаем выбранные APK…",
+            );
             // The approved batch may change the head unit as soon as the worker
             // starts. Expose versions again only after a new inventory.
             self.maintenance.package_report = None;
+        } else {
+            self.log_text(
+                "> Risk check entered (read-only).",
+                "> Вход в проверку зоны риска (только чтение).",
+            );
         }
         self.mark_dirty();
         // The result is always reported, a panic included: the running adb
@@ -546,6 +546,32 @@ impl App {
         if step != active_step {
             return;
         }
+        let result = if step == INSTALLER_CHECK && cancelled {
+            Ok(InstallStageOutcome::Cancelled)
+        } else {
+            result
+        };
+        if step == INSTALLER_CHECK {
+            let (en, ru) = match &result {
+                Ok(InstallStageOutcome::Complete) => (
+                    "< Risk check exited: ADB allowed. System preparation skipped.",
+                    "< Выход из проверки зоны риска. Допуск есть, подготовка пропущена.",
+                ),
+                Ok(InstallStageOutcome::Cancelled) => (
+                    "< Risk check exited: cancelled. No system changes.",
+                    "< Выход из проверки зоны риска. Отменено, изменений системы нет.",
+                ),
+                Err(HeadUnitError::InstallBlocked(InstallBlock::FirmwareDenied)) => (
+                    "< Risk check exited: firmware denied ADB. No system changes.",
+                    "< Выход из проверки зоны риска. Прошивка запретила установку. Система не менялась.",
+                ),
+                Err(_) => (
+                    "< Risk check exited: access unconfirmed. No system changes.",
+                    "< Выход из проверки зоны риска. Допуск не подтверждён. Система не менялась.",
+                ),
+            };
+            self.log_text(en, ru);
+        }
         if let Err(error) = &result {
             self.log(format!("Install stage failed: {error}"));
         }
@@ -590,8 +616,6 @@ impl App {
                 "The installed versions still need independent verification.",
                 "Версии на ГУ ещё нужно сверить отдельно.",
             );
-        } else if outcome != Outcome::Failure {
-            self.log_text("Install stage finished.", "Этап установки завершён.");
         }
         self.maintenance.steps_mut().advance();
         self.reset_dialog_hits();

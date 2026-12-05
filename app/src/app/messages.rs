@@ -88,8 +88,14 @@ impl App {
                 self.mark_dirty();
                 true
             }
-            // The timed diagnostic isolates lifecycle paints from external pointer motion.
-            WM_MOUSEMOVE | WM_MOUSELEAVE if self.diagnostic.is_some() => true,
+            // The timed diagnostic drives its own controls. User input would
+            // introduce unrelated animations into the idle samples.
+            WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEWHEEL
+            | WM_KEYDOWN | WM_CHAR
+                if self.diagnostic.is_some() =>
+            {
+                true
+            }
             WM_MOUSEMOVE => {
                 let (x, y) = self.logical(l);
                 self.move_pointer_drag(x, y);

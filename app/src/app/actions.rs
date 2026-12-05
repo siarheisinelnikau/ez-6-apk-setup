@@ -301,7 +301,7 @@ impl App {
                         self.maintenance.install_transport = None;
                         self.maintenance.package_report = None;
                     }
-                    let (en, ru) = STEPS[step].name;
+                    let (en, ru) = STEPS[step].display_name(!self.maintenance.mode.is_live());
                     let message = if self.settings.language == Language::English {
                         format!("Retry from {en}")
                     } else {

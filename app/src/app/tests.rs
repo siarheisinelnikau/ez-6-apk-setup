@@ -10,7 +10,7 @@ use super::{
     head_unit::{install_stage, InstallFile},
     screenshots::example_apk,
 };
-use crate::maintenance::VIN;
+use crate::maintenance::{INSTALLER_PREPARE, VIN};
 use crate::model::{HeadUnitError, InstallStageOutcome};
 
 fn with_saved_vin() -> App {
@@ -471,7 +471,7 @@ fn install_action_is_only_reachable_with_the_consent_details_visible() -> Result
     app.render_surface(ui::WIDTH, ui::HEIGHT, Some(1.));
     assert!(app.hits.iter().any(|hit| hit.action == Action::InstallApks));
 
-    app.perform(Action::ProgressInspect(INVENTORY));
+    app.perform(Action::ProgressInspect(INSTALLER_CHECK));
     // A hit from the old frame can arrive before the next paint.
     app.perform(Action::InstallApks);
     assert_eq!(app.maintenance.steps().outcome(), Outcome::Pending);
@@ -479,6 +479,9 @@ fn install_action_is_only_reachable_with_the_consent_details_visible() -> Result
 
     app.render_surface(ui::WIDTH, ui::HEIGHT, Some(1.));
     assert!(!app.hits.iter().any(|hit| hit.action == Action::InstallApks));
+    for y in [241., 292., 343.] {
+        assert!(app.at(470., y).is_none());
+    }
     assert!(app
         .hits
         .iter()
@@ -613,6 +616,23 @@ fn live_install_waits_for_confirmation_then_streams_and_verifies() -> Result<()>
     assert!(!head.calls().contains(" install "), "{}", head.calls());
     assert!(app.maintenance.install.is_none());
 
+    assert_eq!(
+        app.maintenance.steps().status(INSTALLER_CHECK),
+        Outcome::Success
+    );
+    assert!(app
+        .logs
+        .iter()
+        .any(|row| row.contains("Risk check entered")));
+    assert!(app
+        .logs
+        .iter()
+        .any(|row| row.contains("Risk check exited: ADB allowed")));
+    app.perform(Action::ProgressInspect(INSTALLER_CHECK));
+    app.perform(Action::InstallApks);
+    assert!(app.maintenance.install.is_none());
+    assert!(!head.calls().contains(" install "), "{}", head.calls());
+    app.perform(Action::ProgressInspect(INSTALL));
     app.perform(Action::InstallApks);
     wait_for_step(&mut app, APP_CHECK, Outcome::Success)?;
     app.perform(Action::ProgressNext);
@@ -662,12 +682,55 @@ fn denied_unknown_and_wrong_user_stop_before_install() -> Result<()> {
         wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
         app.perform(Action::ProgressNext);
         wait_for_step(&mut app, INSTALLER_CHECK, Outcome::Failure)?;
+        assert_eq!(
+            app.maintenance.steps().status(INSTALLER_PREPARE),
+            Outcome::Unavailable
+        );
+        assert_eq!(
+            app.logs
+                .iter()
+                .filter(|row| row.contains("Risk check entered"))
+                .count(),
+            1
+        );
+        let exit = if policy == "true" {
+            "Risk check exited: firmware denied ADB"
+        } else {
+            "Risk check exited: access unconfirmed"
+        };
+        assert_eq!(app.logs.iter().filter(|row| row.contains(exit)).count(), 1);
+        let calls = head.calls();
+        app.perform(Action::ProgressInspect(INSTALLER_CHECK));
+        app.perform(Action::CheckProgressAdb);
+        assert_eq!(head.calls(), calls);
+        assert!(app.maintenance.install.is_none());
         assert!(!app.maintenance.steps_mut().advance());
         assert!(!head.calls().contains(" install "), "{}", head.calls());
         assert!(!head.calls().contains("password"), "{}", head.calls());
         assert!(head.read("installed/com.example.sample.apk").is_empty());
     }
     Ok(())
+}
+
+#[test]
+fn cancelling_the_read_only_policy_check_ignores_a_late_allow() {
+    let mut app = with_saved_vin();
+    advance_live(&mut app, INSTALLER_CHECK);
+    let request = PackageRequest::new(1, INSTALLER_CHECK);
+    request.cancelled.store(true, Ordering::Release);
+    app.maintenance.install = Some(request);
+    app.finish_install_stage(1, INSTALLER_CHECK, Ok(InstallStageOutcome::Complete));
+    assert!(app.maintenance.install.is_none());
+    assert_eq!(app.maintenance.steps().current(), Some(INSTALLER_CHECK));
+    assert_eq!(app.maintenance.steps().outcome(), Outcome::Pending);
+    assert_eq!(
+        app.maintenance.steps().status(INSTALLER_PREPARE),
+        Outcome::Unavailable
+    );
+    assert!(app
+        .logs
+        .iter()
+        .any(|row| row.contains("Risk check exited: cancelled")));
 }
 
 #[test]
