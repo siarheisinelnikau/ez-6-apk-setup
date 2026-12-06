@@ -41,7 +41,7 @@ EZ‑6 APK Setup устанавливает и обновляет отдельн
 - [Voyah Radio](https://github.com/siarheisinelnikau/voyah-radio/releases/latest) — интернет-радио. Для Mazda EZ‑6 выбирайте `MazdaEZ6Radio-*.apk`.
 - [Voyah Music](https://github.com/siarheisinelnikau/voyah-music/releases/latest) — музыкальный плеер. Для Mazda EZ‑6 выбирайте `MazdaEZ6Music-*.apk`.
 
-**Яндекс Навигатор** (`ru.yandex.yandexnavi`) — версия с [Маркета (RuStore)](https://apps.rustore.ru/app/ru.yandex.yandexnavi); именно она проверена на нашем ГУ.
+**Яндекс Навигатор** (`ru.yandex.yandexnavi`) — версия [31.7.1 (код 739745010) с APKMirror](https://www.apkmirror.com/apk/direct-cursus-computer-systems-trading-llc/yandex-navigator/yandex-navigator-31-7-1-release/); именно она проверена на нашем ГУ.
 
 ## Как это работает и установка руками
 

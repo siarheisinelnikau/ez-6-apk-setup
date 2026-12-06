@@ -41,7 +41,7 @@ Run the standalone EXE. It includes `adb.exe`, `AdbWinApi.dll`, and `AdbWinUsbAp
 - [Voyah Radio](https://github.com/siarheisinelnikau/voyah-radio/releases/latest) — internet radio. For Mazda EZ‑6, choose `MazdaEZ6Radio-*.apk`.
 - [Voyah Music](https://github.com/siarheisinelnikau/voyah-music/releases/latest) — music player. For Mazda EZ‑6, choose `MazdaEZ6Music-*.apk`.
 
-**Yandex Navigator** (`ru.yandex.yandexnavi`) — the version from [RuStore](https://apps.rustore.ru/app/ru.yandex.yandexnavi); this is the one verified on our HU.
+**Yandex Navigator** (`ru.yandex.yandexnavi`) — [version 31.7.1 (code 739745010) from APKMirror](https://www.apkmirror.com/apk/direct-cursus-computer-systems-trading-llc/yandex-navigator/yandex-navigator-31-7-1-release/); this is the one verified on our HU.
 
 ## How it works and installing by hand
 
