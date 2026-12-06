@@ -609,6 +609,15 @@ refused. Restart the head unit and repeat.",
         let secondary = A::new(x, y + 490., 146., 42.);
         let primary = A::new(area.right() - 182., y + 490., 160., 42.);
         if !demo && inspected_step == Some(PREPARATION) && progress.current() != Some(PREPARATION) {
+            if view.preparation.policy == Policy::Allowed {
+                self.choice(
+                    secondary,
+                    Action::RestartZygote,
+                    self.t("Restart zygote", "Перезапустить zygote"),
+                    false,
+                    13,
+                );
+            }
             let (action, label) = if let Some(step) = progress.current() {
                 (
                     Action::ProgressInspect(step),
@@ -636,13 +645,26 @@ refused. Restart the head unit and repeat.",
                 13,
             );
         } else if progress.outcome().succeeded() {
-            self.choice(
-                secondary,
-                Action::DialogClose,
-                self.t("Cancel", "Отмена"),
-                false,
-                13,
-            );
+            if !demo
+                && progress.kind() == Some(StepKind::Preparation)
+                && view.preparation.policy == Policy::Allowed
+            {
+                self.choice(
+                    secondary,
+                    Action::RestartZygote,
+                    self.t("Restart zygote", "Перезапустить zygote"),
+                    false,
+                    13,
+                );
+            } else {
+                self.choice(
+                    secondary,
+                    Action::DialogClose,
+                    self.t("Cancel", "Отмена"),
+                    false,
+                    13,
+                );
+            }
             let label = if progress.next().is_none() {
                 self.t("Finish", "Завершить")
             } else {

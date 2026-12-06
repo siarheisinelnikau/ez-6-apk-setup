@@ -424,12 +424,28 @@ impl App {
     /// step keeps the outcome of its check while the pass runs, so a failure
     /// here is reported by the head unit and not by the workflow.
     pub(super) fn start_preparation(&mut self) {
+        self.start_preparation_with(false);
+    }
+
+    /// A restart-only retry from a clean policy: no planting, no property
+    /// write, only the framework restart.
+    pub(super) fn start_restart_only(&mut self) {
+        self.start_preparation_with(true);
+    }
+
+    fn start_preparation_with(&mut self, force_restart_only: bool) {
         if !self.stage_slot_is_free() {
             return;
         }
-        if self.maintenance.steps().current() != Some(PREPARATION)
-            || !self.maintenance.preparation.awaiting_confirmation()
-        {
+        if self.maintenance.steps().current() != Some(PREPARATION) {
+            return;
+        }
+        let policy = self.maintenance.preparation.policy;
+        if force_restart_only {
+            if !matches!(policy, Policy::Allowed | Policy::RestartRefused) {
+                return;
+            }
+        } else if !self.maintenance.preparation.awaiting_confirmation() {
             return;
         }
         let (Some(adb), Some(serial)) = (self.adb.clone(), self.maintenance.target_serial.clone())
@@ -446,17 +462,24 @@ impl App {
             return;
         };
         let approved_transport = self.maintenance.install_transport;
-        let cleanup_only = self.maintenance.preparation.policy == Policy::Residue;
-        let restart_only = self.maintenance.preparation.policy == Policy::RestartRefused;
+        let cleanup_only = policy == Policy::Residue;
+        let restart_only = force_restart_only || policy == Policy::RestartRefused;
         self.next_install_request = self.next_install_request.wrapping_add(1);
         let request = self.next_install_request;
         let mut pending = PackageRequest::new(request, PREPARATION);
         pending.confirmed = true;
         self.maintenance.install = Some(pending);
-        self.log_text(
-            "> Preparation entered: the firmware setting and the install policy.",
-            "> Вход в подготовку: настройка прошивки и политика установки.",
-        );
+        if restart_only {
+            self.log_text(
+                "> Restart-only retry entered: the policy is clean, only the framework restart is sent.",
+                "> Вход в повторный перезапуск: политика чистая, отправляется только перезапуск framework.",
+            );
+        } else {
+            self.log_text(
+                "> Preparation entered: the firmware setting and the install policy.",
+                "> Вход в подготовку: настройка прошивки и политика установки.",
+            );
+        }
         self.mark_dirty();
         self.sender.spawn(
             move |sender| {

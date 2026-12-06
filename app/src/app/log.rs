@@ -100,6 +100,7 @@ impl App {
             Action::EnterVin => ("> Open VIN entry", "> Перейти к вводу VIN"),
             Action::OpenApkList => ("> Open APK list", "> Перейти к списку APK"),
             Action::ReplayScene => ("> Replay step animation", "> Повторить анимацию этапа"),
+            Action::RestartZygote => ("> Restart zygote", "> Перезапустить zygote"),
             Action::CancelProgressCheck => ("> Cancel check", "> Отменить проверку"),
             Action::CodeLength(_) => ("> Change code length", "> Изменить длину кода"),
             _ => return,

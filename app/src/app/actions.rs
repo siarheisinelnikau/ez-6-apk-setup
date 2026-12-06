@@ -285,6 +285,12 @@ impl App {
                 }
                 false
             }
+            Action::RestartZygote => {
+                if self.inspected_step.is_none_or(|step| step == PREPARATION) {
+                    self.start_restart_only();
+                }
+                false
+            }
             Action::CancelProgressCheck => {
                 self.cancel_adb_check();
                 self.cancel_package_check();

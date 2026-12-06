@@ -139,6 +139,8 @@ pub enum Action {
     InstallApks,
     /// Confirms the whole preparation: both of its operations, one screen.
     PrepareHeadUnit,
+    /// Sends only the framework restart after a clean preparation.
+    RestartZygote,
     CancelProgressCheck,
     CodeLength(CodeLength),
     ScrollApps(i32),
