@@ -30,18 +30,26 @@ plant)
   # The setting zygote reads. One plant, one payload.
   settings put global "$SETTINGS" '@PAYLOAD@'
 
-  # Zygote reads the setting when it starts a process, so start one. A head
-  # unit with nothing to launch answers an error here, which is not a failure.
-  monkey -p com.android.settings -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1
-  sleep 2
+  # The commands for the raised shell: `id` first so the log shows uid=1000,
+  # the property read back in the same session, and `exit` so the connection
+  # closes instead of holding the call.
+  ASK=$(printf 'id\nsetprop %s %s\ngetprop %s\nexit\n' "$PROPERTY" "$OFF" "$PROPERTY")
 
-  # Through the raised shell: the property an ordinary shell may not write,
-  # then the same property read back. Both attempts carry `-w 10`, so a
-  # listener that never answers holds this call for ten seconds at most
-  # instead of forever, and the read-back reports it as the preparation that
-  # did not go through.
-  printf 'id\nsetprop %s %s\ngetprop %s\nexit\n' "$PROPERTY" "$OFF" "$PROPERTY" \
-    | toybox nc -w 10 127.0.0.1 "$PORT" || toybox nc -w 10 127.0.0.1 "$PORT"
+  # `-w 10`: a listener that never answers holds the call for ten seconds at
+  # most instead of forever, and the read-back reports it as the preparation
+  # that did not go through.
+  ask() { printf '%s\n' "$ASK" | toybox nc -w 10 127.0.0.1 "$PORT"; }
+
+  # Zygote reads the setting when it starts a process. MazdaUnlock starts none
+  # and works on the car, so the listener is asked for first: launching the
+  # settings activity is visible on the head unit screen, and it is spent only
+  # when the first connection finds nobody listening. A head unit with nothing
+  # to launch answers an error here, which is not a failure either.
+  ask || {
+    monkey -p com.android.settings -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1
+    sleep 2
+    ask
+  }
   sleep 1
 
   # The setting is settled inside the call that armed it, so a pass that is
