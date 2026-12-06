@@ -1,103 +1,96 @@
 #!/system/bin/sh
-# The preparation the "Prepare for installation" card confirms.
+# Подготовка, которую подтверждает карточка «Подготовка к установке».
 #
-# One file, two calls, and the order between them is the whole design:
+#   sh ez6-prepare.sh plant    взвести настройку, записать политику, доложить
+#   sh ez6-prepare.sh clean    убрать настройку и доложить
 #
-#   sh ez6-prepare.sh plant    arm the firmware setting, write the policy, report
-#   sh ez6-prepare.sh clean    remove the setting again and report
-#
-# The cleanup is its own call so that the program can run it whatever happened
-# to the first one: a payload left armed in the setting is replayed by zygote
-# at every start of the head unit, which is how one once came up with a black
-# screen and no ADB. Every line is idempotent, so a rerun is safe whatever
-# happened on the run before it.
-#
-# Written by EZ-6 APK Setup. @SETTING@, @PROPERTY@, @OFF@, @PORT@ and
-# @PAYLOAD@ are substituted by the program before the file is pushed. The file
-# itself is a delivery vehicle: every pass pushes it again, and the verdict is
-# read back by the program's own commands, never taken from this script.
+# @SETTING@, @PROPERTY@, @OFF@, @PORT@ и @PAYLOAD@ подставляет программа.
+# Вердикт она берёт своим чтением, а не выводом этого файла.
+
+# Настройка, значение которой zygote читает как список аргументов.
 SETTINGS=@SETTING@
+# Свойство, которое служба установки читает при своём старте.
 PROPERTY=@PROPERTY@
+# Значение свойства, отключающее проверку установщика.
 OFF=@OFF@
-# Where the raised system shell listens. The property belongs to the system
-# context and an ADB shell (uid 2000, u:r:shell:s0) is refused a write to it,
-# so the payload makes zygote start a shell as uid 1000 that listens here, and
-# connecting to it is the transport for the commands below. A literal address
-# instead of `localhost`: resolving a name needs a hosts file or DNS, which the
-# head unit's shell may not have. The port is arbitrary and unused, and both
-# halves of the pass are given the same constant.
+# Порт и адрес поднятой оболочки: оболочка ADB не может писать это свойство,
+# поэтому zygote запускает оболочку от uid 1000, и она слушает здесь.
 PORT=@PORT@
 
+# Выбор команды по аргументу.
 case "$1" in
+
+# Вызов Pass::plant: посадить настройку, записать свойство, убрать настройку.
 plant)
-  # A pass that was cut short may have left the setting armed. Clear it first,
-  # so a rerun starts from the state zygote would replay anyway.
+  # Снять настройку, оставшуюся от предыдущего прогона. Ошибка на чистом ГУ
+  # уходит в никуда, чтобы не портить ответ.
   settings delete global "$SETTINGS" 2>/dev/null
 
-  # The setting zygote reads. One plant, one payload.
+  # Записать payload. Одинарные кавычки: внутри ( ; -> и переносы строк.
   settings put global "$SETTINGS" '@PAYLOAD@'
 
-  # What the raised shell is asked to do: `id` first so the log shows
-  # uid=1000(system) — that shell is the whole reason for the pass; the
-  # property written and read back in the same session; `exit` so the
-  # connection closes instead of holding the call open.
+  # Команды для поднятой оболочки: id — проверить, что она действительно
+  # uid=1000; setprop — записать свойство; getprop — прочитать его обратно;
+  # exit — закрыть соединение.
   ASK=$(printf 'id\nsetprop %s %s\ngetprop %s\nexit\n' "$PROPERTY" "$OFF" "$PROPERTY")
 
-  # `toybox` is the multi-call binary the head unit ships and `nc` is its
-  # netcat: the same applet the firmware's own tool uses, so nothing extra has
-  # to be on the car. In the payload it listens (`-L … -l`); here it connects.
-  # `-w 10` bounds the call: a listener that never answers holds it for ten
-  # seconds at most instead of forever — MazdaUnlock's second script had no
-  # timeout and could hang the whole preparation — and the read-back reports
-  # it as the preparation that did not go through.
+  # Подключиться к слушателю и отправить эти команды. -w 10 ограничивает
+  # ожидание десятью секундами вместо бесконечности.
   ask() { printf '%s\n' "$ASK" | toybox nc -w 10 127.0.0.1 "$PORT"; }
 
-  # Zygote reads the setting when it starts a process. MazdaUnlock starts none
-  # and works on the car, so the listener is asked for first: launching the
-  # settings activity is visible on the head unit screen, and it is spent only
-  # when the first connection finds nobody listening. A head unit with nothing
-  # to launch answers an error here, which is not a failure either.
+  # Спросить слушателя. Если слушателя нет, запустить процесс — zygote читает
+  # настройку при запуске — и попробовать ещё раз. Экран настроек виден на ГУ,
+  # поэтому запуск только когда первая попытка никого не застала.
   ask || {
     monkey -p com.android.settings -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1
     sleep 2
     ask
   }
+  # Дать свойству устаканиться перед чтением.
   sleep 1
 
-  # The setting is settled inside the call that armed it, so a pass that is
-  # cut short before the cleanup call still leaves nothing behind: the write
-  # and its undo are one command apart by the sleeps above and nothing else.
+  # Убрать настройку в том же вызове, который её посадил: прерванный plant не
+  # оставляет зачистку долженой следующему вызову.
   settings delete global "$SETTINGS"
+  # Проверить по самой настройке; null значит, что ключа нет.
   if [ "$(settings get global "$SETTINGS")" != "null" ]; then
+    # Удалить ещё раз и дать удалению примениться.
     settings delete global "$SETTINGS"
     sleep 1
   fi
 
-  # A plant that did not switch the property names itself: "failed" is what
-  # the reader of this answer scans for.
+  # Если свойство не переключилось — назвать причину в журнале.
   if [ "$(getprop $PROPERTY)" != "$OFF" ]; then
     echo "note=the system shell on port $PORT failed to switch $PROPERTY to $OFF"
   fi
+  # Если настройка всё ещё взведена — назвать и это.
   if [ "$(settings get global "$SETTINGS")" != "null" ]; then
     echo "note=the setting $SETTINGS is still armed after the plant"
   fi
+  # Ответ для сверки: программа перечитает оба значения своими командами.
   echo "prop=$(getprop $PROPERTY)"
   echo "setting=$(settings get global "$SETTINGS")"
   ;;
+
+# Вызов Pass::clean: та же зачистка, но её программа делает на любом выходе из
+# прохода — ошибка, ранний возврат, panic, отмена.
 clean)
-  # The same settlement, run again: this is the call the program makes on
-  # every way out of the pass, including one where the plant never reached
-  # its own cleanup. Deleting a setting that is already gone costs nothing.
+  # Убрать настройку. Повторное удаление уже удалённой стоит ничего.
   settings delete global "$SETTINGS"
+  # Проверить по состоянию, а не по факту команды.
   if [ "$(settings get global "$SETTINGS")" != "null" ]; then
     settings delete global "$SETTINGS"
     sleep 1
   fi
+  # Остаток, выживший и здесь, назвать.
   if [ "$(settings get global "$SETTINGS")" != "null" ]; then
     echo "note=the setting $SETTINGS is still armed after the cleanup"
   fi
+  # Свойство пишет часть 1, поэтому здесь только настройка.
   echo "setting=$(settings get global "$SETTINGS")"
   ;;
+
+# Другого аргумента программа не зовёт: сказать об этом, а не молчать.
 *)
   echo "note=expected plant or clean, got $1"
   exit 2
