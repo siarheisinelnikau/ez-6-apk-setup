@@ -315,6 +315,15 @@ impl Progress {
         self.index = PREPARATION;
     }
 
+    /// A framework restart can drop USB and change the ADB transport. The
+    /// recovery step has to be walked again even if an earlier check had
+    /// marked it successful.
+    pub fn await_reconnect(&mut self) {
+        self.outcomes[RECONNECT] = Outcome::Pending;
+        self.index = RECONNECT;
+        self.redetect_target = false;
+    }
+
     pub fn retry(&mut self) -> bool {
         let Some(start) = self.retry_start() else {
             return false;

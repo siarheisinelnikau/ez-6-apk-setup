@@ -491,7 +491,7 @@ impl App {
                     .install_transport(&serial, &mut log)
                     .map_err(|error| HeadUnitError::Target(format!("{error:#}")))
                     .and_then(|transport| {
-                        if approved_transport != Some(transport) {
+                        if approved_transport.is_some_and(|approved| approved != transport) {
                             return Err(HeadUnitError::Target(
                                 "The approved USB connection changed. Recheck the head unit".into(),
                             ));
@@ -689,6 +689,12 @@ impl App {
         if changed {
             self.maintenance.steps_mut().advance();
         }
+        if matches!(&result, Ok(Unlock::Unlocked | Unlock::Restarted)) {
+            // The restart is what drops USB and changes the ADB transport.
+            // The recovery is owed again even if a previous check passed.
+            self.maintenance.install_transport = None;
+            self.maintenance.steps_mut().await_reconnect();
+        }
         self.reset_dialog_hits();
         self.start_motion(Motion::Step { from });
         self.request_progress_check();
@@ -799,7 +805,7 @@ impl App {
                     .install_transport(&serial, &mut log)
                     .map_err(|error| HeadUnitError::Target(format!("{error:#}")))
                     .and_then(|transport| {
-                        if approved_transport != Some(transport) {
+                        if approved_transport.is_some_and(|approved| approved != transport) {
                             return Err(HeadUnitError::Target(
                                 "The approved USB connection changed. Recheck the head unit".into(),
                             ));
@@ -1077,7 +1083,10 @@ impl App {
                 let target = adb.install_transport(&serial, &mut log);
                 let result = match target {
                     _ if cancelled.load(Ordering::Relaxed) => stopped(),
-                    Ok(transport) if step == APP_CHECK && approved_transport != Some(transport) => {
+                    Ok(transport)
+                        if step == APP_CHECK
+                            && approved_transport.is_some_and(|approved| approved != transport) =>
+                    {
                         Err(HeadUnitError::Target(
                             "The USB connection changed before verification. Recheck the head unit"
                                 .into(),

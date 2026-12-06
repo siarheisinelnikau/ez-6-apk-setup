@@ -3016,6 +3016,8 @@ fn a_restart_only_retry_uses_the_clean_policy() -> Result<()> {
         app.maintenance.steps().status(PREPARATION),
         Outcome::Success
     );
+    assert_eq!(app.maintenance.steps().current(), Some(RECONNECT));
+    assert_eq!(app.maintenance.steps().status(RECONNECT), Outcome::Pending);
     assert!(!head.calls().contains("settings put global"));
     assert!(!head.calls().contains("settings delete"));
     assert_eq!(head.calls().matches("toybox nc -w 10").count(), 1);
@@ -3036,11 +3038,12 @@ fn a_restart_button_from_an_inspected_card_focuses_preparation() -> Result<()> {
     app.maintenance.preparation.record_policy(Policy::Allowed);
     app.perform(Action::RestartZygote);
     wait_for_stage(&mut app)?;
-    assert_eq!(app.maintenance.steps().current(), Some(PREPARATION));
     assert_eq!(
         app.maintenance.steps().status(PREPARATION),
         Outcome::Success
     );
+    assert_eq!(app.maintenance.steps().current(), Some(RECONNECT));
+    assert_eq!(app.maintenance.steps().status(RECONNECT), Outcome::Pending);
     assert_eq!(logged(&app, "asked to restart"), 1);
     assert!(!head.calls().contains("settings put"));
     Ok(())
