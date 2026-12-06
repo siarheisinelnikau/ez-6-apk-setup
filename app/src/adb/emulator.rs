@@ -326,56 +326,48 @@ exit /b 0
 
 :setting
 if not "%~7"=="@@SETTING@@" exit /b 98
-if exist "state\armed" (
-  echo a-payload
-) else (
-  echo null
+if "%~5"=="delete" (
+  rem `state\prepare-armed` makes the deletion a no-op, which is
+  rem the residue the card has to report.
+  if not exist "state\prepare-armed" del /q "state\armed" 2>nul
+  exit /b 0
 )
-exit /b 0
+if "%~5"=="get" (
+  if exist "state\armed" (
+    echo a-payload
+  ) else (
+    echo null
+  )
+  exit /b 0
+)
+exit /b 98
 
 :prepare
-rem The two calls of one preparation file. `plant` arms the setting, writes
-rem the policy through the raised shell and reports; `clean` removes the
-rem setting again and reports. Fixtures make a call disagree with itself:
-rem `state\prepare-blocked` keeps the policy on, `state\prepare-armed` keeps
-rem the payload armed after the cleanup, `state\prepare-failed` fails the plant.
+rem The one call of the preparation file: it plants the payload, raises the
+rem system shell and writes the policy through it. The settlement of the
+rem setting is the program's own `settings` commands, not this script.
+rem Fixtures: `state\prepare-blocked` keeps the policy on,
+`state\prepare-failed` fails the call.
 if not "%~5"=="@@SCRIPT@@" exit /b 97
 if not exist "pushed\ez6-prepare.sh" exit /b 97
 if exist "state\transport-after-script" (
   type "state\transport-after-script" >"state\transport"
   del "state\transport-after-script"
 )
-if "%~6"=="plant" (
-  >"state\armed" echo 1
-  if exist "state\prepare-failed" (
-    echo note=the plant failed on this head unit
-    echo prop=true
-    echo setting=a-payload
-    exit /b 1
-  )
-  if exist "state\prepare-blocked" (
-    echo prop=true
-    echo note=the system shell on port 4321 failed to switch the policy
-    echo setting=a-payload
-    exit /b 0
-  )
-  >"state\policy" echo false
-  echo prop=false
-  echo setting=a-payload
+> "state\armed" echo 1
+if exist "state\prepare-failed" (
+  echo note=the plant failed on this head unit
+  echo prop=true
+  exit /b 1
+)
+if exist "state\prepare-blocked" (
+  echo prop=true
+  echo note=the system shell on port 4321 failed to switch the policy
   exit /b 0
 )
-if "%~6"=="clean" (
-  if not exist "state\prepare-armed" del /q "state\armed" 2>nul
-  if exist "state\armed" (
-    echo note=the setting is still armed after the cleanup
-    echo setting=a-payload
-    exit /b 0
-  )
-  echo setting=null
-  exit /b 0
-)
-echo note=expected plant or clean
-exit /b 2
+>"state\policy" echo false
+echo prop=false
+exit /b 0
 
 :remove
 for %%f in ("%~6") do del /q "pushed\%%~nxf" 2>nul

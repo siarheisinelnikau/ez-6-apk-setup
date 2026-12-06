@@ -41,8 +41,8 @@ const INSTALL_RATE: u64 = 512 * 1024;
 /// What the plant call is given: it waits for zygote, and the raised shell
 /// carries its own ten second timeouts inside the script.
 const PREPARE_TIMEOUT: Duration = Duration::from_secs(90);
-/// The cleanup only deletes a setting and reads it back.
-const CLEAN_TIMEOUT: Duration = Duration::from_secs(30);
+/// The wait between two attempts to remove a setting that refused to go.
+const CLEAN_SETTLE: Duration = Duration::from_secs(1);
 const PUSH_TIMEOUT: Duration = Duration::from_secs(120);
 /// The slowest a preparation script is expected to upload.
 const PUSH_RATE: u64 = 1024 * 1024;
@@ -664,50 +664,90 @@ impl Adb {
     fn run_script(
         &self,
         transport: u64,
-        serial: &str,
-        call: &'static str,
+        _serial: &str,
         timeout: Duration,
         log: &mut impl FnMut(String),
     ) -> Result<String> {
         let id = transport.to_string();
-        let (answered, output) = self.run_script_on(["-t", id.as_str()], call, timeout, log)?;
-        if answered || call != unlock::CLEAN {
-            return Ok(output);
-        }
-        log(
-            "< The cleanup did not answer on the approved transport; the serial gets it".to_owned(),
-        );
-        self.run_script_on(["-s", serial], call, timeout, log)
-            .map(|(_, output)| output)
-    }
-
-    /// One call of the preparation script on one target, and whether the
-    /// target answered it: a call the transport refused is not a call that
-    /// ran. A script that outlives its wait is not automatically a failure —
-    /// it may have written what it came to write before the shell went quiet,
-    /// and the read-back, not the script's exit, is the verdict.
-    fn run_script_on(
-        &self,
-        target: [&str; 2],
-        call: &'static str,
-        timeout: Duration,
-        log: &mut impl FnMut(String),
-    ) -> Result<(bool, String)> {
-        match self.shell_for(target, &["sh", unlock::SCRIPT, call], "", timeout, log) {
-            Ok(output) => Ok((output.status.success(), text(&output))),
+        match self.shell_for(
+            ["-t", id.as_str()],
+            &["sh", unlock::SCRIPT],
+            "",
+            timeout,
+            log,
+        ) {
+            Ok(output) => Ok(text(&output)),
             Err(error) => match error.downcast::<TimedOut>() {
                 Ok(timed_out) => {
                     log(
                         "< The preparation script outlived its wait — the read-back decides"
                             .to_owned(),
                     );
-                    Ok((false, text(&timed_out.output)))
+                    Ok(text(&timed_out.output))
                 }
-                Err(error) => {
-                    Err(error).with_context(|| format!("Run the preparation script ({call})"))
-                }
+                Err(error) => Err(error).context("Run the preparation script"),
             },
         }
+    }
+
+    /// Remove the setting the payload was planted in, and read it back: a
+    /// payload left armed is replayed by zygote at every start, so the second
+    /// delete is what a first one that did not land gets. The value it returns
+    /// is the read-back the verdict uses, which is why the settlement costs
+    /// one delete and not a second pass over the head unit.
+    fn settle_setting(
+        &self,
+        transport: u64,
+        serial: &str,
+        log: &mut impl FnMut(String),
+    ) -> Result<Option<String>> {
+        let mut value = self.delete_setting(transport, serial, log)?;
+        if value.as_deref() != Some("null") {
+            std::thread::sleep(CLEAN_SETTLE);
+            value = self.delete_setting(transport, serial, log)?;
+        }
+        if value.as_deref() != Some("null") {
+            log(format!(
+                "< {} is still armed after the settlement: {}",
+                unlock::SETTING,
+                value.as_deref().unwrap_or("unknown")
+            ));
+        }
+        // The script file is a delivery vehicle: every run re-pushes it, so
+        // the car keeps nothing of this stage.
+        self.remove_prepare_script(transport, serial, log);
+        Ok(value)
+    }
+
+    /// `settings delete global <setting>`, then the value read back. A
+    /// transport that changed mid-pass must not leave the payload armed, so
+    /// the deletion falls back to the serial the file was pushed to.
+    fn delete_setting(
+        &self,
+        transport: u64,
+        serial: &str,
+        log: &mut impl FnMut(String),
+    ) -> Result<Option<String>> {
+        let id = transport.to_string();
+        let command = ["settings", "delete", "global", unlock::SETTING];
+        let output = self.shell_for(["-t", id.as_str()], &command, "", SHELL_TIMEOUT, log);
+        let output = match output {
+            Ok(output) if output.status.success() => Ok(output),
+            _ => {
+                log(
+                    "< The settlement did not answer on the approved transport; the serial gets it"
+                        .to_owned(),
+                );
+                self.shell_for(["-s", serial], &command, "", SHELL_TIMEOUT, log)
+            }
+        }?;
+        ensure!(
+            output.status.success(),
+            "Remove {}: {}",
+            unlock::SETTING,
+            text(&output)
+        );
+        self.setting_value(transport, log)
     }
 
     /// Deletes the preparation script from the head unit once the stage is
@@ -786,27 +826,24 @@ impl Adb {
             self.push_file(transport, &local, unlock::SCRIPT, log)?;
             if cancelled.load(Ordering::Acquire) {
                 log(
-                    "< The preparation was asked to stop; the cleanup runs before the stop is answered"
+                    "< The preparation was asked to stop; the settlement runs before the stop is answered"
                         .to_owned(),
                 );
             }
-            // The block ends before the read-backs, so the borrow of the log
+            // The block ends before the settlement, so the borrow of the log
             // ends with it and the pass answers through its own return.
-            let answer = {
+            let (answer, settled) = {
                 let mut pass = Pass {
                     adb: self,
                     transport,
                     serial,
                     log,
-                    cleaned: false,
+                    settled: false,
                 };
                 let planted = pass.plant()?;
-                let cleaned = pass.clean()?;
-                format!("{planted}{cleaned}")
+                let settled = pass.settle()?;
+                (planted, Some(settled))
             };
-            // The script is a delivery vehicle: every run re-pushes it, so
-            // once the pass is over the car keeps nothing of this stage.
-            self.remove_prepare_script(transport, serial, log);
             // The verdict is read on the transport the pass was approved on.
             // A head unit that came back on another one has not answered, and
             // that is a different thing from an answer that says no.
@@ -816,7 +853,9 @@ impl Adb {
             // that died halfway still prints whatever it reached, so its
             // answer is kept only as a cross-check.
             let property = self.install_property(transport, log)?;
-            let setting = self.setting_value(transport, log)?;
+            // The setting the verdict uses is the one the settlement read
+            // back: reading it a second time would only repeat the command.
+            let setting = settled;
             for (key, read) in [
                 ("prop", property.map(|value| value.to_string())),
                 ("setting", setting.clone()),
@@ -1150,8 +1189,9 @@ where
     transport: u64,
     serial: &'a str,
     log: &'a mut F,
-    /// Set when the pass ran the cleanup itself, so `Drop` does not repeat it.
-    cleaned: bool,
+    /// Set when the pass settled the setting itself, so `Drop` does not repeat
+    /// it.
+    settled: bool,
 }
 
 impl<F> Pass<'_, F>
@@ -1159,26 +1199,18 @@ where
     F: FnMut(String),
 {
     fn plant(&mut self) -> Result<String> {
-        self.adb.run_script(
-            self.transport,
-            self.serial,
-            unlock::PLANT,
-            PREPARE_TIMEOUT,
-            self.log,
-        )
+        self.adb
+            .run_script(self.transport, self.serial, PREPARE_TIMEOUT, self.log)
     }
 
-    /// The cleanup reaches the car or the pass is not over: `run_script`
-    /// gives it the serial when the approved transport did not answer.
-    fn clean(&mut self) -> Result<String> {
-        self.cleaned = true;
-        self.adb.run_script(
-            self.transport,
-            self.serial,
-            unlock::CLEAN,
-            CLEAN_TIMEOUT,
-            self.log,
-        )
+    /// Remove the setting the payload was planted in, prove it is gone, and
+    /// take the script with it. This is the state the pass has to leave the
+    /// head unit in, so it runs on every way out.
+    fn settle(&mut self) -> Result<String> {
+        self.settled = true;
+        self.adb
+            .settle_setting(self.transport, self.serial, self.log)
+            .map(|value| value.unwrap_or_else(|| "unknown".to_owned()))
     }
 }
 
@@ -1187,18 +1219,15 @@ where
     F: FnMut(String),
 {
     fn drop(&mut self) {
-        if self.cleaned {
+        if self.settled {
             return;
         }
-        if let Err(error) = self.adb.run_script(
-            self.transport,
-            self.serial,
-            unlock::CLEAN,
-            CLEAN_TIMEOUT,
-            self.log,
-        ) {
+        if let Err(error) = self
+            .adb
+            .settle_setting(self.transport, self.serial, self.log)
+        {
             (self.log)(format!(
-                "< The preparation could not clean up after itself: {error:#}"
+                "< The preparation could not settle after itself: {error:#}"
             ));
         }
     }

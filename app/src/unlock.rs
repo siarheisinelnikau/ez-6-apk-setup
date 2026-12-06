@@ -118,12 +118,6 @@ pub fn payload() -> String {
     .join("\n")
 }
 
-/// The call that arms the setting and writes the policy.
-pub const PLANT: &str = "plant";
-
-/// The call that removes the setting again and proves it is gone.
-pub const CLEAN: &str = "clean";
-
 /// The script the head unit runs, shipped as a file and pushed per pass.
 const TEMPLATE: &str = include_str!("../Assets/ez6-prepare.sh");
 
@@ -246,90 +240,46 @@ mod tests {
         );
     }
 
-    /// A payload left armed is replayed by zygote at every start, which is how
-    /// the head unit once came up without a screen. The clean call therefore
-    /// deletes the setting, and deletes it again when the read-back disagrees.
+    /// The script does what only a shell on the car can do: write the payload
+    /// and speak to the raised shell. Everything else is a program command,
+    /// so the file carries no settlement and no branch.
     #[test]
-    fn the_script_cleans_up_and_proves_the_cleanup() {
+    fn the_script_stays_inside_the_shell_on_the_car() {
         let script = script();
-        let deletes = script
-            .matches("settings delete global \"$SETTINGS\"")
-            .count();
         assert!(
-            deletes >= 2,
-            "the setting is deleted and rechecked: {deletes}"
+            !script.contains("case "),
+            "the script takes no mode: {script}"
         );
         assert!(
-            script.contains(r#"if [ "$(settings get global "$SETTINGS")" != "null" ]; then"#),
-            "the cleanup is verified against the setting itself"
+            !script.contains("settings delete"),
+            "the settlement is the program's: {script}"
         );
-        // Both answers the caller reads back are printed.
+        assert!(
+            !script.contains("settings get"),
+            "the read-back is the program's: {script}"
+        );
+        // What it does keep is the property report, because the caller
+        // cross-checks it against its own getprop.
         assert!(
             script.contains(r#"echo "prop=$(getprop $PROPERTY)""#),
-            "{script}"
+            "{script}",
         );
-        assert!(script.contains(r#"echo "setting=$(settings get global "$SETTINGS")""#));
     }
 
-    /// One confirmation, one worker and one command: the two operations run
-    /// in a single invocation, so a pass cannot be cut short between them and
-    /// leave the head unit half prepared.
-    /// One file and two calls: the cleanup is a call of its own so that the
-    /// pass can run it whatever happened to the plant, and the plant is the
-    /// only call that arms anything.
+    /// The order inside the file is the order that matters, and the two
+    /// attempts at the raised shell are both there: the listener may not be up
+    /// at the moment the payload is planted.
     #[test]
-    fn the_cleanup_is_a_call_of_its_own() {
+    fn the_pass_asks_the_raised_shell_and_retries_once() {
         let script = script();
+        let plant = script.find("settings put global").expect("the payload");
+        let ask = script.find("ask ||").expect("the first attempt");
+        let retry = script.find("monkey").expect("the fallback");
+        assert!(plant < ask && ask < retry, "the order: {script}");
+        assert!(script.contains("sleep 2"), "the retry waits: {script}");
         assert!(
-            script.contains(&format!("{PLANT})")),
-            "the plant call is named: {script}"
-        );
-        assert!(
-            script.contains(&format!("{CLEAN})")),
-            "the cleanup call is named: {script}"
-        );
-        let clean = script
-            .split(&format!("{CLEAN})"))
-            .nth(1)
-            .expect("the cleanup call follows");
-        assert!(
-            !clean.contains("settings put"),
-            "the cleanup plants: {clean}"
-        );
-        assert!(
-            !clean.contains("setprop "),
-            "the cleanup writes the policy: {clean}"
-        );
-        // An unknown call says so instead of doing something.
-        assert!(
-            clean.contains("expected plant or clean"),
-            "an unknown call is reported: {clean}"
-        );
-        // The plant settles the setting it armed inside its own call, so a
-        // pass cut short before the cleanup call still leaves nothing behind.
-        let plant = script
-            .split(&format!("{CLEAN})"))
-            .next()
-            .expect("the plant call comes first");
-        assert!(
-            plant.contains("settings delete global"),
-            "the plant settles its own setting: {plant}"
-        );
-        assert!(
-            plant.contains("still armed after the plant"),
-            "a residue the plant could not clear is named: {plant}"
-        );
-        // The order inside the plant is the order that matters: arm, write,
-        // and clear a residue an earlier pass left behind.
-        let arm = script.find("settings put global").expect("the payload");
-        let write = script.find("setprop %s %s").expect("the property");
-        let clear = script[write..]
-            .find("settings delete global")
-            .map(|at| write + at)
-            .expect("the cleanup follows the write");
-        assert!(
-            arm < write && write < clear,
-            "the order is plant, write, clean: {script}"
+            script.contains("failed to switch $PROPERTY to $OFF"),
+            "the refusal is named: {script}",
         );
     }
 
@@ -346,26 +296,16 @@ mod tests {
         assert!(script.contains(&payload()), "the payload is substituted");
     }
 
-    /// A blocked preparation names itself: when the property still reads on,
-    /// or the payload is still armed, the script says so, and "failed" is the
-    /// word the reader of the answer scans for.
+    /// The note precedes the report the caller cross-checks, so the cause is
+    /// in the log before the value.
     #[test]
-    fn a_blocked_preparation_names_what_did_not_go_through() {
+    fn the_note_precedes_the_report() {
         let script = script();
-        assert!(
-            script.contains("failed to switch $PROPERTY to $OFF"),
-            "the refusal is named: {script}"
-        );
-        assert!(
-            script.contains("still armed after the cleanup"),
-            "the residue is named: {script}"
-        );
-        // Both notes precede the verdict lines, so they are part of the answer.
         let note = script.find("note=").expect("a note is present");
         let verdict = script
             .find(r#"echo "prop="#)
-            .expect("the verdict is present");
-        assert!(note < verdict, "the notes are printed before the verdict");
+            .expect("the report is present");
+        assert!(note < verdict, "the note is printed before the report");
     }
 
     /// The property is applied by restarting the framework, which drops USB.

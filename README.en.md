@@ -107,9 +107,12 @@ version already matches, the step is skipped without reading the flag.
   and one button appears: **Prepare the head unit**. The sub-items have no
   buttons of their own.
 
-One confirmation, one worker and **one file on the head unit**:
+One confirmation, one worker and **one call of one script on the head unit**:
 `Assets/ez6-prepare.sh`, which the program uploads, calls, and removes after
-itself. The file has two calls, and the order between them is the whole design:
+itself. The file holds only what needs a shell on the car — writing the payload
+and speaking to the shell it raises. Removing the setting is two `settings`
+commands the program issues itself, and the read-back it needs anyway is the
+proof, so the settlement costs no extra round trip. The file has two calls, and the order between them is the whole design:
 
 ```
 sh ez6-prepare.sh plant    arm the setting, write the policy, report
