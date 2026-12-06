@@ -19,6 +19,13 @@
 SETTINGS=@SETTING@
 PROPERTY=@PROPERTY@
 OFF=@OFF@
+# Where the raised system shell listens. The property belongs to the system
+# context and an ADB shell (uid 2000, u:r:shell:s0) is refused a write to it,
+# so the payload makes zygote start a shell as uid 1000 that listens here, and
+# connecting to it is the transport for the commands below. A literal address
+# instead of `localhost`: resolving a name needs a hosts file or DNS, which the
+# head unit's shell may not have. The port is arbitrary and unused, and both
+# halves of the pass are given the same constant.
 PORT=@PORT@
 
 case "$1" in
@@ -30,14 +37,19 @@ plant)
   # The setting zygote reads. One plant, one payload.
   settings put global "$SETTINGS" '@PAYLOAD@'
 
-  # The commands for the raised shell: `id` first so the log shows uid=1000,
-  # the property read back in the same session, and `exit` so the connection
-  # closes instead of holding the call.
+  # What the raised shell is asked to do: `id` first so the log shows
+  # uid=1000(system) — that shell is the whole reason for the pass; the
+  # property written and read back in the same session; `exit` so the
+  # connection closes instead of holding the call open.
   ASK=$(printf 'id\nsetprop %s %s\ngetprop %s\nexit\n' "$PROPERTY" "$OFF" "$PROPERTY")
 
-  # `-w 10`: a listener that never answers holds the call for ten seconds at
-  # most instead of forever, and the read-back reports it as the preparation
-  # that did not go through.
+  # `toybox` is the multi-call binary the head unit ships and `nc` is its
+  # netcat: the same applet the firmware's own tool uses, so nothing extra has
+  # to be on the car. In the payload it listens (`-L … -l`); here it connects.
+  # `-w 10` bounds the call: a listener that never answers holds it for ten
+  # seconds at most instead of forever — MazdaUnlock's second script had no
+  # timeout and could hang the whole preparation — and the read-back reports
+  # it as the preparation that did not go through.
   ask() { printf '%s\n' "$ASK" | toybox nc -w 10 127.0.0.1 "$PORT"; }
 
   # Zygote reads the setting when it starts a process. MazdaUnlock starts none
