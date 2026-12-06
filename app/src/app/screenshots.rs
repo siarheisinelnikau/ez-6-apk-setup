@@ -111,9 +111,39 @@ pub(super) fn preview(
                 app.apply(Event::DeviceScan(Ok(Device::Unauthorized.into())));
             }
         }
+        "progress-live-locked" => {
+            // The confirmed pass is on the head unit: the window holds, and
+            // every way off the card reads as "not now".
+            app.dialog = Some(Dialog::Progress);
+            app.device = Device::Ready("DEMO-HEAD-UNIT".to_owned());
+            app.maintenance.target_serial = Some("DEMO-HEAD-UNIT".to_owned());
+            while app
+                .maintenance
+                .steps()
+                .current()
+                .is_some_and(|step| step < PREPARATION)
+            {
+                app.maintenance.steps_mut().mark(Outcome::Success);
+                app.maintenance.steps_mut().advance();
+            }
+            app.inspected_step = Some(PREPARATION);
+            app.maintenance
+                .preparation
+                .record_policy(crate::maintenance::Policy::Blocked);
+            app.maintenance.steps_mut().mark(Outcome::Failure);
+            app.maintenance.install_block = Some(crate::model::InstallBlock::FirmwareDenied);
+            let mut request = PackageRequest::new(1, PREPARATION);
+            request.confirmed = true;
+            app.maintenance.install = Some(request);
+            app.log_text(
+                "> Preparation entered: the firmware setting and the install policy.",
+                "> Вход в подготовку: настройка прошивки и политика установки.",
+            );
+        }
         "progress-live-install"
         | "progress-live-review-install"
         | "progress-live-blocked"
+        | "progress-live-unconfirmed"
         | "progress-live-preparation"
         | "progress-live-prepared" => {
             app.dialog = Some(Dialog::Progress);
@@ -125,7 +155,7 @@ pub(super) fn preview(
                 Some(PackageReport::compare(&app.apks, BTreeMap::new()));
             let target = if matches!(
                 screen,
-                "progress-live-blocked" | "progress-live-preparation"
+                "progress-live-blocked" | "progress-live-preparation" | "progress-live-unconfirmed"
             ) {
                 PREPARATION
             } else {
@@ -145,7 +175,9 @@ pub(super) fn preview(
             }
             if matches!(
                 screen,
-                "progress-live-preparation" | "progress-live-prepared"
+                "progress-live-preparation"
+                    | "progress-live-prepared"
+                    | "progress-live-unconfirmed"
             ) {
                 app.inspected_step = Some(PREPARATION);
             }
@@ -160,6 +192,29 @@ pub(super) fn preview(
                 app.log_text(
                     "The head unit firmware blocks installation over ADB.",
                     "Прошивка запрещает установку APK через ADB.",
+                );
+            }
+            if screen == "progress-live-unconfirmed" {
+                // The flag was read three times and never came back: neither
+                // operation ran, and the card says so instead of blaming them.
+                app.maintenance
+                    .preparation
+                    .record_policy(crate::maintenance::Policy::Unconfirmed);
+                app.maintenance.steps_mut().mark(Outcome::Failure);
+                app.maintenance
+                    .install_block
+                    .replace(crate::model::InstallBlock::PolicyUnknown);
+                app.log_text(
+                    "< Policy flag unreadable. Reading again, attempt 2/3.",
+                    "< Флаг не прочитан. Повторяем чтение, попытка 2/3.",
+                );
+                app.log_text(
+                    "< Policy flag unreadable. Reading again, attempt 3/3.",
+                    "< Флаг не прочитан. Повторяем чтение, попытка 3/3.",
+                );
+                app.log_text(
+                    "< Permission check exited: access unconfirmed. No system settings changed.",
+                    "< Выход из проверки допуска. Допуск не подтверждён. Настройки не менялись.",
                 );
             }
             if screen == "progress-live-prepared" {

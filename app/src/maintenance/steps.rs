@@ -163,20 +163,12 @@ impl StepView {
         }
     }
 
-    pub fn policy_only(&self) -> bool {
-        self.policy_attempt.is_some()
-            || matches!(
-                self.preparation.policy,
-                Policy::BlockedReadOnly | Policy::Unconfirmed | Policy::UserUnavailable
-            )
-    }
-
     /// The outcome of one row of the step's card.
     pub fn row_outcome(&self, index: usize) -> Outcome {
         match index {
             0 => match self.preparation.policy {
                 Policy::Allowed => Outcome::Success,
-                Policy::Blocked | Policy::BlockedReadOnly => Outcome::Failure,
+                Policy::Blocked => Outcome::Failure,
                 Policy::Unconfirmed | Policy::UserUnavailable => Outcome::Failure,
                 Policy::Unread => Outcome::Pending,
             },
@@ -761,7 +753,7 @@ impl Step for PreparationStep {
             let (status, tone) = match view.preparation.policy {
                 Policy::Unread => (POLICY_UNREAD, Tone::Muted),
                 Policy::Allowed => (POLICY_OFF, Tone::Good),
-                Policy::Blocked | Policy::BlockedReadOnly => (POLICY_ON, Tone::Bad),
+                Policy::Blocked => (POLICY_ON, Tone::Bad),
                 Policy::Unconfirmed => (POLICY_UNCONFIRMED, Tone::Warning),
                 Policy::UserUnavailable => (POLICY_UNREAD, Tone::Muted),
             };
@@ -778,7 +770,6 @@ impl Step for PreparationStep {
             return Row::new(status, tone);
         }
         let (status, tone) = match outcome {
-            _ if view.policy_only() => (text("Not run", "Не запускалось"), Tone::Muted),
             Outcome::Success => (DONE, Tone::Good),
             Outcome::Skipped => (NOT_RUN, Tone::Muted),
             Outcome::Failure => (FAILED, Tone::Bad),

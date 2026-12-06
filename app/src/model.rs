@@ -42,22 +42,17 @@ pub enum InstallStageOutcome {
 pub enum InstallBlock {
     UserUnavailable,
     FirmwareDenied,
-    FirmwareDeniedReadOnly,
     PolicyUnknown,
 }
 
 impl InstallBlock {
-    pub fn firmware_denied(self) -> bool {
-        matches!(self, Self::FirmwareDenied | Self::FirmwareDeniedReadOnly)
-    }
-
     pub fn message(self) -> (&'static str, &'static str) {
         match self {
             Self::UserUnavailable => (
                 "Installation requires an authorized ADB shell and Android user 0.",
                 "Для установки нужны авторизованная оболочка ADB и пользователь Android 0.",
             ),
-            Self::FirmwareDenied | Self::FirmwareDeniedReadOnly => (
+            Self::FirmwareDenied => (
                 "The head unit firmware blocks installation over ADB.",
                 "Прошивка запрещает установку через ADB.",
             ),

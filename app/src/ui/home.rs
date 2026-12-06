@@ -450,6 +450,7 @@ impl Draw<'_> {
                 Action::RemoveApk(index),
                 Icon::Close,
                 false,
+                true,
             );
         }
         if let Some(scrollbar) = scrollbar {

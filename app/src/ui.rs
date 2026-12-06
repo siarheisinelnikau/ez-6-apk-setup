@@ -236,6 +236,9 @@ pub struct ProgressView<'a> {
     pub can_return_home: bool,
     pub checking: bool,
     pub installing: bool,
+    /// The confirmed pass of the preparation: the window takes no clicks
+    /// until the head unit has answered it.
+    pub locked: bool,
     pub stopping_install: bool,
     pub policy_attempt: Option<u8>,
     /// What the two operations of the preparation ended as.
@@ -324,11 +327,14 @@ pub fn render(canvas: &mut Canvas, view: &View<'_>) -> Vec<Hit> {
             Some(DialogView::Progress(progress)) => {
                 draw.maintenance_workspace(*progress, &view.motion);
                 if progress.can_return_home {
-                    draw.choice(
+                    // Going home mid-pass would leave the head unit writing
+                    // while the operator looks at another page.
+                    draw.button(
                         A::new(24., FOOTER_Y, 158., 40.),
                         Action::DialogClose,
                         draw.t("Back to home", "На главную"),
                         false,
+                        !progress.locked,
                         12,
                     );
                 }
@@ -362,12 +368,22 @@ pub fn render(canvas: &mut Canvas, view: &View<'_>) -> Vec<Hit> {
             Left,
         );
     }
+    // The window is held while the head unit is being written to: the close
+    // button and everything that would take the operator off the card are
+    // drawn greyed rather than removed, so it reads as "not now".
+    let locked = match &view.dialog {
+        Some(DialogView::Progress(progress)) => progress.locked,
+        _ => false,
+    };
     if !view.startup || view.motion.scene >= 0.10 {
         draw.icon_button(
             A::new(WIDTH as f32 - 64., FOOTER_Y, 40., 40.),
             Action::Close,
             Icon::Close,
             false,
+            // Closing the window during the confirmed pass would take the
+            // worker with it, halfway through a write.
+            !locked,
         );
     }
     draw.hits

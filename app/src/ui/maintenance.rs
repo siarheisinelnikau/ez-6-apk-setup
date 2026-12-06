@@ -13,10 +13,7 @@ const RISKY: Text = text("risky", "риск");
 
 impl ProgressView<'_> {
     fn firmware_blocks_install(self) -> bool {
-        !self.demo
-            && self
-                .install_block
-                .is_some_and(InstallBlock::firmware_denied)
+        !self.demo && self.install_block == Some(InstallBlock::FirmwareDenied)
     }
 }
 
@@ -33,6 +30,7 @@ impl Draw<'_> {
             state: progress,
             demo,
             inspected_step: inspected,
+            locked,
             ..
         } = view;
         let p = self.palette;
@@ -119,8 +117,10 @@ impl Draw<'_> {
             let Label { text: status, tone } = step.label(&status_view);
             let color = self.color(tone);
             let action = Action::ProgressInspect(step_index);
-            // The chip marks the one step that changes the head unit.
-            let risky = step.is_risky() && !status_view.policy_only();
+            // The chip marks the one step that changes the head unit. Whether
+            // this particular run of it writes anything is the card's business,
+            // not the list's: the step is the step.
+            let risky = step.is_risky();
             let mut fill = if self.pressed == Some(action) {
                 blend(color, p.window, 52)
             } else if active {
@@ -139,7 +139,11 @@ impl Draw<'_> {
                 p.outline
             };
             self.canvas.panel(row, 8., fill, Some(edge));
-            self.surround(row.inset(2., 2.), 7., action);
+            // A locked window has no step list to walk: the rows still say
+            // where the workflow is, they just take no clicks.
+            if !locked {
+                self.surround(row.inset(2., 2.), 7., action);
+            }
             let badge = A::new(row.x + 10., row.y + 11., 24., 24.);
             self.canvas.panel(badge, 6., blend(color, fill, 52), None);
             self.text(badge, &(row_index + 1).to_string(), 12, true, color, Center);
@@ -165,7 +169,9 @@ impl Draw<'_> {
             if risky {
                 self.risky_chip(A::new(row.right() - 48., row.y + 23., 42., 17.), 10, RISKY);
             }
-            self.hit(action, row);
+            if !locked {
+                self.hit(action, row);
+            }
         }
 
         if shown.len() > PROGRESS_ROWS {
@@ -176,7 +182,7 @@ impl Draw<'_> {
                 Action::ProgressInspect(back),
                 "←",
                 false,
-                start > 0,
+                start > 0 && !locked,
                 14,
             );
             self.button(
@@ -184,7 +190,7 @@ impl Draw<'_> {
                 Action::ProgressInspect(shown[forward.min(shown.len() - 1)]),
                 "→",
                 false,
-                forward < shown.len(),
+                forward < shown.len() && !locked,
                 14,
             );
             self.text(
@@ -241,10 +247,12 @@ impl Draw<'_> {
         let step = STEPS[index];
         let selected_current = progress.current() == Some(index);
         let outcome = progress.status(index);
-        let showing_preparation = step.is_risky();
+        // The one step that writes to the head unit: it is drawn with its own
+        // card and its chip whatever a read of the flag ended as.
+        let risky = step.is_risky();
+        let showing_preparation = risky;
         let blocked = index == PREPARATION && view.firmware_blocks_install();
         let view = self.step_view(progress, index, selected_current, view);
-        let risky = showing_preparation && !view.policy_only();
         let (fill, edge) = if blocked {
             (blend(p.bad, p.raised, 30), blend(p.bad, p.outline, 80))
         } else {
@@ -579,6 +587,7 @@ refused. Restart the head unit and repeat.",
             demo,
             checking,
             installing,
+            locked,
             stopping_install,
             scanning,
             inspected_step,
@@ -596,7 +605,7 @@ refused. Restart the head unit and repeat.",
             } else {
                 (Action::DialogClose, self.t("Done", "Готово"))
             };
-            self.choice(primary, action, label, true, 13);
+            self.button(primary, action, label, true, !locked, 13);
             return;
         }
         if progress.current().is_none() {
@@ -747,7 +756,10 @@ refused. Restart the head unit and repeat.",
                         },
                         self.t("Cancel", "Отмена"),
                         false,
-                        !stopping_install,
+                        // The confirmed pass has nothing to cancel and no
+                        // button for it: the stop is answered after the
+                        // verdict, and the greyed button says so.
+                        !stopping_install && !locked,
                         13,
                     );
                     let preparing = progress.kind() == Some(StepKind::Preparation);

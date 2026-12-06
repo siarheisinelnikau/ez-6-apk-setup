@@ -104,17 +104,26 @@ impl Draw<'_> {
         }
     }
 
-    pub(super) fn icon_button(&mut self, area: A, action: Action, icon: Icon, selected: bool) {
+    pub(super) fn icon_button(
+        &mut self,
+        area: A,
+        action: Action,
+        icon: Icon,
+        selected: bool,
+        enabled: bool,
+    ) {
         let p = self.palette;
-        let pressed = self.pressed == Some(action);
+        let pressed = enabled && self.pressed == Some(action);
         let surface = if selected {
             p.accent
         } else if pressed {
             blend(p.accent, p.panel, 36)
-        } else if self.hot == Some(action) {
+        } else if enabled && self.hot == Some(action) {
             p.raised
-        } else {
+        } else if enabled {
             p.panel
+        } else {
+            p.window
         };
         self.canvas.panel(
             area,
@@ -122,11 +131,19 @@ impl Draw<'_> {
             surface,
             Some(if selected { p.accent } else { p.outline }),
         );
-        let color = if selected { p.accent_ink } else { p.text };
+        let color = if selected {
+            p.accent_ink
+        } else if enabled {
+            p.text
+        } else {
+            blend(p.muted, p.window, 170)
+        };
         let (x, y) = area.center();
         self.icon(icon, (x, y + (if pressed { 1. } else { 0. })), color);
-        self.surround(area.inset(3., 3.), 8., action);
-        self.hit(action, area);
+        if enabled {
+            self.surround(area.inset(3., 3.), 8., action);
+            self.hit(action, area);
+        }
     }
 
     pub(super) fn check_mark(&mut self, area: A, checked: bool) {

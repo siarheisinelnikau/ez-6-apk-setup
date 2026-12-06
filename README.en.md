@@ -106,6 +106,21 @@ version already matches, the step is skipped without reading the flag.
 - **The block is on.** The card turns red, both writes wait for a confirmation,
   and one button appears: **Prepare the head unit**. The sub-items have no
   buttons of their own.
+- **The flag cannot be read.** A failed command, an empty answer, an answer this
+  program cannot read: none of them is an answer, they are "not answered yet".
+  The read is repeated up to three times, the attempt shows on the card and in
+  the log, and only when the flag never becomes readable does the card turn
+  amber — **Unconfirmed**, both sub-items **Not required**, the button **Recheck
+  permission**. A refusal found on the second read is still a refusal: **Prepare
+  the head unit** appears either way.
+
+The window is held while the head unit takes the confirmed pass: the close
+button, **Back to home**, the step list and **Cancel** are drawn greyed and take
+no clicks. What releases it is not a timer but the verdict — an error, a rollback
+and a success are all handled where the request ends, so the window is released
+there too. Closing the window during the pass becomes a request to close once the
+head unit answers. A read-only check does not hold the window: it can be cancelled
+and the operator can look at another step.
 
 One confirmation, one worker and **four commands on the head unit, and no file
 on the car at all**: no `push`, no `sh`, no `/data/local/tmp`. The session is fed
@@ -161,6 +176,10 @@ To exercise the working flow without a vehicle, start the installer with the scr
 ```
 
 ![Prepare for installation: the block is on and both writes wait for a confirmation](docs/screenshots/progress-blocked-ru.png)
+
+![Prepare for installation: the window is held while the head unit takes the pass](docs/screenshots/progress-locked-ru.png)
+
+![Prepare for installation: the flag never became readable and neither write ran](docs/screenshots/progress-unconfirmed-ru.png)
 
 ![Prepare for installation: both writes are done](docs/screenshots/progress-prepared-ru.png)
 

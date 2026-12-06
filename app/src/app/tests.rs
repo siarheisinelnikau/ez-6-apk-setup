@@ -10,7 +10,7 @@ use super::{
     head_unit::{install_stage, InstallFile},
     screenshots::example_apk,
 };
-use crate::maintenance::steps::{StepView, Voice};
+use crate::maintenance::steps::{StepView, Tone, Voice};
 use crate::maintenance::{PREPARATION, RESTART, STEPS, VIN};
 use crate::model::{HeadUnitError, InstallBlock, InstallStageOutcome};
 
@@ -899,8 +899,6 @@ fn cancelling_the_policy_retry_stops_before_another_read() -> Result<()> {
     let outcome = head.adb().check_install_permission(
         1,
         &cancelled,
-        false,
-        true,
         |attempt| {
             retries.push(attempt);
             cancelled.store(true, Ordering::Release);
@@ -920,8 +918,12 @@ fn cancelling_the_policy_retry_stops_before_another_read() -> Result<()> {
     Ok(())
 }
 
+/// A denial is an answer whatever read produced it. A flag that only became
+/// readable on the second try still owes the operator the two operations, and
+/// the card still offers them — a retry is about the flag not coming back, not
+/// about the answer being suspect.
 #[test]
-fn a_block_reported_after_a_retried_read_never_offers_system_changes() -> Result<()> {
+fn a_block_found_on_a_retried_read_still_offers_system_changes() -> Result<()> {
     let _graphics = GdiPlus::start()?;
     let head = adb::emulator::Head::fresh()?;
     head.write("state/policy-once", b"unreadable\r\n")?;
@@ -937,21 +939,47 @@ fn a_block_reported_after_a_retried_read_never_offers_system_changes() -> Result
         wait_for_step(&mut app, PREPARATION, Outcome::Failure)?;
         assert_eq!(
             app.maintenance.install_block,
-            Some(InstallBlock::FirmwareDeniedReadOnly)
+            Some(InstallBlock::FirmwareDenied)
         );
-        assert_eq!(app.maintenance.preparation.policy, Policy::BlockedReadOnly);
-        assert!(!app.maintenance.preparation.awaiting_confirmation());
+        assert_eq!(app.maintenance.preparation.policy, Policy::Blocked);
+        assert!(app.maintenance.preparation.awaiting_confirmation());
         app.mark_dirty();
         assert!(app.render_surface(ui::WIDTH, ui::HEIGHT, Some(1.)));
+        // The one button of a card whose operations are owed: the confirmation
+        // that writes both of them. The recheck it replaces is what an
+        // unreadable flag is offered instead.
         assert!(app
             .hits
             .iter()
-            .any(|hit| hit.action == Action::ProgressRetry));
-        assert!(!app
-            .hits
-            .iter()
             .any(|hit| hit.action == Action::PrepareHeadUnit));
+        let rows = crate::maintenance::STEPS[PREPARATION];
+        let view = StepView {
+            outcome: app.maintenance.steps().status(PREPARATION),
+            preparation: app.maintenance.preparation,
+            blocked: app.maintenance.install_block.is_some(),
+            ..StepView::new(Outcome::Failure)
+        };
+        for index in 1..3 {
+            let row = rows.row(&view, index);
+            println!(
+                "  п.{index}: {} ({:?})",
+                row.status.get(Language::Russian),
+                row.tone
+            );
+            assert_eq!(row.status.get(Language::Russian), "Ждёт подтверждения");
+            assert_eq!(row.tone, Tone::Muted);
+        }
     }
+    // The flag was read again, and the confirmation is owed on the card that
+    // names both operations rather than on one that hides them.
+    assert!(
+        head.calls()
+            .matches("shell getprop sys.config.app_install_disabled")
+            .count()
+            >= 2,
+        "{}",
+        head.calls()
+    );
     assert!(!head.calls().contains(" install "));
     Ok(())
 }
@@ -3375,5 +3403,179 @@ fn the_preparation_rolls_back_in_every_outcome() -> Result<()> {
         assert_eq!(armed, residue, "{}: the setting", case.name);
     }
     println!("{report}");
+    Ok(())
+}
+
+/// The confirmed pass holds the window. While the head unit is being written
+/// to, no click closes the app, walks the step list or offers a cancel the pass
+/// would not answer; every one of them comes back with the verdict, and a
+/// verdict that failed and rolled back releases the window the same way.
+#[test]
+fn the_confirmed_pass_holds_the_window_until_the_verdict() -> Result<()> {
+    let _graphics = GdiPlus::start()?;
+    for fixtures in [
+        // The pass answers: the two operations are written and cleaned up.
+        vec![],
+        // The pass fails: the raised shell never answers, the setting is taken
+        // back, and the card goes red again.
+        vec![(
+            "state/prepare-blocked",
+            "
+
+"
+            .as_bytes()
+            .to_vec(),
+        )],
+    ] {
+        let head = adb::emulator::Head::fresh()?;
+        head.write(
+            "state/policy",
+            b"true
+
+",
+        )?;
+        for (name, contents) in &fixtures {
+            head.write(name, contents)?;
+        }
+        let mut app = live_app(&head, INVENTORY)?;
+        app.perform(Action::OpenProgress);
+        wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
+        app.perform(Action::ProgressNext);
+        wait_for_step(&mut app, PREPARATION, Outcome::Failure)?;
+        app.perform(Action::ProgressInspect(PREPARATION));
+        app.perform(Action::PrepareHeadUnit);
+
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut held = false;
+        let mut released = false;
+        for _ in 0..400 {
+            let event = app
+                .events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
+            app.apply(event);
+            app.mark_dirty();
+            assert!(app.render_surface(ui::WIDTH, ui::HEIGHT, Some(1.)));
+            let hits = app.hits.iter().map(|hit| hit.action).collect::<Vec<_>>();
+            if app.maintenance.install.is_some() {
+                held = true;
+                for action in [
+                    Action::Close,
+                    Action::DialogClose,
+                    Action::CancelProgressCheck,
+                ] {
+                    assert!(
+                        !hits.contains(&action),
+                        "{action:?} is offered during the pass"
+                    );
+                }
+                assert!(
+                    !hits
+                        .iter()
+                        .any(|action| matches!(action, Action::ProgressInspect(_))),
+                    "the step list is clickable during the pass: {hits:?}"
+                );
+            } else if held {
+                released = true;
+                assert!(hits.contains(&Action::Close), "the window stays shut");
+                assert!(
+                    hits.contains(&Action::DialogClose),
+                    "going home stays unavailable"
+                );
+                break;
+            }
+        }
+        assert!(held, "the pass was never seen running");
+        assert!(released, "the verdict never released the window");
+    }
+    Ok(())
+}
+
+/// What one preparation costs the head unit, call by call. The first phase is
+/// iteration 1 and reads only; the second is the confirmed pass, and its order
+/// is the design: plant, ask the shell that was raised, take the setting back,
+/// read it back, prove the transport, then read the permission again.
+#[test]
+fn the_head_unit_is_asked_in_this_order() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    head.write(
+        "state/policy",
+        b"true
+
+",
+    )?;
+    let mut app = live_app(&head, INVENTORY)?;
+    app.perform(Action::OpenProgress);
+    wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
+    let before = head.calls().lines().count();
+    app.perform(Action::ProgressNext);
+    wait_for_step(&mut app, PREPARATION, Outcome::Failure)?;
+    let all = head.calls();
+    let check: Vec<_> = all.lines().skip(before).collect();
+    println!(
+        "--- итерация 1 ---
+{}",
+        check.join(
+            "
+"
+        )
+    );
+    assert_eq!(
+        check,
+        [
+            "devices -l",
+            "-d get-serialno",
+            "-t 1 get-serialno",
+            "-t 1 shell am get-current-user",
+            "-t 1 shell getprop sys.config.app_install_disabled",
+        ],
+        "iteration 1 reads the user and the policy and writes nothing"
+    );
+
+    let mark = all.lines().count();
+    app.perform(Action::ProgressInspect(PREPARATION));
+    app.perform(Action::PrepareHeadUnit);
+    wait_for_stage(&mut app)?;
+    let all = head.calls();
+    let pass: Vec<_> = all.lines().skip(mark).collect();
+    let pass: Vec<_> = pass
+        .iter()
+        .map(|line| {
+            // The payload is one argument; naming it here would bury the order.
+            if line.contains("settings put global") {
+                "-t 1 shell settings put global hidden_api_blacklist_exemptions <payload>"
+                    .to_owned()
+            } else {
+                (*line).to_owned()
+            }
+        })
+        .collect();
+    println!(
+        "--- проход ---
+{}",
+        pass.join(
+            "
+"
+        )
+    );
+    // What follows the last line belongs to the next stage: the workflow has
+    // moved on and probes the head unit again on its own.
+    assert_eq!(
+        &pass[..12],
+        [
+            "devices -l",
+            "-d get-serialno",
+            "-t 1 get-serialno",
+            "-t 1 shell getprop sys.config.app_install_disabled",
+            "-t 1 shell settings put global hidden_api_blacklist_exemptions <payload>",
+            "-t 1 shell toybox nc -w 10 127.0.0.1 4321",
+            "-t 1 shell settings delete global hidden_api_blacklist_exemptions",
+            "-t 1 shell settings get global hidden_api_blacklist_exemptions",
+            "-t 1 get-serialno",
+            "-t 1 shell getprop sys.config.app_install_disabled",
+            "-t 1 shell am get-current-user",
+            "-t 1 shell getprop sys.config.app_install_disabled",
+        ],
+        "the pass plants, asks the shell, settles, reads back and proves the transport"
+    );
     Ok(())
 }

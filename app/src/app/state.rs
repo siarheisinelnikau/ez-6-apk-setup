@@ -100,6 +100,11 @@ pub(super) struct PackageRequest {
     pub(super) step: usize,
     pub(super) cancelled: Arc<AtomicBool>,
     pub(super) policy_attempt: Option<u8>,
+    /// The one confirmed pass of the preparation: one button, one worker, and
+    /// a window that takes no clicks until the head unit has answered it.
+    /// A read-only check is not this — the operator may cancel or look away
+    /// from one, and the pass holds the window.
+    pub(super) confirmed: bool,
 }
 
 impl PackageRequest {
@@ -109,6 +114,7 @@ impl PackageRequest {
             step,
             cancelled: Arc::new(AtomicBool::new(false)),
             policy_attempt: None,
+            confirmed: false,
         }
     }
 }

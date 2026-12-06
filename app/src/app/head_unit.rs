@@ -440,7 +440,8 @@ impl App {
         let approved_transport = self.maintenance.install_transport;
         self.next_install_request = self.next_install_request.wrapping_add(1);
         let request = self.next_install_request;
-        let pending = PackageRequest::new(request, PREPARATION);
+        let mut pending = PackageRequest::new(request, PREPARATION);
+        pending.confirmed = true;
         self.maintenance.install = Some(pending);
         self.log_text(
             "> Preparation entered: the firmware setting and the install policy.",
@@ -685,15 +686,6 @@ impl App {
             pending.policy_attempt = Some(1);
         }
         let cancelled = Arc::clone(&pending.cancelled);
-        let previous = self.maintenance.preparation;
-        use crate::maintenance::preparation::Operations;
-        let retry_reading = previous.operations == Operations::not_run()
-            || previous.operations == Operations::skipped();
-        let read_only_denial = !retry_reading
-            || matches!(
-                previous.policy,
-                Policy::Unconfirmed | Policy::BlockedReadOnly
-            );
         self.maintenance.install = Some(pending);
         if step == INSTALL {
             self.log_text(
@@ -729,8 +721,6 @@ impl App {
                             adb.check_install_permission(
                                 transport,
                                 &cancelled,
-                                read_only_denial,
-                                retry_reading,
                                 |attempt| sender.send(Event::PolicyReadRetry { request, attempt }),
                                 &mut log,
                             )
@@ -816,11 +806,6 @@ impl App {
                     Policy::Blocked,
                     "< Permission check exited: firmware denied ADB. The two operations are owed.",
                     "< Выход из проверки допуска. Прошивка запретила установку. Две операции ждут подтверждения.",
-                ),
-                Err(HeadUnitError::InstallBlocked(InstallBlock::FirmwareDeniedReadOnly)) => (
-                    Policy::BlockedReadOnly,
-                    "< Permission check exited: firmware denied ADB. No system settings changed.",
-                    "< Выход из проверки допуска. Прошивка запретила установку. Настройки не менялись.",
                 ),
                 Err(HeadUnitError::InstallBlocked(InstallBlock::UserUnavailable)) => (
                     Policy::UserUnavailable,

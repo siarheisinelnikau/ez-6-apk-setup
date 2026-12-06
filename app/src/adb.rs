@@ -824,21 +824,20 @@ impl Adb {
         let transport = transport.to_string();
         let target = ["-t", transport.as_str()];
         self.require_install_user(target, log)?;
-        match self.read_install_flag(target, SHELL_TIMEOUT, log)? {
+        match self.read_install_flag_retries(target, None, &mut |_| {}, log)? {
             Some(false) => Ok(()),
             Some(true) => Err(InstallBlock::FirmwareDenied.into()),
             None => Err(InstallBlock::PolicyUnknown.into()),
         }
     }
 
-    /// Retry the read-only preparation check. A denial found on retry provides
-    /// an explanation for stopping and cannot authorize a different operation.
+    /// The read-only preparation check: the flag, read again when the head unit
+    /// does not answer it. The retry callback reports the attempt to the window,
+    /// and a cancelled check stops between the reads rather than inside one.
     pub fn check_install_permission(
         &self,
         transport: u64,
         cancelled: &AtomicBool,
-        read_only_denial: bool,
-        attempts_allowed: bool,
         mut retry: impl FnMut(u8),
         log: &mut impl FnMut(String),
     ) -> Result<InstallStageOutcome> {
@@ -848,28 +847,53 @@ impl Adb {
             return Ok(InstallStageOutcome::Cancelled);
         }
         self.require_install_user(target, log)?;
-        let attempts = if attempts_allowed { POLICY_ATTEMPTS } else { 1 };
-        for attempt in 1..=attempts {
-            if cancelled.load(Ordering::Acquire) {
-                return Ok(InstallStageOutcome::Cancelled);
-            }
+        let answer = self.read_install_flag_retries(
+            target,
+            Some(cancelled),
+            &mut |attempt| retry(attempt),
+            log,
+        )?;
+        if cancelled.load(Ordering::Acquire) {
+            // The stop is noticed between the reads: a read already on the wire
+            // is answered, and the next one is not started.
+            return Ok(InstallStageOutcome::Cancelled);
+        }
+        match answer {
+            Some(false) => Ok(InstallStageOutcome::Complete),
+            Some(true) => Err(InstallBlock::FirmwareDenied.into()),
+            None => Err(InstallBlock::PolicyUnknown.into()),
+        }
+    }
+
+    /// Read the install flag, reading it again when the head unit does not
+    /// answer. A command that fails, an empty answer and an answer this program
+    /// cannot read are all "no answer yet", and over USB that is the expected
+    /// one rather than an error: the car is asked up to
+    /// `POLICY_ATTEMPTS` times, with `POLICY_RETRY_DELAY` between the reads.
+    ///
+    /// A denial is an answer whatever read produced it, so it ends the loop at
+    /// once — the retry is about the flag not coming back, not about the answer
+    /// being suspect.
+    fn read_install_flag_retries(
+        &self,
+        target: [&str; 2],
+        cancelled: Option<&AtomicBool>,
+        mut retry: impl FnMut(u8),
+        log: &mut impl FnMut(String),
+    ) -> Result<Option<bool>> {
+        for attempt in 1..=POLICY_ATTEMPTS {
             if attempt > 1 {
                 retry(attempt);
                 std::thread::sleep(POLICY_RETRY_DELAY);
-                if cancelled.load(Ordering::Acquire) {
-                    return Ok(InstallStageOutcome::Cancelled);
+                if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                    return Ok(None);
                 }
             }
-            match self.read_install_flag(target, POLICY_READ_TIMEOUT, log) {
-                Ok(Some(false)) => return Ok(InstallStageOutcome::Complete),
-                Ok(Some(true)) if attempt > 1 || read_only_denial => {
-                    return Err(InstallBlock::FirmwareDeniedReadOnly.into());
-                }
-                Ok(Some(true)) => return Err(InstallBlock::FirmwareDenied.into()),
-                Ok(None) | Err(_) => (),
+            if let Some(answer) = self.read_install_flag(target, POLICY_READ_TIMEOUT, log)? {
+                return Ok(Some(answer));
             }
         }
-        Err(InstallBlock::PolicyUnknown.into())
+        Ok(None)
     }
 
     fn require_install_user(&self, target: [&str; 2], log: &mut impl FnMut(String)) -> Result<()> {

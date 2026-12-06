@@ -42,6 +42,17 @@ impl App {
                             !request.cancelled.load(std::sync::atomic::Ordering::Relaxed)
                         }),
                 installing: running && self.maintenance.install.is_some(),
+                // The confirmed pass holds the window: a click that closes the
+                // app or walks to another step is a click the operator did not
+                // mean to make while the head unit is being written to. It is
+                // released by the verdict, errors and rollbacks included, since
+                // the verdict is what ends the request.
+                locked: running
+                    && self
+                        .maintenance
+                        .install
+                        .as_ref()
+                        .is_some_and(|request| request.confirmed),
                 policy_attempt: self
                     .maintenance
                     .install
