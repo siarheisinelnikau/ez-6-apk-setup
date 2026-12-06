@@ -12,7 +12,7 @@ pub(super) struct InstallFile {
     pub(super) digest: [u8; 32],
 }
 
-/// Run the policy check or a user-confirmed installation. A started ADB
+/// Run a user-confirmed installation. A started ADB
 /// install may finish on the device even if the host loses its answer.
 pub(super) fn install_stage(
     adb: &adb::Adb,
@@ -28,10 +28,6 @@ pub(super) fn install_stage(
         return Ok(Cancelled);
     }
     match step {
-        PREPARATION => {
-            adb.install_ready(transport, log)?;
-            Ok(Complete)
-        }
         INSTALL => {
             ensure!(
                 !work.is_empty(),
@@ -684,8 +680,20 @@ impl App {
         let approved_transport = self.maintenance.install_transport;
         self.next_install_request = self.next_install_request.wrapping_add(1);
         let request = self.next_install_request;
-        let pending = PackageRequest::new(request, step);
+        let mut pending = PackageRequest::new(request, step);
+        if step == PREPARATION {
+            pending.policy_attempt = Some(1);
+        }
         let cancelled = Arc::clone(&pending.cancelled);
+        let previous = self.maintenance.preparation;
+        use crate::maintenance::preparation::Operations;
+        let retry_reading = previous.operations == Operations::not_run()
+            || previous.operations == Operations::skipped();
+        let read_only_denial = !retry_reading
+            || matches!(
+                previous.policy,
+                Policy::Unconfirmed | Policy::BlockedReadOnly
+            );
         self.maintenance.install = Some(pending);
         if step == INSTALL {
             self.log_text(
@@ -717,9 +725,20 @@ impl App {
                                 "The approved USB connection changed. Recheck the head unit".into(),
                             ));
                         }
-                        let outcome = install_stage(
-                            &adb, &serial, transport, step, &work, &cancelled, &mut log,
-                        )
+                        let outcome = if step == PREPARATION {
+                            adb.check_install_permission(
+                                transport,
+                                &cancelled,
+                                read_only_denial,
+                                retry_reading,
+                                |attempt| sender.send(Event::PolicyReadRetry { request, attempt }),
+                                &mut log,
+                            )
+                        } else {
+                            install_stage(
+                                &adb, &serial, transport, step, &work, &cancelled, &mut log,
+                            )
+                        }
                         .map_err(|error| {
                             error.downcast_ref::<InstallBlock>().map_or_else(
                                 || HeadUnitError::Operation(format!("{error:#}")),
@@ -790,13 +809,18 @@ impl App {
                 ),
                 Ok(InstallStageOutcome::Cancelled) => (
                     Policy::Unread,
-                    "< Permission check exited: cancelled. Nothing was read.",
-                    "< Выход из проверки допуска. Отменено, ничего не прочитано.",
+                    "< Permission check exited: cancelled. No system settings changed.",
+                    "< Выход из проверки допуска. Отменено. Настройки не менялись.",
                 ),
                 Err(HeadUnitError::InstallBlocked(InstallBlock::FirmwareDenied)) => (
                     Policy::Blocked,
                     "< Permission check exited: firmware denied ADB. The two operations are owed.",
                     "< Выход из проверки допуска. Прошивка запретила установку. Две операции ждут подтверждения.",
+                ),
+                Err(HeadUnitError::InstallBlocked(InstallBlock::FirmwareDeniedReadOnly)) => (
+                    Policy::BlockedReadOnly,
+                    "< Permission check exited: firmware denied ADB. No system settings changed.",
+                    "< Выход из проверки допуска. Прошивка запретила установку. Настройки не менялись.",
                 ),
                 Err(HeadUnitError::InstallBlocked(InstallBlock::UserUnavailable)) => (
                     Policy::UserUnavailable,
@@ -805,8 +829,8 @@ impl App {
                 ),
                 Err(HeadUnitError::InstallBlocked(InstallBlock::PolicyUnknown)) => (
                     Policy::Unconfirmed,
-                    "< Permission check exited: the policy did not answer. Nothing was read.",
-                    "< Выход из проверки допуска. Политика не ответила. Ничего не прочитано.",
+                    "< Permission check exited: access unconfirmed. No system settings changed.",
+                    "< Выход из проверки допуска. Допуск не подтверждён. Настройки не менялись.",
                 ),
                 Err(_) => (
                     Policy::Unread,

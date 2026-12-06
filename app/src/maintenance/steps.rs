@@ -132,6 +132,8 @@ pub struct StepView {
     pub reading_packages: bool,
     /// The installation stops after its current operation.
     pub stopping: bool,
+    /// Attempt number for the read-only policy check.
+    pub policy_attempt: Option<u8>,
     /// A check after this step stopped the transfer of the APKs.
     pub stopped_later: bool,
     /// The firmware refused while the policy already read `false`: the
@@ -154,10 +156,19 @@ impl StepView {
             blocked: false,
             reading_packages: false,
             stopping: false,
+            policy_attempt: None,
             stopped_later: false,
             policy_already_allows: false,
             preparation: Preparation::new(),
         }
+    }
+
+    pub fn policy_only(&self) -> bool {
+        self.policy_attempt.is_some()
+            || matches!(
+                self.preparation.policy,
+                Policy::BlockedReadOnly | Policy::Unconfirmed | Policy::UserUnavailable
+            )
     }
 
     /// The outcome of one row of the step's card.
@@ -165,7 +176,7 @@ impl StepView {
         match index {
             0 => match self.preparation.policy {
                 Policy::Allowed => Outcome::Success,
-                Policy::Blocked => Outcome::Failure,
+                Policy::Blocked | Policy::BlockedReadOnly => Outcome::Failure,
                 Policy::Unconfirmed | Policy::UserUnavailable => Outcome::Failure,
                 Policy::Unread => Outcome::Pending,
             },
@@ -671,6 +682,12 @@ impl Step for PreparationStep {
                 "Прошивка запрещает установку APK через ADB.",
             );
         }
+        if view.policy_attempt.is_some() && view.outcome == Outcome::Pending {
+            return text(
+                "Checking the install flag. Read-only.",
+                "Проверяем флаг установки. Только чтение.",
+            );
+        }
         match view.outcome {
             Outcome::Pending if view.cancelled => CHECK_CANCELLED,
             Outcome::Pending if view.running && view.stopping => text(
@@ -692,6 +709,10 @@ impl Step for PreparationStep {
             Outcome::Failure if view.preparation.policy == Policy::UserUnavailable => text(
                 "Authorized ADB and Android user 0 required.",
                 "Нужны авторизация ADB и пользователь Android 0.",
+            ),
+            Outcome::Failure if view.preparation.policy == Policy::Unconfirmed => text(
+                "Could not read the install flag. Installation stopped.",
+                "Не удалось прочитать флаг. Установка остановлена.",
             ),
             Outcome::Failure => text(
                 "The head unit still refuses. Read the command log\nfor what it answered.",
@@ -740,20 +761,24 @@ impl Step for PreparationStep {
             let (status, tone) = match view.preparation.policy {
                 Policy::Unread => (POLICY_UNREAD, Tone::Muted),
                 Policy::Allowed => (POLICY_OFF, Tone::Good),
-                Policy::Blocked => (POLICY_ON, Tone::Bad),
+                Policy::Blocked | Policy::BlockedReadOnly => (POLICY_ON, Tone::Bad),
                 Policy::Unconfirmed => (POLICY_UNCONFIRMED, Tone::Warning),
                 Policy::UserUnavailable => (POLICY_UNREAD, Tone::Muted),
             };
             if view.running && view.outcome == Outcome::Pending {
-                return if view.stopping {
-                    Row::new(text("Stopping", "Останавливаем"), Tone::Warning)
-                } else {
-                    Row::new(text("Checking", "Проверяем"), Tone::Accent)
+                return match view.policy_attempt {
+                    _ if view.stopping => {
+                        Row::new(text("Stopping", "Останавливаем"), Tone::Warning)
+                    }
+                    Some(2) => Row::new(text("Retry 2/3", "Повтор 2/3"), Tone::Warning),
+                    Some(3) => Row::new(text("Retry 3/3", "Повтор 3/3"), Tone::Warning),
+                    _ => Row::new(text("Checking", "Проверяем"), Tone::Accent),
                 };
             }
             return Row::new(status, tone);
         }
         let (status, tone) = match outcome {
+            _ if view.policy_only() => (text("Not run", "Не запускалось"), Tone::Muted),
             Outcome::Success => (DONE, Tone::Good),
             Outcome::Skipped => (NOT_RUN, Tone::Muted),
             Outcome::Failure => (FAILED, Tone::Bad),

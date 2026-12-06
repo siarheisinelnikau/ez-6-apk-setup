@@ -5,7 +5,9 @@
 //! argument of `adb shell password` and on the stdin of shell commands) and
 //! never reaches a log line.
 
-use crate::model::{data_dir, write_atomic, Device, DeviceScan, InstallBlock, DEFAULT_PASSWORD};
+use crate::model::{
+    data_dir, write_atomic, Device, DeviceScan, InstallBlock, InstallStageOutcome, DEFAULT_PASSWORD,
+};
 use crate::unlock::{self, Unlock};
 use anyhow::{ensure, Context, Result};
 use std::collections::BTreeMap;
@@ -32,6 +34,9 @@ const BUNDLED_ADB_VERSION: &str = env!("BUNDLED_ADB_VERSION");
 /// Shell commands time out faster than the connection checks: a lost head
 /// unit should be reported instead of blocking the stage.
 const SHELL_TIMEOUT: Duration = Duration::from_secs(15);
+const POLICY_ATTEMPTS: u8 = 3;
+const POLICY_READ_TIMEOUT: Duration = Duration::from_secs(4);
+const POLICY_RETRY_DELAY: Duration = Duration::from_millis(350);
 /// What an installation is given before its size is counted: the head unit
 /// copies the APK into the session, optimizes it, and publishes the package.
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(180);
@@ -818,18 +823,72 @@ impl Adb {
     pub fn install_ready(&self, transport: u64, log: &mut impl FnMut(String)) -> Result<()> {
         let transport = transport.to_string();
         let target = ["-t", transport.as_str()];
+        self.require_install_user(target, log)?;
+        match self.read_install_flag(target, SHELL_TIMEOUT, log)? {
+            Some(false) => Ok(()),
+            Some(true) => Err(InstallBlock::FirmwareDenied.into()),
+            None => Err(InstallBlock::PolicyUnknown.into()),
+        }
+    }
+
+    /// Retry the read-only preparation check. A denial found on retry provides
+    /// an explanation for stopping and cannot authorize a different operation.
+    pub fn check_install_permission(
+        &self,
+        transport: u64,
+        cancelled: &AtomicBool,
+        read_only_denial: bool,
+        attempts_allowed: bool,
+        mut retry: impl FnMut(u8),
+        log: &mut impl FnMut(String),
+    ) -> Result<InstallStageOutcome> {
+        let transport = transport.to_string();
+        let target = ["-t", transport.as_str()];
+        if cancelled.load(Ordering::Acquire) {
+            return Ok(InstallStageOutcome::Cancelled);
+        }
+        self.require_install_user(target, log)?;
+        let attempts = if attempts_allowed { POLICY_ATTEMPTS } else { 1 };
+        for attempt in 1..=attempts {
+            if cancelled.load(Ordering::Acquire) {
+                return Ok(InstallStageOutcome::Cancelled);
+            }
+            if attempt > 1 {
+                retry(attempt);
+                std::thread::sleep(POLICY_RETRY_DELAY);
+                if cancelled.load(Ordering::Acquire) {
+                    return Ok(InstallStageOutcome::Cancelled);
+                }
+            }
+            match self.read_install_flag(target, POLICY_READ_TIMEOUT, log) {
+                Ok(Some(false)) => return Ok(InstallStageOutcome::Complete),
+                Ok(Some(true)) if attempt > 1 || read_only_denial => {
+                    return Err(InstallBlock::FirmwareDeniedReadOnly.into());
+                }
+                Ok(Some(true)) => return Err(InstallBlock::FirmwareDenied.into()),
+                Ok(None) | Err(_) => (),
+            }
+        }
+        Err(InstallBlock::PolicyUnknown.into())
+    }
+
+    fn require_install_user(&self, target: [&str; 2], log: &mut impl FnMut(String)) -> Result<()> {
         let user = self.shell_for(target, &["am", "get-current-user"], "", SHELL_TIMEOUT, log)?;
         ensure!(exact_stdout(&user, b"0"), InstallBlock::UserUnavailable);
-        let policy =
-            self.shell_for(target, &["getprop", INSTALL_POLICY], "", SHELL_TIMEOUT, log)?;
-        if exact_stdout(&policy, b"true") {
-            return Err(InstallBlock::FirmwareDenied.into());
-        }
-        ensure!(
-            exact_stdout(&policy, unlock::PROPERTY_OFF.as_bytes()),
-            InstallBlock::PolicyUnknown
-        );
         Ok(())
+    }
+
+    fn read_install_flag(
+        &self,
+        target: [&str; 2],
+        timeout: Duration,
+        log: &mut impl FnMut(String),
+    ) -> Result<Option<bool>> {
+        let policy = self.shell_for(target, &["getprop", INSTALL_POLICY], "", timeout, log)?;
+        if exact_stdout(&policy, b"true") {
+            return Ok(Some(true));
+        }
+        Ok(exact_stdout(&policy, unlock::PROPERTY_OFF.as_bytes()).then_some(false))
     }
 
     /// Stream directly through Android's installer. Keep the approved default

@@ -307,6 +307,16 @@ exit /b 0
 :getprop
 if "%~5"=="ro.build.version.sdk" goto :sdk
 if not "%~5"=="@@PROPERTY@@" exit /b 99
+if exist "state\policy-error-once" (
+  del "state\policy-error-once"
+  echo Policy read failed 1>&2
+  exit /b 1
+)
+if exist "state\policy-once" (
+  type "state\policy-once"
+  del "state\policy-once"
+  exit /b 0
+)
 if exist "state\policy" type "state\policy"
 if exist "state\transport-after-policy" (
   type "state\transport-after-policy" >"state\transport"

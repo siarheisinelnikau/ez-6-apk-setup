@@ -759,21 +759,21 @@ fn denied_unknown_and_wrong_user_stop_before_install() -> Result<()> {
             "0",
             InstallBlock::PolicyUnknown,
             Policy::Unconfirmed,
-            "the policy did not answer",
+            "access unconfirmed",
         ),
         (
             "false\r\ntrue",
             "0",
             InstallBlock::PolicyUnknown,
             Policy::Unconfirmed,
-            "the policy did not answer",
+            "access unconfirmed",
         ),
         (
             "false in warning",
             "0",
             InstallBlock::PolicyUnknown,
             Policy::Unconfirmed,
-            "the policy did not answer",
+            "access unconfirmed",
         ),
         (
             "false",
@@ -800,7 +800,16 @@ fn denied_unknown_and_wrong_user_stop_before_install() -> Result<()> {
             "-t 1 shell am get-current-user",
         ];
         if user == "0" {
-            expected.push("-t 1 shell getprop sys.config.app_install_disabled");
+            let reads = if reason == InstallBlock::PolicyUnknown {
+                3
+            } else {
+                1
+            };
+            expected.extend(std::iter::repeat_n(
+                "-t 1 shell getprop sys.config.app_install_disabled",
+                reads,
+            ));
+            assert_eq!(logged(&app, "Policy flag unreadable"), reads - 1);
         }
         let calls = head.calls();
         assert_eq!(
@@ -839,6 +848,111 @@ fn denied_unknown_and_wrong_user_stop_before_install() -> Result<()> {
         assert!(!head.calls().contains("password"), "{}", head.calls());
         assert!(head.read("installed/com.example.sample.apk").is_empty());
     }
+    Ok(())
+}
+
+#[test]
+fn a_policy_read_error_retries_and_waits_for_install_confirmation() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    head.write("state/policy-error-once", b"1")?;
+    let mut app = live_app(&head, INVENTORY)?;
+    app.perform(Action::OpenProgress);
+    wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
+    app.perform(Action::ProgressNext);
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while app
+        .maintenance
+        .install
+        .as_ref()
+        .and_then(|job| job.policy_attempt)
+        != Some(2)
+    {
+        let event = app
+            .events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
+        app.apply(event);
+    }
+    let Some(ui::DialogView::Progress(view)) = app.view().dialog else {
+        bail!("The read-only retry should be visible in the progress dialog");
+    };
+    assert_eq!(view.policy_attempt, Some(2));
+    wait_for_install_confirmation(&mut app)?;
+    assert_eq!(app.maintenance.preparation.policy, Policy::Allowed);
+    assert_eq!(logged(&app, "Policy flag unreadable"), 1);
+    assert_eq!(
+        head.calls()
+            .matches("shell getprop sys.config.app_install_disabled")
+            .count(),
+        2
+    );
+    assert!(!head.calls().contains(" install "));
+    Ok(())
+}
+
+#[test]
+fn cancelling_the_policy_retry_stops_before_another_read() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    head.write("state/policy", b"\r\n")?;
+    let cancelled = AtomicBool::new(false);
+    let mut retries = Vec::new();
+    let outcome = head.adb().check_install_permission(
+        1,
+        &cancelled,
+        false,
+        true,
+        |attempt| {
+            retries.push(attempt);
+            cancelled.store(true, Ordering::Release);
+        },
+        &mut |_| {},
+    )?;
+    assert_eq!(outcome, InstallStageOutcome::Cancelled);
+    assert_eq!(retries, [2]);
+    let calls = head.calls();
+    assert_eq!(
+        calls
+            .matches("shell getprop sys.config.app_install_disabled")
+            .count(),
+        1
+    );
+    assert!(!calls.contains(" install "));
+    Ok(())
+}
+
+#[test]
+fn a_block_reported_after_a_retried_read_never_offers_system_changes() -> Result<()> {
+    let _graphics = GdiPlus::start()?;
+    let head = adb::emulator::Head::fresh()?;
+    head.write("state/policy-once", b"unreadable\r\n")?;
+    head.write("state/policy", b"true\r\n")?;
+    let mut app = live_app(&head, INVENTORY)?;
+    app.perform(Action::OpenProgress);
+    wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
+    app.perform(Action::ProgressNext);
+    wait_for_step(&mut app, PREPARATION, Outcome::Failure)?;
+
+    for action in [Action::ProgressInspect(PREPARATION), Action::ProgressRetry] {
+        app.perform(action);
+        wait_for_step(&mut app, PREPARATION, Outcome::Failure)?;
+        assert_eq!(
+            app.maintenance.install_block,
+            Some(InstallBlock::FirmwareDeniedReadOnly)
+        );
+        assert_eq!(app.maintenance.preparation.policy, Policy::BlockedReadOnly);
+        assert!(!app.maintenance.preparation.awaiting_confirmation());
+        app.mark_dirty();
+        assert!(app.render_surface(ui::WIDTH, ui::HEIGHT, Some(1.)));
+        assert!(app
+            .hits
+            .iter()
+            .any(|hit| hit.action == Action::ProgressRetry));
+        assert!(!app
+            .hits
+            .iter()
+            .any(|hit| hit.action == Action::PrepareHeadUnit));
+    }
+    assert!(!head.calls().contains(" install "));
     Ok(())
 }
 

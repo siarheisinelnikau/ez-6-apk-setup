@@ -99,6 +99,7 @@ pub(super) struct PackageRequest {
     pub(super) id: u64,
     pub(super) step: usize,
     pub(super) cancelled: Arc<AtomicBool>,
+    pub(super) policy_attempt: Option<u8>,
 }
 
 impl PackageRequest {
@@ -107,6 +108,7 @@ impl PackageRequest {
             id,
             step,
             cancelled: Arc::new(AtomicBool::new(false)),
+            policy_attempt: None,
         }
     }
 }

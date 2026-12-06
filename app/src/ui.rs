@@ -237,6 +237,7 @@ pub struct ProgressView<'a> {
     pub checking: bool,
     pub installing: bool,
     pub stopping_install: bool,
+    pub policy_attempt: Option<u8>,
     /// What the two operations of the preparation ended as.
     pub preparation: crate::maintenance::Preparation,
     pub install_block: Option<crate::model::InstallBlock>,

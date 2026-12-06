@@ -40,6 +40,8 @@ pub enum Policy {
     Allowed,
     /// The firmware refuses installation over ADB.
     Blocked,
+    /// A retry confirmed a refusal without authorizing other operations.
+    BlockedReadOnly,
     /// The head unit answered something this program cannot read.
     Unconfirmed,
     /// The shell is not authorized, or the active user is not user 0.

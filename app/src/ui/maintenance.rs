@@ -13,7 +13,10 @@ const RISKY: Text = text("risky", "риск");
 
 impl ProgressView<'_> {
     fn firmware_blocks_install(self) -> bool {
-        !self.demo && self.install_block == Some(InstallBlock::FirmwareDenied)
+        !self.demo
+            && self
+                .install_block
+                .is_some_and(InstallBlock::firmware_denied)
     }
 }
 
@@ -117,7 +120,7 @@ impl Draw<'_> {
             let color = self.color(tone);
             let action = Action::ProgressInspect(step_index);
             // The chip marks the one step that changes the head unit.
-            let risky = step.is_risky();
+            let risky = step.is_risky() && !status_view.policy_only();
             let mut fill = if self.pressed == Some(action) {
                 blend(color, p.window, 52)
             } else if active {
@@ -238,9 +241,10 @@ impl Draw<'_> {
         let step = STEPS[index];
         let selected_current = progress.current() == Some(index);
         let outcome = progress.status(index);
-        let risky = step.is_risky();
+        let showing_preparation = step.is_risky();
         let blocked = index == PREPARATION && view.firmware_blocks_install();
         let view = self.step_view(progress, index, selected_current, view);
+        let risky = showing_preparation && !view.policy_only();
         let (fill, edge) = if blocked {
             (blend(p.bad, p.raised, 30), blend(p.bad, p.outline, 80))
         } else {
@@ -249,7 +253,7 @@ impl Draw<'_> {
         self.canvas.panel(detail, 12., fill, Some(edge));
         let dx = detail.x + 16.;
         let dw = detail.w - 32.;
-        let replay_width = if risky { 0. } else { 115. };
+        let replay_width = if showing_preparation { 0. } else { 115. };
         let title_width = dw - replay_width - if risky { 52. } else { 0. };
         let title = step.title();
         self.text(
@@ -272,7 +276,7 @@ impl Draw<'_> {
                 text("risky", "риск"),
             );
         }
-        if risky {
+        if showing_preparation {
             self.preparation_detail(A::new(dx, detail.y + 47., dw, 294.), &view, step);
             return;
         }
@@ -753,6 +757,9 @@ refused. Restart the head unit and repeat.",
                     let label = match progress.kind() {
                         _ if stopping_install => self.t("Stopping…", "Останавливаем…"),
                         _ if scanning => self.t("Checking USB…", "Проверяем USB…"),
+                        Some(StepKind::Preparation) if view.policy_attempt.is_some() => {
+                            self.t("Reading policy…", "Читаем флаг…")
+                        }
                         Some(StepKind::Preparation) if installing => {
                             self.t("Preparing…", "Готовим…")
                         }
@@ -866,7 +873,8 @@ refused. Restart the head unit and repeat.",
                     // check that would find it again.
                     let prepare = !demo
                         && inspected_step == Some(PREPARATION)
-                        && view.firmware_blocks_install();
+                        && view.firmware_blocks_install()
+                        && view.preparation.awaiting_confirmation();
                     if prepare {
                         self.choice(
                             secondary,
@@ -1111,6 +1119,11 @@ refused. Restart the head unit and repeat.",
             blocked: index == PREPARATION && view.firmware_blocks_install(),
             reading_packages: view.package_checking && current,
             stopping: view.stopping_install && current,
+            policy_attempt: if index == PREPARATION && current {
+                view.policy_attempt
+            } else {
+                None
+            },
             stopped_later: view.install_block.is_some()
                 && progress.status(INSTALL) == Outcome::Failure
                 && progress.status(PREPARATION).succeeded(),

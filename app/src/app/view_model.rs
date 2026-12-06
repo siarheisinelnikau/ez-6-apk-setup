@@ -42,6 +42,12 @@ impl App {
                             !request.cancelled.load(std::sync::atomic::Ordering::Relaxed)
                         }),
                 installing: running && self.maintenance.install.is_some(),
+                policy_attempt: self
+                    .maintenance
+                    .install
+                    .as_ref()
+                    .filter(|_| running)
+                    .and_then(|request| request.policy_attempt),
                 preparation: if running {
                     self.maintenance.preparation
                 } else {

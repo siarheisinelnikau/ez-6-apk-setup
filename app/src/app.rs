@@ -418,6 +418,19 @@ impl App {
     fn apply(&mut self, event: Event) {
         match event {
             Event::Log(entry) => self.log(entry),
+            Event::PolicyReadRetry { request, attempt } => {
+                if let Some(active) = self.maintenance.install.as_mut().filter(|active| {
+                    active.id == request
+                        && active.policy_attempt.is_some()
+                        && !active.cancelled.load(Ordering::Acquire)
+                }) {
+                    active.policy_attempt = Some(attempt);
+                    self.log_text(
+                        &format!("< Policy flag unreadable. Reading again, attempt {attempt}/3."),
+                        &format!("< Флаг не прочитан. Повторяем чтение, попытка {attempt}/3."),
+                    );
+                }
+            }
             Event::AdbClientChecked(adb) => {
                 if let Some(adb) = &adb {
                     self.log(format!("ADB: {}", adb.path.display()));
