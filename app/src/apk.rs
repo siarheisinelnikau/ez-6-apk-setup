@@ -89,6 +89,15 @@ impl Bundle {
             .filter(|(index, _)| *index != self.base)
             .map(|(_, part)| part)
     }
+
+    /// The minimum SDK PackageManager enforces for the whole set: the
+    /// highest minSdkVersion across the base and every split.
+    pub fn effective_min_sdk(&self) -> Option<u32> {
+        self.parts
+            .iter()
+            .filter_map(|part| part.metadata.min_sdk)
+            .max()
+    }
 }
 
 pub fn select_splits<'a>(
@@ -370,7 +379,8 @@ impl Apk {
             if is_bundle {
                 let unpacked = read_bundle_archive(&path)?;
                 size = unpacked.total_size;
-                let base = unpacked.base().metadata.clone();
+                let mut base = unpacked.base().metadata.clone();
+                base.min_sdk = unpacked.effective_min_sdk();
                 bundle = Some(unpacked);
                 return Ok(base);
             }
@@ -808,6 +818,7 @@ pub(crate) mod tests {
         split: Option<&str>,
         required_split_types: Option<&str>,
         split_types: Option<&str>,
+        min_sdk: Option<u32>,
     ) -> Vec<u8> {
         let mut strings: Vec<&str> = MANIFEST_STRINGS.to_vec();
         strings[2] = package;
@@ -839,10 +850,18 @@ pub(crate) mod tests {
             let value = push(Box::leak(types.to_owned().into_boxed_str()), 0);
             attributes.push((NS, name, 0x03, value));
         }
-        let manifest = manifest_with(
+        let mut children = Vec::new();
+        if let Some(minimum) = min_sdk {
+            let element = push("uses-sdk", 0);
+            let name = push("minSdkVersion", 0x0101_020c);
+            children.push(start_element(element, &[(NS, name, 0x10, minimum)]));
+            children.push(end_element(element));
+        }
+        let manifest = manifest_with_children(
             string_pool(&strings, false),
             &[root_resource_map(&ids)],
             &attributes,
+            &children,
         );
         zip_manifest(&manifest)
     }
@@ -864,6 +883,7 @@ pub(crate) mod tests {
             None,
             Some("base__abi,base__density"),
             None,
+            None,
         );
         let arm = bundle_apk(
             "com.example.sample",
@@ -871,6 +891,7 @@ pub(crate) mod tests {
             Some("config.arm64_v8a"),
             None,
             Some("abi"),
+            None,
         );
         let xx = bundle_apk(
             "com.example.sample",
@@ -878,6 +899,7 @@ pub(crate) mod tests {
             Some("config.xxhdpi"),
             None,
             Some("density"),
+            None,
         );
         bundle_archive(&[
             ("base.apk", base),
@@ -888,7 +910,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_bundle_entry_outside_the_archive_is_rejected() -> Result<()> {
-        let base = bundle_apk("com.example.bundle", 123, None, None, None);
+        let base = bundle_apk("com.example.bundle", 123, None, None, None, None);
         let archive = bundle_archive(&[("base.apk", base), ("../evil.apk", vec![0])]);
         let path = std::env::temp_dir().join(format!(
             "ez6-bundle-slip-{}-{}.apkm",
@@ -906,6 +928,40 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// PackageManager enforces the highest minSdkVersion across base and
+    /// splits, so the head unit compatibility check must see the same number.
+    #[test]
+    fn a_bundle_reports_the_highest_min_sdk_across_base_and_splits() -> Result<()> {
+        let base = bundle_apk("com.example.bundle", 123, None, None, None, Some(21));
+        let arm = bundle_apk(
+            "com.example.bundle",
+            123,
+            Some("config.arm64_v8a"),
+            None,
+            Some("abi"),
+            Some(33),
+        );
+        let archive = bundle_archive(&[("base.apk", base), ("split_config.arm64_v8a.apk", arm)]);
+        let path = std::env::temp_dir().join(format!(
+            "ez6-bundle-minsdk-{}-{}.apkm",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+        ));
+        fs::write(&path, archive)?;
+        let apk = Apk::from_path(path.clone());
+        fs::remove_file(path)?;
+        let bundle = apk.bundle.as_ref().context("bundle was not read")?;
+        assert_eq!(bundle.effective_min_sdk(), Some(33));
+        assert_eq!(
+            apk.metadata
+                .as_ref()
+                .map_err(|error| anyhow::anyhow!(error.clone()))?
+                .min_sdk,
+            Some(33)
+        );
+        Ok(())
+    }
+
     #[test]
     fn reads_a_bundle_and_selects_one_abi_and_one_density_split() -> Result<()> {
         let base = bundle_apk(
@@ -914,6 +970,7 @@ pub(crate) mod tests {
             None,
             Some("base__abi,base__density"),
             None,
+            None,
         );
         let arm = bundle_apk(
             "com.example.bundle",
@@ -921,6 +978,7 @@ pub(crate) mod tests {
             Some("config.arm64_v8a"),
             None,
             Some("abi"),
+            None,
         );
         let x86 = bundle_apk(
             "com.example.bundle",
@@ -928,6 +986,7 @@ pub(crate) mod tests {
             Some("config.x86_64"),
             None,
             Some("abi"),
+            None,
         );
         let xx = bundle_apk(
             "com.example.bundle",
@@ -935,6 +994,7 @@ pub(crate) mod tests {
             Some("config.xxhdpi"),
             None,
             Some("density"),
+            None,
         );
         let xxx = bundle_apk(
             "com.example.bundle",
@@ -942,6 +1002,7 @@ pub(crate) mod tests {
             Some("config.xxxhdpi"),
             None,
             Some("density"),
+            None,
         );
         let archive = bundle_archive(&[
             ("base.apk", base),
