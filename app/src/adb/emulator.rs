@@ -35,8 +35,7 @@ impl Head {
         let script = SCRIPT
             .replace("@@SERIAL@@", SERIAL)
             .replace("@@PROPERTY@@", super::INSTALL_POLICY)
-            .replace("@@SETTING@@", super::unlock::SETTING)
-            .replace("@@SCRIPT@@", super::unlock::SCRIPT);
+            .replace("@@SETTING@@", super::unlock::SETTING);
         let head = Self::create(&script)?;
         for folder in [
             "state",
@@ -171,7 +170,6 @@ if exist "state\transport" (
 )
 if not "%~2"=="%transport%" exit /b 91
 if "%~3"=="shell" goto :shell
-if "%~3"=="push" goto :push
 if not "%~3"=="get-serialno" exit /b 91
 if exist "state\transport-serial" (
   type "state\transport-serial"
@@ -196,22 +194,29 @@ goto :shell
 
 :shell
 if not "%~3"=="shell" exit /b 92
+rem The plant arrives as one command carrying the payload, so it is matched
+rem by its first words: cmd compares strings, it does not match patterns.
+set "COMMAND=%~4"
+if "%COMMAND:~0,19%"=="settings put global" goto :armed
 if "%~4"=="id" goto :identity
 if "%~4"=="password" goto :authorize
 if not exist "state\authorized" goto :identity
 if "%~4"=="pm" goto :pm
 if "%~4"=="am" goto :user
 if "%~4"=="getprop" goto :getprop
+if "%~4"=="toybox" goto :raised
 if "%~4"=="settings" goto :setting
-if "%~4"=="sh" goto :prepare
 exit /b 93
 
-:remove
-exit /b 93
+:armed
+rem The plant: one command carrying the payload. The stand-in only needs to
+rem know that the setting is armed; the payload itself belongs to the program.
+>"state\armed" echo 1
+exit /b 0
 
 :identity
 if exist "state\authorized" (
-  echo uid=2000^(shell^) gid=1000^(shell^) context=u:r:shell:s0
+  echo uid=2000^(shell^) gid=2000^(shell^) context=u:r:shell:s0
   exit /b 0
 )
 echo Please enter password
@@ -317,15 +322,12 @@ if exist "state\sdk" (
 )
 exit /b 0
 
-:push
-rem A pushed file arrives quoted; the quoted `for` keeps a name with a space
-rem whole, so the preparation script lands under its own name.
-if not exist "%~4" exit /b 96
-for %%f in ("%~5") do type nul >"pushed\%%~nxf"
-exit /b 0
-
 :setting
 if not "%~7"=="@@SETTING@@" exit /b 98
+if "%~5"=="put" (
+  >"state\armed" echo 1
+  exit /b 0
+)
 if "%~5"=="delete" (
   rem `state\prepare-armed` makes the deletion a no-op, which is
   rem the residue the card has to report.
@@ -342,35 +344,27 @@ if "%~5"=="get" (
 )
 exit /b 98
 
-:prepare
-rem The one call of the preparation file: it plants the payload, raises the
-rem system shell and writes the policy through it. The settlement of the
-rem setting is the program's own `settings` commands, not this script.
-rem Fixtures: `state\prepare-blocked` keeps the policy on,
-`state\prepare-failed` fails the call.
-if not "%~5"=="@@SCRIPT@@" exit /b 97
-if not exist "pushed\ez6-prepare.sh" exit /b 97
+:raised
+rem The transport can change under the pass: the fixture is consumed
+rem here, so the proof after the pass is the one that notices.
 if exist "state\transport-after-script" (
   type "state\transport-after-script" >"state\transport"
   del "state\transport-after-script"
 )
-> "state\armed" echo 1
-if exist "state\prepare-failed" (
-  echo note=the plant failed on this head unit
-  echo prop=true
-  exit /b 1
-)
+rem The raised shell: one connection, and the program feeds its stdin with
+rem `id`, the property, the read-back and `exit`. `state\prepare-blocked` is a
+rem listener that never answers, `state\prepare-failed` a shell that refused.
+if not "%~5"=="nc" exit /b 96
 if exist "state\prepare-blocked" (
-  echo prop=true
-  echo note=the system shell on port 4321 failed to switch the policy
+  echo note=the system shell on port 4321 did not answer
   exit /b 0
 )
+if exist "state\prepare-failed" (
+  echo note=the system shell on port 4321 failed to switch the policy
+  exit /b 1
+)
 >"state\policy" echo false
-echo prop=false
-exit /b 0
-
-:remove
-for %%f in ("%~6") do del /q "pushed\%%~nxf" 2>nul
+echo uid=1000^(system^)
 exit /b 0
 
 :install

@@ -2691,37 +2691,28 @@ fn the_confirmed_preparation_writes_both_operations_and_cleans_up() -> Result<()
     let calls = head.calls();
     let pass = calls.strip_prefix(&before).unwrap_or(&calls).to_owned();
     println!("--- confirmed preparation ---\n{pass}");
-    let push = pass
-        .find(" push ")
-        .unwrap_or_else(|| panic!("the script is uploaded: {pass}"));
-    let script = pass
-        .find("shell sh /data/local/tmp/ez6-prepare.sh")
-        .unwrap_or_else(|| panic!("the pass runs the script: {pass}"));
-    let removal = pass
-        .find("rm -f /data/local/tmp/ez6-prepare.sh")
-        .unwrap_or_else(|| panic!("the script leaves with the pass: {pass}"));
-    let read_back = pass[script..]
-        .find("shell getprop sys.config.app_install_disabled")
-        .map(|at| script + at)
-        .unwrap_or_else(|| panic!("the verdict is a read-back: {pass}"));
-    // One call of the script: the payload and the raised shell are all that
-    // needs a shell on the car. The settlement is the program's own commands.
-    let script = pass
-        .find("shell sh /data/local/tmp/ez6-prepare.sh")
-        .unwrap_or_else(|| panic!("the script runs: {pass}"));
+    let plant = pass
+        .find("settings put global hidden_api_blacklist_exemptions")
+        .unwrap_or_else(|| panic!("the payload is planted: {pass}"));
+    let session = pass
+        .find("shell toybox nc -w 10 127.0.0.1 4321")
+        .unwrap_or_else(|| panic!("the raised shell is asked: {pass}"));
     let delete = pass
         .find("settings delete global hidden_api_blacklist_exemptions")
         .unwrap_or_else(|| panic!("the settlement removes the setting: {pass}"));
+    let read_back = pass[delete..]
+        .find("shell getprop sys.config.app_install_disabled")
+        .map(|at| delete + at)
+        .unwrap_or_else(|| panic!("the verdict is a read-back: {pass}"));
     assert!(
-        push < script && script < delete && delete < removal && removal < read_back,
-        "upload, script, settlement, removal, read-back: {pass}"
+        plant < session && session < delete && delete < read_back,
+        "plant, session, settlement, read-back: {pass}"
     );
-    assert_eq!(
-        pass.matches("shell sh /data/local/tmp/ez6-prepare.sh")
-            .count(),
-        1,
-        "the script is called once: {pass}"
-    );
+    // Nothing is uploaded and nothing is left on the car: the pass is commands
+    // the program feeds, and the session goes in on their stdin.
+    assert!(!pass.contains(" push "), "{pass}");
+    assert!(!pass.contains("ez6-prepare.sh"), "{pass}");
+    assert!(!pass.contains(" rm "), "{pass}");
 
     assert_eq!(
         app.maintenance.preparation.policy,
@@ -2779,11 +2770,11 @@ fn a_payload_left_armed_fails_the_setting_and_stops_the_run() -> Result<()> {
     // answered for both settings by its own commands.
     let calls = head.calls();
     assert!(
-        calls.contains("shell sh /data/local/tmp/ez6-prepare.sh"),
+        calls.contains("settings put global hidden_api_blacklist_exemptions"),
         "{calls}"
     );
     assert!(
-        calls.contains("shell settings get global hidden_api_blacklist_exemptions"),
+        calls.contains("settings get global hidden_api_blacklist_exemptions"),
         "{calls}"
     );
     // Both the script's note and the host's reason name the residue.
@@ -2818,7 +2809,7 @@ fn a_preparation_the_head_unit_refuses_reports_the_refusal() -> Result<()> {
         Outcome::Failure
     );
     assert!(
-        logged(&app, "failed to switch") >= 1,
+        logged(&app, "did not answer") >= 1,
         "{}",
         app.logs.join(
             "
@@ -2872,23 +2863,15 @@ fn a_cancelled_preparation_still_cleans_up_what_it_planted() -> Result<()> {
     }
     let calls = head.calls();
     println!("--- cancelled preparation ---\n{calls}");
-    // The stop is noticed by the worker, but the pass itself is one command
-    // and its cleanup is inside it: the car keeps neither the script nor a
-    // payload the next start would replay.
-    assert_eq!(
-        calls
-            .matches("shell sh /data/local/tmp/ez6-prepare.sh")
-            .count(),
-        1,
-        "the script ran once: {calls}"
+    // The stop is noticed between the commands, and the settlement still
+    // runs: the car keeps no payload the next start would replay.
+    assert!(
+        calls.contains("settings put global hidden_api_blacklist_exemptions"),
+        "the plant ran: {calls}"
     );
     assert!(
         calls.contains("settings delete global hidden_api_blacklist_exemptions"),
         "the settlement ran: {calls}"
-    );
-    assert!(
-        calls.contains("rm -f /data/local/tmp/ez6-prepare.sh"),
-        "{calls}"
     );
     assert!(!calls.contains(" install "), "{calls}");
     Ok(())
@@ -2943,17 +2926,14 @@ fn a_plant_that_exits_unsuccessfully_is_judged_by_the_read_back() -> Result<()> 
     wait_for_stage(&mut app)?;
     let calls = head.calls();
     println!("--- failed plant ---\n{calls}");
-    // The settlement ran after the failed script, and the script left with it.
-    let script = calls
-        .find("shell sh /data/local/tmp/ez6-prepare.sh")
-        .unwrap_or_else(|| panic!("the script ran: {calls}"));
+    // The settlement ran after the failed plant: the car is clean either way.
+    let plant = calls
+        .find("settings put global hidden_api_blacklist_exemptions")
+        .unwrap_or_else(|| panic!("the plant ran: {calls}"));
     let delete = calls
         .find("settings delete global hidden_api_blacklist_exemptions")
         .unwrap_or_else(|| panic!("the settlement runs after a failed plant: {calls}"));
-    let removal = calls
-        .find("rm -f /data/local/tmp/ez6-prepare.sh")
-        .unwrap_or_else(|| panic!("the script leaves: {calls}"));
-    assert!(script < delete && delete < removal, "{calls}");
+    assert!(plant < delete, "{calls}");
     // The setting was planted and cleaned, so that iteration is done; the
     // policy never changed, so that one failed. The exit code decided nothing.
     assert_eq!(
@@ -3117,6 +3097,8 @@ fn the_preparation_rolls_back_in_every_outcome() -> Result<()> {
             install_policy: Outcome::Success,
             installs: false,
         },
+        // The stop is noticed between the commands: the payload is planted and
+        // cleaned, the raised shell is never asked, and the policy is unchanged.
         Case {
             name: "the operator cancels the pass",
             policy: "true",
@@ -3124,8 +3106,8 @@ fn the_preparation_rolls_back_in_every_outcome() -> Result<()> {
             cancel: true,
             swap_transport: false,
             settings: Outcome::Success,
-            install_policy: Outcome::Success,
-            installs: true,
+            install_policy: Outcome::Failure,
+            installs: false,
         },
         Case {
             name: "the USB transport changes during the pass",
@@ -3184,12 +3166,11 @@ fn the_preparation_rolls_back_in_every_outcome() -> Result<()> {
         let card_settings = preparation.row(&view, 1).status.get(Language::Russian);
         let card_policy = preparation.row(&view, 2).status.get(Language::Russian);
         let reached_install = app.maintenance.steps().current() == Some(INSTALL);
-        let script_left = !head.read("pushed/ez6-prepare.sh").is_empty();
         let armed = !head.read("state/armed").is_empty();
-        let pushes = calls.matches(" push ").count();
-        let scripts = calls
-            .matches("shell sh /data/local/tmp/ez6-prepare.sh")
+        let plants = calls
+            .matches("settings put global hidden_api_blacklist_exemptions")
             .count();
+        let sessions = calls.matches("toybox nc -w 10 127.0.0.1 4321").count();
         let settles = calls
             .matches("settings delete global hidden_api_blacklist_exemptions")
             .count();
@@ -3198,10 +3179,9 @@ fn the_preparation_rolls_back_in_every_outcome() -> Result<()> {
             println!("--- {} ---\n{calls}", case.name);
         }
         report.push_str(&format!(
-            "\n{:<44} policy={:<5} push={pushes} script={scripts} settle={settles} | file={:<4} armed={:<5} | card: {card_settings} / {card_policy} | step={:?} install={reached_install}\n",
+            "\n{:<44} policy={:<5} plant={plants} session={sessions} settle={settles} | armed={:<5} | card: {card_settings} / {card_policy} | step={:?} install={reached_install}\n",
             case.name,
             case.policy,
-            if script_left { "LEFT" } else { "gone" },
             if armed { "ARMED" } else { "clean" },
             app.maintenance.steps().status(PREPARATION),
         ));
@@ -3237,15 +3217,17 @@ fn the_preparation_rolls_back_in_every_outcome() -> Result<()> {
         );
         // A head unit that already allows installation is never touched.
         assert_eq!(
-            pushes,
+            plants,
             if case.policy == "false" { 0 } else { 1 },
-            "{}: the pushes",
+            "{}: the plant",
             case.name
         );
-        if pushes == 1 {
-            // The script is called once: the payload and the raised shell are
-            // all that needs a shell on the car.
-            assert_eq!(scripts, 1, "{}: the script", case.name);
+        if plants == 1 {
+            // The raised shell is asked once per pass — unless the operator
+            // stopped the pass between the plant and the ask, which is the one
+            // point a running command does not cover.
+            let expected = if case.cancel { 0 } else { 1 };
+            assert_eq!(sessions, expected, "{}: the session", case.name);
             // The settlement runs whenever the script did — that is the
             // promise the guard type makes, and it holds on a cancellation
             // too. A residue costs one more delete, and nothing else.
@@ -3254,9 +3236,13 @@ fn the_preparation_rolls_back_in_every_outcome() -> Result<()> {
             let residue = case.fixtures.iter().any(|(name, _)| name.contains("armed"));
             let expected = if residue || case.swap_transport { 2 } else { 1 };
             assert_eq!(settles, expected, "{}: the settlement", case.name);
-            // The script is a delivery vehicle and leaves with the pass, in
-            // every outcome including a changed transport.
-            assert!(!script_left, "{}: the script is left on the car", case.name);
+            // Nothing is uploaded and the car keeps no file at all.
+            assert!(!calls.contains(" push "), "{}: the upload", case.name);
+            assert!(
+                head.read("pushed/ez6-prepare.sh").is_empty(),
+                "{}: the car keeps a file",
+                case.name
+            );
         }
         // The payload stays armed only where a fixture asked for it.
         let residue = case.fixtures.iter().any(|(name, _)| name.contains("armed"));

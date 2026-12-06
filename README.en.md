@@ -107,28 +107,37 @@ version already matches, the step is skipped without reading the flag.
   and one button appears: **Prepare the head unit**. The sub-items have no
   buttons of their own.
 
-One confirmation, one worker and **one call of one script on the head unit**:
-`Assets/ez6-prepare.sh`, which the program uploads, calls, and removes after
-itself. The file holds only what needs a shell on the car — writing the payload
-and speaking to the shell it raises. Removing the setting is two `settings`
-commands the program issues itself, and the read-back it needs anyway is the
-proof, so the settlement costs no extra round trip. The file has two calls, and the order between them is the whole design:
+One confirmation, one worker and **four commands on the head unit, and no file
+on the car at all**: no `push`, no `sh`, no `/data/local/tmp`. The session is fed
+line by line from the host, and the stdin of each command is what reaches the
+shell:
 
 ```
-sh ez6-prepare.sh plant    arm the setting, write the policy, report
-sh ez6-prepare.sh clean    remove the setting again and report
+settings put global hidden_api_blacklist_exemptions $(printf '<payload>')
+toybox nc -w 10 127.0.0.1 4321          ← stdin: id, setprop, getprop, exit
+settings delete global hidden_api_blacklist_exemptions
+settings get global hidden_api_blacklist_exemptions
 ```
+
+The payload is multi-line and a command line cannot carry it, so its lines go as
+escape sequences and `printf` on the head unit turns them back into the value.
+The raised shell is one `toybox nc`, and the program writes that shell's commands
+to the stdin of the call: `id` so the log shows `uid=1000`, the property, the
+read-back, and `exit` so the connection closes instead of holding the call to its
+timeout.
 
 The verdict is always the read-back, never the exit code: the program reads both
-values with its own commands and compares them with what the script printed.
+values with its own commands, and the read-back the settlement needs anyway is
+the proof, so the settlement costs no extra round trip.
 
-The cleanup is a call of its own because it cannot be skipped — a cut-short
-plant, a shell that failed, a worker that stopped early would all leave the
+The settlement is a command of its own because it cannot be skipped — a cut-short
+pass, a shell that failed, a worker that stopped early would all leave the
 setting armed, and an armed setting is what zygote replays at every start of the
 head unit, which is how one came up with a black screen and no ADB. In the code
-that is structure rather than a promise: the cleanup call lives in a guard type
-and runs on every way out of the pass. And `plant` clears a residue an earlier
-cut-short pass left behind before it arms anything.
+that is structure rather than a promise: the settlement lives in a guard type and
+runs on every way out of the pass. And the wait between planting and asking the
+shell belongs to the program, so a cancellation is noticed there rather than
+inside a command.
 
 The framework is not restarted — `ctl.restart zygote` drops USB back to Host, so
 that decision stays with the operator. When the policy already reads off and the
