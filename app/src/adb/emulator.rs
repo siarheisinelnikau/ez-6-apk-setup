@@ -207,6 +207,7 @@ if "%~4"=="getprop" goto :getprop
 if "%~4"=="setprop" goto :setprop
 if "%~4"=="toybox" goto :raised
 if "%~4"=="settings" goto :setting
+if "%~4"=="monkey" goto :monkey
 exit /b 93
 
 :armed
@@ -305,6 +306,11 @@ if exist "state\user" (
 )
 exit /b 0
 
+:monkey
+rem The trigger that makes zygote read the planted setting.
+>"state\monkey-started" echo 1
+exit /b 0
+
 :setprop
 rem The recipe ends with a framework restart. The stand-in has no
 rem framework to restart: it records that it was asked and answers as
@@ -379,6 +385,11 @@ rem The raised shell: one connection, and the program feeds its stdin with
 rem `id`, the property, the read-back and `exit`. `state\prepare-blocked` is a
 rem listener that never answers, `state\prepare-failed` a shell that refused.
 if not "%~5"=="nc" exit /b 96
+if exist "state\prepare-refused-once" (
+  del "state\prepare-refused-once"
+  echo nc: connect: Connection refused 1>&2
+  exit /b 1
+)
 if exist "state\prepare-blocked" (
   echo note=the system shell on port 4321 did not answer
   exit /b 0

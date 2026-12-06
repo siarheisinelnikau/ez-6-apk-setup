@@ -146,6 +146,11 @@ escape sequences and `printf` on the head unit turns them back into the value.
 The `$(printf …)` substitution is wrapped in double quotes: without them the
 head unit's shell word-splits the value on spaces and newlines, and `settings
 put` receives a broken argument list.
+
+If the first `toybox nc` gets `Connection refused`, the pass starts one process
+(`monkey -p com.android.settings … 1`), waits and retries the connection. If the
+second attempt fails too, the settlement still removes the setting, and the
+verdict comes from the repeated flag read — the `nc` exit code decides nothing.
 The raised shell is one `toybox nc`, and the program writes that shell's commands
 to the stdin of the call: `id` so the log shows `uid=1000`, the property, the
 read-back, and `exit` so the connection closes instead of holding the call to its

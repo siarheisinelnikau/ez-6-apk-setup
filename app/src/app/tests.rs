@@ -2972,6 +2972,32 @@ fn a_payload_left_armed_fails_the_setting_and_stops_the_run() -> Result<()> {
     Ok(())
 }
 
+/// If the first connection finds no listener, a process start makes zygote
+/// read the planted setting and the second connection reaches the shell.
+#[test]
+fn a_late_listener_is_started_by_a_process_trigger() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    head.write("state/policy", b"true\r\n")?;
+    head.write("state/prepare-refused-once", b"1\r\n")?;
+    let mut app = live_app(&head, INVENTORY)?;
+    app.perform(Action::OpenProgress);
+    wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
+    app.perform(Action::ProgressNext);
+    wait_for_step(&mut app, PREPARATION, Outcome::Failure)?;
+    app.perform(Action::PrepareHeadUnit);
+    wait_for_stage(&mut app)?;
+    assert_eq!(
+        app.maintenance.steps().status(PREPARATION),
+        Outcome::Success
+    );
+    assert!(head.calls().contains("shell monkey"), "{}", head.calls());
+    assert_eq!(head.calls().matches("toybox nc -w 10").count(), 2);
+    assert_eq!(head.read("state/policy").trim(), "false");
+    assert!(head.read("state/armed").is_empty());
+    assert!(!head.read("state/zygote-restarted").is_empty());
+    Ok(())
+}
+
 /// A payload left by an earlier pass is removed even though the policy
 /// already reads false: the check reports it, and the confirmed cleanup
 /// removes it without planting anything again.
@@ -3536,9 +3562,18 @@ fn the_preparation_rolls_back_in_every_outcome() -> Result<()> {
             case.name
         );
         if plants == 1 {
-            // The raised shell is asked once per pass, and a stop asked for
-            // while the pass runs does not reach it.
-            assert_eq!(sessions, 1, "{}: the session", case.name);
+            // A refused connection gets one process start and one more ask;
+            // a shell that accepted is asked once.
+            let refused = case
+                .fixtures
+                .iter()
+                .any(|(name, _)| name.contains("failed"));
+            assert_eq!(
+                sessions,
+                if refused { 2 } else { 1 },
+                "{}: the session",
+                case.name
+            );
             // The settlement runs whenever the script did — that is the
             // promise the guard type makes, and it holds on a cancellation
             // too. A residue costs one more delete, and nothing else.

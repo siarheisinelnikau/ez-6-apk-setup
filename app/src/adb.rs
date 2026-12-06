@@ -693,8 +693,9 @@ impl Adb {
 
     /// Feed the raised shell: one `toybox nc` on the approved transport, with
     /// the commands on its stdin. A listener that is not there is refused at
-    /// once; `-w 10` bounds one that accepted and never answered, and the
-    /// read-back is the verdict either way.
+    /// once and is an error, so the pass can start a process and ask again;
+    /// `-w 10` bounds one that accepted and never answered, and the read-back
+    /// is the verdict either way.
     fn ask_raised_shell(&self, transport: u64, log: &mut impl FnMut(String)) -> Result<String> {
         let id = transport.to_string();
         let command = unlock::connect();
@@ -706,7 +707,11 @@ impl Adb {
             SHELL_TIMEOUT,
             log,
         ) {
-            Ok(output) => Ok(text(&output)),
+            Ok(output) if output.status.success() => Ok(text(&output)),
+            Ok(output) => Err(anyhow::anyhow!(
+                "The raised shell did not connect: {}",
+                text(&output)
+            )),
             Err(error) => match error.downcast::<TimedOut>() {
                 Ok(timed_out) => {
                     log("< The raised shell outlived its wait — the read-back decides".to_owned());
@@ -714,6 +719,32 @@ impl Adb {
                 }
                 Err(error) => Err(error).context("Ask the raised shell"),
             },
+        }
+    }
+
+    /// Start a process so zygote reads the setting on a head unit whose idle
+    /// shells did not start one on their own. The original recipe uses
+    /// `monkey`; a head unit without it fails this attempt, and the retry still
+    /// decides whether the listener came up.
+    fn nudge_zygote(&self, transport: u64, log: &mut impl FnMut(String)) {
+        let id = transport.to_string();
+        let command = [
+            "monkey",
+            "-p",
+            "com.android.settings",
+            "-c",
+            "android.intent.category.LAUNCHER",
+            "1",
+        ];
+        match self.shell_for(["-t", id.as_str()], &command, "", SHELL_TIMEOUT, log) {
+            Ok(output) if output.status.success() => {
+                log("< A process was started so zygote reads the planted setting.".to_owned())
+            }
+            Ok(output) => log(format!(
+                "< The process start was refused: {}",
+                text(&output)
+            )),
+            Err(error) => log(format!("< The process start did not answer: {error:#}")),
         }
     }
 
@@ -1349,12 +1380,34 @@ where
     F: FnMut(String),
 {
     /// Plant the payload, wait for zygote to raise the shell it names, and
-    /// feed that shell. The wait belongs to the program, because it is a
-    /// head unit's own clock and not something a command can report.
+    /// feed that shell. If the first connection is refused, start one process
+    /// and ask again; a second refusal still settles the setting and leaves
+    /// the verdict to the read-back.
     fn plant_and_ask(&mut self) -> Result<String> {
         self.adb.plant_setting(self.transport, self.log)?;
         std::thread::sleep(ZYGOTE_RAISES);
-        self.adb.ask_raised_shell(self.transport, self.log)
+        match self.adb.ask_raised_shell(self.transport, self.log) {
+            Ok(answer) => Ok(answer),
+            Err(first) => {
+                (self.log)(format!(
+                    "< The raised shell did not answer ({first:#}); starting a process and asking again."
+                ));
+                self.adb.nudge_zygote(self.transport, self.log);
+                std::thread::sleep(ZYGOTE_RAISES);
+                match self.adb.ask_raised_shell(self.transport, self.log) {
+                    Ok(answer) => Ok(answer),
+                    Err(second) => {
+                        // The exit code of `nc` is not the verdict: settle the
+                        // setting and let the read-back decide, exactly as the
+                        // recipe does after its own retry.
+                        (self.log)(format!(
+                            "< The raised shell still did not answer ({second:#}); the read-back decides."
+                        ));
+                        Ok(format!("{first:#}; {second:#}"))
+                    }
+                }
+            }
+        }
     }
 
     /// Remove the setting the payload was planted in and prove it is gone.
