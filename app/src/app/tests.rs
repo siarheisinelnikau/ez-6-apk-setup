@@ -3023,6 +3023,29 @@ fn a_restart_only_retry_uses_the_clean_policy() -> Result<()> {
     Ok(())
 }
 
+/// The restart button also works when the clean preparation card is inspected
+/// from another current step: the click brings the card back into focus and
+/// runs the restart-only retry instead of being ignored.
+#[test]
+fn a_restart_button_from_an_inspected_card_focuses_preparation() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    let mut app = live_app(&head, INSTALL)?;
+    app.dialog = Some(Dialog::Progress);
+    app.inspected_step = Some(PREPARATION);
+    app.maintenance.install_transport = Some(1);
+    app.maintenance.preparation.record_policy(Policy::Allowed);
+    app.perform(Action::RestartZygote);
+    wait_for_stage(&mut app)?;
+    assert_eq!(app.maintenance.steps().current(), Some(PREPARATION));
+    assert_eq!(
+        app.maintenance.steps().status(PREPARATION),
+        Outcome::Success
+    );
+    assert_eq!(logged(&app, "asked to restart"), 1);
+    assert!(!head.calls().contains("settings put"));
+    Ok(())
+}
+
 /// A payload left by an earlier pass is removed even though the policy
 /// already reads false: the check reports it, and the confirmed cleanup
 /// removes it without planting anything again.

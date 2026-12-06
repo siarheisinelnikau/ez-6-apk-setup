@@ -430,6 +430,9 @@ impl App {
     /// A restart-only retry from a clean policy: no planting, no property
     /// write, only the framework restart.
     pub(super) fn start_restart_only(&mut self) {
+        if self.maintenance.steps().current() != Some(PREPARATION) {
+            self.maintenance.steps_mut().focus_preparation();
+        }
         self.start_preparation_with(true);
     }
 

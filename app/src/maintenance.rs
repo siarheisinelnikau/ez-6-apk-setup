@@ -308,6 +308,13 @@ impl Progress {
         self.redetect_target = true;
     }
 
+    /// Moves the workflow back to the preparation card without changing the
+    /// outcomes already recorded. Used by the restart-only button when the
+    /// operator inspects the clean preparation from another step.
+    pub fn focus_preparation(&mut self) {
+        self.index = PREPARATION;
+    }
+
     pub fn retry(&mut self) -> bool {
         let Some(start) = self.retry_start() else {
             return false;
