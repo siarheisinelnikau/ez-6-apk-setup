@@ -6,10 +6,14 @@ use crate::model::{HeadUnitError, InstallBlock, InstallStageOutcome};
 use crate::unlock::Unlock;
 pub(super) struct InstallFile {
     pub(super) path: PathBuf,
+    pub(super) base_name: String,
     pub(super) package: String,
     pub(super) version: u64,
     pub(super) min_sdk: Option<u32>,
     pub(super) digest: [u8; 32],
+    pub(super) splits: Vec<crate::apk::BundlePart>,
+    pub(super) base_is_split_required: bool,
+    pub(super) required_split_types: Option<String>,
 }
 
 /// Run a user-confirmed installation. A started ADB
@@ -42,6 +46,15 @@ pub(super) fn install_stage(
                 return Ok(Cancelled);
             }
             let system = adb.system_packages(serial, log)?;
+            let needs_split_plan = work.iter().any(|apk| !apk.splits.is_empty());
+            let (abis, density) = if needs_split_plan {
+                (
+                    adb.device_abilist(serial, log)?,
+                    adb.device_density(serial, log)?,
+                )
+            } else {
+                (Vec::new(), 0)
+            };
             // Validate the entire selection before issuing the first install.
             let mut candidates = Vec::new();
             for apk in work {
@@ -53,12 +66,29 @@ pub(super) fn install_stage(
                     "{} is a system package. Installation stopped before sending any APK",
                     apk.package
                 );
+                let selected: Vec<_> = crate::apk::select_splits(
+                    apk.splits.iter(),
+                    apk.base_is_split_required,
+                    apk.required_split_types.as_deref(),
+                    &abis,
+                    density,
+                )?
+                .into_iter()
+                .cloned()
+                .collect();
                 let visible = versions.get(&apk.package).copied();
-                if needs_install(apk, visible, log)? {
+                let install = needs_install(apk, visible, log)?;
+                let splits_missing = !selected.is_empty()
+                    && visible == Some(apk.version)
+                    && !installed_splits_present(
+                        &adb.package_paths(serial, &apk.package, log)?,
+                        &selected,
+                    );
+                if install || splits_missing {
                     if visible.is_none() {
                         adb.require_owner_package_absent(serial, &apk.package, log)?;
                     }
-                    candidates.push(apk);
+                    candidates.push((apk, selected));
                 }
             }
             if cancelled.load(Ordering::Acquire) {
@@ -67,9 +97,9 @@ pub(super) fn install_stage(
             if candidates.is_empty() {
                 return Ok(Complete);
             }
-            if candidates.iter().any(|apk| apk.min_sdk.is_some()) {
+            if candidates.iter().any(|(apk, _)| apk.min_sdk.is_some()) {
                 let sdk = adb.install_sdk(serial, log)?;
-                for apk in &candidates {
+                for (apk, _) in &candidates {
                     if let Some(minimum) = apk.min_sdk {
                         ensure!(
                             sdk >= minimum,
@@ -79,25 +109,46 @@ pub(super) fn install_stage(
                     }
                 }
             }
-            let packages: Vec<_> = candidates.iter().map(|apk| apk.package.as_str()).collect();
+            let packages: Vec<_> = candidates
+                .iter()
+                .map(|(apk, _)| apk.package.as_str())
+                .collect();
             if !adb.require_packages_outside_other_profiles(serial, &packages, cancelled, log)? {
                 return Ok(Cancelled);
             }
 
             let mut files = Vec::new();
-            for apk in candidates {
+            for (apk, selected) in candidates {
                 if cancelled.load(Ordering::Relaxed) {
                     return Ok(Cancelled);
                 }
-                let Some(snapshot) =
-                    crate::apk::InstallSnapshot::new(&apk.path, &apk.digest, cancelled)
-                        .with_context(|| format!("Check selected APK for {}", apk.package))?
+                let Some(base) = crate::apk::InstallSnapshot::new_named(
+                    &apk.path,
+                    &apk.digest,
+                    &apk.base_name,
+                    cancelled,
+                )
+                .with_context(|| format!("Check selected APK for {}", apk.package))?
                 else {
                     return Ok(Cancelled);
                 };
-                files.push((apk, snapshot));
+                let mut splits = Vec::new();
+                for part in selected {
+                    let Some(snapshot) = crate::apk::InstallSnapshot::new_named(
+                        &part.path,
+                        &part.digest,
+                        &part.name,
+                        cancelled,
+                    )
+                    .with_context(|| format!("Check split {} for {}", part.name, apk.package))?
+                    else {
+                        return Ok(Cancelled);
+                    };
+                    splits.push((part, snapshot));
+                }
+                files.push((apk, base, splits));
             }
-            for (apk, snapshot) in files {
+            for (apk, base, splits) in files {
                 if cancelled.load(Ordering::Relaxed) {
                     return Ok(Cancelled);
                 }
@@ -109,7 +160,14 @@ pub(super) fn install_stage(
                 if cancelled.load(Ordering::Acquire) {
                     return Ok(Cancelled);
                 }
-                if !needs_install(apk, version, log)? {
+                let selected: Vec<_> = splits.iter().map(|(part, _)| part.clone()).collect();
+                if !needs_install(apk, version, log)?
+                    && (selected.is_empty()
+                        || installed_splits_present(
+                            &adb.package_paths(serial, &apk.package, log)?,
+                            &selected,
+                        ))
+                {
                     continue;
                 }
                 if !adb.require_packages_outside_other_profiles(
@@ -128,7 +186,13 @@ pub(super) fn install_stage(
                 if cancelled.load(Ordering::Acquire) {
                     return Ok(Cancelled);
                 }
-                if !needs_install(apk, version, log)? {
+                if !needs_install(apk, version, log)?
+                    && (selected.is_empty()
+                        || installed_splits_present(
+                            &adb.package_paths(serial, &apk.package, log)?,
+                            &selected,
+                        ))
+                {
                     continue;
                 }
                 // Only an ordinary miss needs the expanded owner inventory.
@@ -149,21 +213,38 @@ pub(super) fn install_stage(
                     return Ok(Cancelled);
                 }
                 adb.confirm_transport_serial(serial, transport, log)?;
-                log(format!(
-                    "< Ready to install {} version {}",
-                    apk.package, apk.version
-                ));
+                if splits.is_empty() {
+                    log(format!(
+                        "< Ready to install {} version {}",
+                        apk.package, apk.version
+                    ));
+                } else {
+                    let names: Vec<_> = splits
+                        .iter()
+                        .map(|(part, _)| part.name.rsplit('/').next().unwrap_or(&part.name))
+                        .collect();
+                    log(format!(
+                        "< Ready to install {} version {}: {} + {}",
+                        apk.package,
+                        apk.version,
+                        apk.base_name,
+                        names.join(", ")
+                    ));
+                }
                 if cancelled.load(Ordering::Relaxed) {
                     return Ok(Cancelled);
                 }
-                let result = adb.install_apk(
-                    serial,
-                    &apk.package,
-                    snapshot.path(),
-                    snapshot.size,
-                    cancelled,
-                    log,
-                );
+                let result = if splits.is_empty() {
+                    adb.install_apk(serial, &apk.package, base.path(), base.size, cancelled, log)
+                } else {
+                    let mut paths = vec![base.path()];
+                    let mut total = base.size;
+                    for (_, snapshot) in &splits {
+                        paths.push(snapshot.path());
+                        total += snapshot.size;
+                    }
+                    adb.install_apks(serial, &apk.package, &paths, total, cancelled, log)
+                };
                 if result
                     .as_ref()
                     .is_err_and(|error| error.is::<adb::InstallDispatchCancelled>())
@@ -171,6 +252,18 @@ pub(super) fn install_stage(
                     return Ok(Cancelled);
                 }
                 result.with_context(|| format!("Install {}", apk.package))?;
+                if !selected.is_empty() {
+                    let paths = adb.package_paths(serial, &apk.package, log)?;
+                    let missing: Vec<_> = selected
+                        .iter()
+                        .map(|part| part.name.rsplit('/').next().unwrap_or(&part.name))
+                        .filter(|name| !paths.iter().any(|path| path.ends_with(name)))
+                        .collect();
+                    ensure!(
+                        missing.is_empty(),
+                        "The installed package is missing one or more selected splits: {missing:?} from {paths:?}"
+                    );
+                }
             }
             Ok(Complete)
         }
@@ -189,6 +282,17 @@ fn require_approved_transport(
         "The approved USB connection changed. Recheck the head unit"
     );
     Ok(())
+}
+
+fn installed_splits_present(paths: &[String], selected: &[crate::apk::BundlePart]) -> bool {
+    let installed: std::collections::BTreeSet<&str> = paths
+        .iter()
+        .filter_map(|path| path.rsplit('/').next())
+        .collect();
+    selected.iter().all(|part| {
+        let name = part.name.rsplit('/').next().unwrap_or(&part.name);
+        installed.contains(name)
+    })
 }
 
 fn needs_install(
@@ -745,17 +849,51 @@ impl App {
                     self.mark_dirty();
                     return;
                 };
-                let (Some(version), Some(digest)) = (metadata.version_code, file.digest) else {
+                let Some(version) = metadata.version_code else {
                     self.maintenance.steps_mut().mark(Outcome::Failure);
                     self.log(format!(
-                        "Cannot verify the selected bytes of {}.",
+                        "Cannot verify the package and versionCode of {}.",
                         file.name
                     ));
                     self.mark_dirty();
                     return;
                 };
+                let (path, base_name, digest, splits, base_is_split_required, required_split_types) =
+                    if let Some(bundle) = &file.bundle {
+                        let base = bundle.base();
+                        (
+                            base.path.clone(),
+                            base.name
+                                .rsplit('/')
+                                .next()
+                                .unwrap_or(&base.name)
+                                .to_owned(),
+                            base.digest,
+                            bundle.splits().cloned().collect(),
+                            base.is_split_required,
+                            bundle.required_split_types.clone(),
+                        )
+                    } else {
+                        let Some(digest) = file.digest else {
+                            self.maintenance.steps_mut().mark(Outcome::Failure);
+                            self.log(format!(
+                                "Cannot verify the selected bytes of {}.",
+                                file.name
+                            ));
+                            self.mark_dirty();
+                            return;
+                        };
+                        (
+                            file.path.clone(),
+                            "selected.apk".to_owned(),
+                            digest,
+                            Vec::new(),
+                            false,
+                            None,
+                        )
+                    };
                 if let Some(emulator) = &self.emulator {
-                    if let Err(error) = emulator.track_apk(&file.path, &metadata.package, version) {
+                    if let Err(error) = emulator.track_apk(&path, &metadata.package, version) {
                         self.maintenance.steps_mut().mark(Outcome::Failure);
                         self.log(format!("Prepare emulator fixture: {error:#}"));
                         self.mark_dirty();
@@ -763,11 +901,15 @@ impl App {
                     }
                 }
                 work.push(InstallFile {
-                    path: file.path.clone(),
+                    path,
+                    base_name,
                     package: metadata.package.clone(),
                     version,
                     min_sdk: metadata.min_sdk,
                     digest,
+                    splits,
+                    base_is_split_required,
+                    required_split_types,
                 });
             }
         }

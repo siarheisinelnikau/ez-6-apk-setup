@@ -392,6 +392,7 @@ fn read_apk_safely(path: PathBuf) -> Apk {
             digest: None,
             metadata: Err("This file could not be read".to_owned()),
             path: fallback,
+            bundle: None,
         },
     )
 }

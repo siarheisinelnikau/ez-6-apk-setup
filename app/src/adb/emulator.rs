@@ -190,6 +190,7 @@ exit /b 0
 :serial
 if not "%~2"=="@@SERIAL@@" exit /b 91
 if "%~3"=="install" goto :install
+if "%~3"=="install-multiple" goto :installMultiple
 goto :shell
 
 :shell
@@ -208,6 +209,7 @@ if "%~4"=="setprop" goto :setprop
 if "%~4"=="toybox" goto :raised
 if "%~4"=="settings" goto :setting
 if "%~4"=="monkey" goto :monkey
+if "%~4"=="wm" goto :wm
 exit /b 93
 
 :armed
@@ -230,6 +232,12 @@ echo PASSWORD IS RIGHT
 exit /b 1
 
 :pm
+if "%~5"=="path" (
+  if not exist "installed\%~6.apk" exit /b 97
+  echo package:/data/app/%~6/base.apk
+  if exist "installed\%~6.splits" type "installed\%~6.splits"
+  exit /b 0
+)
 if not "%~5"=="list" exit /b 94
 if "%~6"=="users" goto :profiles
 if not "%~6"=="packages" exit /b 94
@@ -311,6 +319,11 @@ rem The trigger that makes zygote read the planted setting.
 >"state\monkey-started" echo 1
 exit /b 0
 
+:wm
+if not "%~5"=="density" exit /b 94
+echo Physical density: 480
+exit /b 0
+
 :setprop
 rem The recipe ends with a framework restart. The stand-in has no
 rem framework to restart: it records that it was asked and answers as
@@ -322,6 +335,18 @@ exit /b 0
 
 :getprop
 if "%~5"=="ro.build.version.sdk" goto :sdk
+if "%~5"=="ro.product.cpu.abilist" (
+  echo arm64-v8a,armeabi-v7a,armeabi
+  exit /b 0
+)
+if "%~5"=="ro.product.cpu.abi" (
+  echo arm64-v8a
+  exit /b 0
+)
+if "%~5"=="ro.sf.lcd_density" (
+  echo 480
+  exit /b 0
+)
 if not "%~5"=="@@PROPERTY@@" exit /b 99
 if exist "state\policy-error-once" (
   del "state\policy-error-once"
@@ -401,6 +426,63 @@ if exist "state\prepare-failed" (
 >"state\policy" echo false
 echo uid=1000^(system^)
 exit /b 0
+
+:installMultiple
+if not exist "state\authorized" exit /b 96
+>>"state\multiple-debug.txt" echo %*
+set "policy="
+set "extra="
+<"state\policy" (
+  set /p "policy="
+  set /p "extra="
+)
+if not "%policy%"=="false" exit /b 96
+if defined extra exit /b 96
+if exist "state\user" (
+  set /p activeUser=<"state\user"
+  if errorlevel 1 exit /b 96
+)
+if defined activeUser if not "%activeUser%"=="0" exit /b 96
+if not "%~4"=="--streaming" exit /b 97
+if not "%~5"=="-r" exit /b 97
+if not "%~6"=="-g" exit /b 97
+if not "%~7"=="--user" exit /b 97
+if not "%~8"=="0" exit /b 97
+if not "%~9"=="--pkg" exit /b 97
+shift
+set "expectedPackage=%~9"
+if not defined expectedPackage exit /b 97
+shift
+set "apk=%~9"
+if not exist "%apk%" exit /b 97
+>>"state\multiple-debug.txt" echo package=%expectedPackage% base=%apk%
+shift
+>"installed\%expectedPackage%.splits" break
+:multipleSplits
+if "%~9"=="" goto multipleSplitsDone
+for %%f in ("%~9") do >>"installed\%expectedPackage%.splits" echo package:/data/app/%expectedPackage%/%%~nxf
+shift
+goto multipleSplits
+:multipleSplitsDone
+if exist "state\install-answer" (
+  type "state\install-answer"
+  if exist "state\install-stderr" type "state\install-stderr" >&2
+  if exist "state\install-zero-exit" exit /b 0
+  exit /b 98
+)
+for /d %%p in ("fixtures\*") do if "%%~nxp"=="%expectedPackage%" (
+  for %%f in ("%%p\*.apk") do (
+    fc /b "%apk%" "%%f" >nul && (
+      >"installed\%%~nxp.apk" echo %%~nf
+      echo Performing Streamed Install
+      echo Success
+      exit /b 0
+    )
+  )
+)
+del "installed\%expectedPackage%.splits" 2>nul
+echo Failure [INSTALL_FAILED_INVALID_APK]
+exit /b 98
 
 :install
 if not exist "state\authorized" exit /b 96

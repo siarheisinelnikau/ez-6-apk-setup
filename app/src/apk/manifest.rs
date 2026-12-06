@@ -16,7 +16,7 @@ const SPLITS_REQUIRED: &str = "This APK declares required splits. Select a compl
 const MIN_SDK_RESOURCE_ID: u32 = 0x0101_020c;
 
 // Nonzero IDs come from AOSP core/res/res/values/public-final.xml.
-const ROOT_ATTRIBUTES: [(&str, u32); 8] = [
+const ROOT_ATTRIBUTES: [(&str, u32); 9] = [
     ("package", 0),
     ("split", 0),
     ("sharedUserId", 0x0101_000b),
@@ -25,9 +25,46 @@ const ROOT_ATTRIBUTES: [(&str, u32); 8] = [
     ("versionCodeMajor", 0x0101_0576),
     ("isSplitRequired", 0x0101_0591),
     ("requiredSplitTypes", 0x0101_064e),
+    ("splitTypes", 0x0101_064f),
 ];
 
+/// The manifest fields a bundle needs in addition to the package identity.
+pub(super) struct ManifestInfo {
+    pub metadata: Metadata,
+    pub split: Option<String>,
+    pub is_split_required: bool,
+    pub required_split_types: Option<String>,
+    pub required_split_types_unreadable: bool,
+    pub split_types: Option<String>,
+}
+
+/// The strict reader for a standalone APK: a split file or a base that
+/// demands splits is not standalone, and is refused here.
 pub(super) fn read(bytes: &[u8]) -> Result<Metadata> {
+    let info = parse(bytes)?;
+    ensure!(
+        info.split.is_none(),
+        "This file is a split APK. Select a complete standalone APK"
+    );
+    ensure!(!info.is_split_required, SPLITS_REQUIRED);
+    ensure!(
+        !info.required_split_types_unreadable
+            && info
+                .required_split_types
+                .as_deref()
+                .is_none_or(str::is_empty),
+        SPLITS_REQUIRED
+    );
+    Ok(info.metadata)
+}
+
+/// The bundle reader: base and split files are both valid here, and the
+/// split metadata is returned to the bundle assembler.
+pub(super) fn read_bundle(bytes: &[u8]) -> Result<ManifestInfo> {
+    parse(bytes)
+}
+
+fn parse(bytes: &[u8]) -> Result<ManifestInfo> {
     let xml = Chunk::read(bytes)?;
     ensure!(
         xml.kind == XML,
@@ -65,10 +102,11 @@ pub(super) fn read(bytes: &[u8]) -> Result<Metadata> {
                     resource_map.len() <= pool.offsets.len(),
                     "Android XML resource map exceeds the string pool"
                 );
-                let mut metadata =
+                let mut info =
                     read_manifest(&chunk.bytes[chunk.header_size..], &pool, resource_map)?;
-                metadata.min_sdk = read_min_sdk(&chunks[chunk.bytes.len()..], &pool, resource_map)?;
-                return Ok(metadata);
+                info.metadata.min_sdk =
+                    read_min_sdk(&chunks[chunk.bytes.len()..], &pool, resource_map)?;
+                return Ok(info);
             }
             // Android reads its string pool and resource map before the first XML node.
             0x0100..=0x017f => nodes_started = true,
@@ -169,7 +207,11 @@ impl<'a> StringPool<'a> {
     }
 }
 
-fn read_manifest(element: &[u8], pool: &StringPool<'_>, resource_map: &[u8]) -> Result<Metadata> {
+fn read_manifest(
+    element: &[u8],
+    pool: &StringPool<'_>,
+    resource_map: &[u8],
+) -> Result<ManifestInfo> {
     ensure!(
         pool.string(u32_at(element, 4)?)? == "manifest",
         "Missing Android manifest root"
@@ -178,6 +220,11 @@ fn read_manifest(element: &[u8], pool: &StringPool<'_>, resource_map: &[u8]) -> 
     let mut version_name = None;
     let mut version_code = None;
     let mut version_major = None;
+    let mut split = None;
+    let mut is_split_required = false;
+    let mut required_split_types = None;
+    let mut required_split_types_unreadable = false;
+    let mut split_types = None;
     let mut seen = [false; ROOT_ATTRIBUTES.len()];
 
     for attribute in element_attributes(element)? {
@@ -206,10 +253,15 @@ fn read_manifest(element: &[u8], pool: &StringPool<'_>, resource_map: &[u8]) -> 
         if namespace.is_none() {
             match name.as_str() {
                 "package" => package = attribute_string(attribute, pool)?,
-                "split" => ensure!(
-                    attribute_string(attribute, pool)?.as_deref() == Some(""),
-                    "This file is a split APK. Select a complete standalone APK"
-                ),
+                "split" => {
+                    split = match attribute_string(attribute, pool)? {
+                        Some(value) if !value.is_empty() => Some(value),
+                        Some(_) => None,
+                        // A referenced split name cannot be resolved from the
+                        // manifest alone; a strict read refuses it.
+                        None => Some("unreadable".to_owned()),
+                    };
+                }
                 _ => {}
             }
             continue;
@@ -223,14 +275,19 @@ fn read_manifest(element: &[u8], pool: &StringPool<'_>, resource_map: &[u8]) -> 
             }
             "versionCode" => version_code = Some(integer_attribute(attribute, &name)?),
             "versionCodeMajor" => version_major = Some(integer_attribute(attribute, &name)?),
-            "isSplitRequired" => ensure!(
-                (0x10..=0x1f).contains(&attribute[15]) && u32_at(attribute, 16)? == 0,
-                SPLITS_REQUIRED
-            ),
-            "requiredSplitTypes" => ensure!(
-                attribute_string(attribute, pool)?.as_deref() == Some(""),
-                SPLITS_REQUIRED
-            ),
+            "isSplitRequired" => {
+                is_split_required = match attribute[15] {
+                    0x12 => u32_at(attribute, 16)? != 0,
+                    // A referenced or otherwise unresolvable boolean is not
+                    // evidence that splits are optional.
+                    _ => true,
+                };
+            }
+            "requiredSplitTypes" => match attribute_string(attribute, pool)? {
+                Some(value) => required_split_types = Some(value),
+                None => required_split_types_unreadable = true,
+            },
+            "splitTypes" => split_types = attribute_string(attribute, pool)?,
             "sharedUserId" => bail!("APKs declaring a shared Android user ID are unsupported"),
             _ => {}
         }
@@ -244,11 +301,18 @@ fn read_manifest(element: &[u8], pool: &StringPool<'_>, resource_map: &[u8]) -> 
     );
     let version_code =
         version_code.map(|code| (u64::from(version_major.unwrap_or(0)) << 32) | u64::from(code));
-    Ok(Metadata {
-        package,
-        version_name,
-        version_code,
-        min_sdk: None,
+    Ok(ManifestInfo {
+        metadata: Metadata {
+            package,
+            version_name,
+            version_code,
+            min_sdk: None,
+        },
+        split,
+        is_split_required,
+        required_split_types,
+        required_split_types_unreadable,
+        split_types,
     })
 }
 

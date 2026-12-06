@@ -161,8 +161,13 @@ pub(super) fn create_window() -> Result<HWND> {
 pub(super) fn pick_apks(owner: HWND, language: Language) -> Result<Vec<PathBuf>> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::UI::Controls::Dialogs::*;
-    let filter = crate::http::wide("APK files\0*.apk\0");
-    let title = wide(language.text("Choose APK files", "Выберите файлы APK"));
+    let filter = crate::http::wide(
+        "APK, XAPK, APKM, APKS files\0*.apk;*.xapk;*.apkm;*.apks\0All files\0*.*\0",
+    );
+    let title = wide(language.text(
+        "Choose APK or bundle files",
+        "Выберите APK или bundle-файлы",
+    ));
     let mut buffer = vec![0_u16; 32 * 1024];
     let mut open = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,

@@ -285,7 +285,7 @@ impl Draw<'_> {
         self.card(APPS_CARD);
         self.text(
             A::new(42., APPS_CARD.y + 6., 105., 25.),
-            self.t("APK files", "Файлы APK"),
+            self.t("APK / bundles", "APK / bundles"),
             15,
             true,
             p.text,
@@ -337,7 +337,7 @@ impl Draw<'_> {
         self.button(
             A::new(APPS_CARD.right() - 154., APPS_CARD.y + 4., 136., 29.),
             Action::AddApks,
-            self.t("Add APKs…", "Добавить APK…"),
+            self.t("Add files…", "Добавить файлы…"),
             false,
             !view.reading_apks,
             12,
@@ -347,8 +347,8 @@ impl Draw<'_> {
             self.text(
                 APPS_ROWS.inset(12., 0.),
                 self.t(
-                    "Add APKs to inspect package names and versions.",
-                    "Добавьте APK, чтобы проверить имена пакетов и версии.",
+                    "Add APK, XAPK, APKM, or APKS files to inspect packages and versions.",
+                    "Добавьте APK, XAPK, APKM или APKS, чтобы проверить пакеты и версии.",
                 ),
                 12,
                 false,
@@ -383,6 +383,15 @@ impl Draw<'_> {
             );
             let (label, tone) = match &item.metadata {
                 Ok(metadata) => {
+                    let bundle = item.bundle.as_ref().map(|bundle| {
+                        let splits = bundle.parts.len().saturating_sub(1);
+                        format!(
+                            " · {} + {splits} {}",
+                            self.t("base", "base"),
+                            self.t("splits", "split-файлов")
+                        )
+                    });
+                    let bundle = bundle.as_deref().unwrap_or("");
                     if let Some(report) = view.package_report {
                         let (detail, color) = match report.status(item) {
                             apk::Installed::Match => (
@@ -410,12 +419,14 @@ impl Draw<'_> {
                                 p.muted,
                             ),
                         };
-                        (format!("{} · {detail}", metadata.package), color)
+                        (format!("{}{bundle} · {detail}", metadata.package), color)
                     } else {
                         let label = match metadata.version() {
-                            Some(version) => format!("{} · {version}", metadata.package),
+                            Some(version) => {
+                                format!("{}{bundle} · {version}", metadata.package)
+                            }
                             None => format!(
-                                "{} · {}",
+                                "{}{bundle} · {}",
                                 metadata.package,
                                 self.t("version unknown", "версия не указана")
                             ),

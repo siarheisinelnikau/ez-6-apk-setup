@@ -308,6 +308,7 @@ pub(super) fn preview(
                         version_code: Some(1),
                         min_sdk: None,
                     }),
+                    bundle: None,
                 });
             }
         }
@@ -365,6 +366,7 @@ pub(super) fn example_apk(name: &str, package: &str) -> Apk {
             version_code: Some(1),
             min_sdk: None,
         }),
+        bundle: None,
     }
 }
 

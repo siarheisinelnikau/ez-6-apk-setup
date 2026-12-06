@@ -616,6 +616,113 @@ impl Adb {
         Ok(sdk as u32)
     }
 
+    /// The head unit's ABI preference order, most preferred first.
+    pub fn device_abilist(
+        &self,
+        serial: &str,
+        log: &mut impl FnMut(String),
+    ) -> Result<Vec<String>> {
+        let output = self.shell_for(
+            ["-s", serial],
+            &["getprop", "ro.product.cpu.abilist"],
+            "",
+            SHELL_TIMEOUT,
+            log,
+        )?;
+        let mut abis: Vec<String> = text(&output)
+            .split(',')
+            .map(str::trim)
+            .filter(|abi| !abi.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if abis.is_empty() {
+            let output = self.shell_for(
+                ["-s", serial],
+                &["getprop", "ro.product.cpu.abi"],
+                "",
+                SHELL_TIMEOUT,
+                log,
+            )?;
+            abis = text(&output)
+                .split(',')
+                .map(str::trim)
+                .filter(|abi| !abi.is_empty())
+                .map(str::to_owned)
+                .collect();
+        }
+        ensure!(!abis.is_empty(), "Could not read the head unit ABI list");
+        Ok(abis)
+    }
+
+    /// The effective display density in dpi, used to pick one density split.
+    pub fn device_density(&self, serial: &str, log: &mut impl FnMut(String)) -> Result<u32> {
+        let output = self.shell_for(["-s", serial], &["wm", "density"], "", SHELL_TIMEOUT, log)?;
+        let message = text(&output);
+        let density = message
+            .lines()
+            .find_map(|line| {
+                let lower = line.to_ascii_lowercase();
+                (lower.contains("override density"))
+                    .then(|| last_number(line))
+                    .flatten()
+            })
+            .or_else(|| {
+                message.lines().find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .contains("density")
+                        .then(|| last_number(line))
+                        .flatten()
+                })
+            })
+            .or_else(|| {
+                self.shell_for(
+                    ["-s", serial],
+                    &["getprop", "ro.sf.lcd_density"],
+                    "",
+                    SHELL_TIMEOUT,
+                    log,
+                )
+                .ok()
+                .and_then(|output| text(&output).trim().parse::<u32>().ok())
+            })
+            .filter(|density| *density > 0)
+            .context("Could not read the head unit display density")?;
+        Ok(density)
+    }
+
+    /// `pm path` entries for one installed package, including its splits.
+    pub fn package_paths(
+        &self,
+        serial: &str,
+        package: &str,
+        log: &mut impl FnMut(String),
+    ) -> Result<Vec<String>> {
+        ensure!(
+            crate::apk::valid_package_name(package),
+            "Invalid selected Android package name"
+        );
+        let output = self.shell_for(
+            ["-s", serial],
+            &["pm", "path", package],
+            "",
+            SHELL_TIMEOUT,
+            log,
+        )?;
+        ensure!(
+            output.status.success() && output.stderr.trim_ascii().is_empty(),
+            "Read package paths: {}",
+            text(&output)
+        );
+        let paths: Vec<String> = text(&output)
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("package:"))
+            .map(str::to_owned)
+            .filter(|path| !path.is_empty())
+            .collect();
+        ensure!(!paths.is_empty(), "Android reported no paths for {package}");
+        Ok(paths)
+    }
+
     /// Reads `sys.config.app_install_disabled` on the approved transport.
     ///
     /// `Ok(None)` is an answer this program does not know how to read: a head
@@ -1216,6 +1323,79 @@ impl Adb {
         Ok(())
     }
 
+    /// Install a base APK and its selected splits atomically. The original
+    /// files are streamed as they are; no merge and no re-signing happens.
+    pub fn install_apks(
+        &self,
+        serial: &str,
+        package: &str,
+        paths: &[&Path],
+        total_size: u64,
+        cancelled: &AtomicBool,
+        log: &mut impl FnMut(String),
+    ) -> Result<()> {
+        ensure!(
+            !paths.is_empty(),
+            "No APK paths were selected for installation"
+        );
+        let mut command = vec![
+            "-s",
+            serial,
+            "install-multiple",
+            "--streaming",
+            "-r",
+            "-g",
+            "--user",
+            "0",
+            "--pkg",
+            package,
+        ];
+        let mut owned = Vec::with_capacity(paths.len());
+        for path in paths {
+            owned.push(
+                path.to_str()
+                    .context("An APK path is not valid Unicode")?
+                    .to_owned(),
+            );
+        }
+        command.extend(owned.iter().map(String::as_str));
+        let timeout = sized_timeout(INSTALL_TIMEOUT, total_size, INSTALL_RATE);
+        #[cfg(test)]
+        let timeout = self.install_timeout.unwrap_or(timeout);
+        let output = self
+            .run_with_dispatch_check(&command, timeout, Some(cancelled), log)
+            .map_err(|error| {
+                if error.is::<InstallDispatchCancelled>() {
+                    error
+                } else {
+                    error.context(
+                        "Installation outcome is unknown. Recheck installed apps before retrying",
+                    )
+                }
+            })?;
+        let stdout = std::str::from_utf8(&output.stdout)
+            .context("Unrecognized install response. Recheck installed apps before retrying")?;
+        let mut success = 0;
+        let known_response = stdout.lines().all(|line| match line.trim() {
+            "Success" => {
+                success += 1;
+                true
+            }
+            "" | "Performing Streamed Install" => true,
+            _ => false,
+        });
+        let message = text(&output);
+        ensure!(
+            output.status.success()
+                && known_response
+                && success == 1
+                && output.stderr.trim_ascii().is_empty(),
+            "{}{message}",
+            install_failure_hint(&message)
+        );
+        Ok(())
+    }
+
     pub fn open_settings(
         &self,
         serial: &str,
@@ -1498,6 +1678,29 @@ where
 
 /// `true` or `false` from `getprop`, and `None` for anything else: a head unit
 /// that answers with neither has not said the property is on.
+fn install_failure_hint(message: &str) -> &'static str {
+    if message.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE") {
+        "The installed app is signed with a different certificate. Uninstall it only if replacing it is intended, then retry."
+    } else if message.contains("INSTALL_FAILED_VERSION_DOWNGRADE") {
+        "The head unit already has a newer version. Select an equal or newer bundle."
+    } else if message.contains("INSTALL_FAILED_INVALID_APK") {
+        "Android rejected one of the APK files. The bundle contains an invalid or mismatched split."
+    } else if message.contains("INSTALL_FAILED_INTERNAL_ERROR") {
+        "Android returned an internal error. Recheck the bundle and the installed versions before retrying."
+    } else if message.contains("not support adb install") {
+        "The firmware blocks installation over ADB. Prepare the head unit first."
+    } else {
+        "ADB did not confirm the installation. Recheck installed apps before retrying. "
+    }
+}
+
+fn last_number(line: &str) -> Option<u32> {
+    line.split(|ch: char| !ch.is_ascii_digit())
+        .filter(|part| !part.is_empty())
+        .filter_map(|part| part.parse::<u32>().ok())
+        .next_back()
+}
+
 fn parse_property(output: &str) -> Option<bool> {
     match output.trim() {
         "true" => Some(true),
@@ -1952,6 +2155,56 @@ mod tests {
             redact_password("sh: x2@#Shell2: not found", "2@#Shell"),
             "sh: x*****2: not found"
         );
+    }
+
+    #[test]
+    fn install_multiple_streams_the_original_base_and_splits() -> Result<()> {
+        let head = emulator::Head::fresh()?;
+        let base = head.write("base.apk", b"base")?;
+        head.track_apk(&base, "com.example.sample", 123)?;
+        let arm = head.write("split_config.arm64_v8a.apk", b"arm")?;
+        let dpi = head.write("split_config.xxhdpi.apk", b"dpi")?;
+        let cancelled = AtomicBool::new(false);
+        head.adb().install_apks(
+            "EMULATOR",
+            "com.example.sample",
+            &[&base, &arm, &dpi],
+            10,
+            &cancelled,
+            &mut |_| {},
+        )?;
+        let calls = head.calls();
+        assert!(
+            calls.contains("install-multiple --streaming -r -g --user 0 --pkg com.example.sample "),
+            "{calls}"
+        );
+        assert_eq!(head.read("installed/com.example.sample.apk").trim(), "123");
+        let paths = head
+            .adb()
+            .package_paths("EMULATOR", "com.example.sample", &mut |_| {})?;
+        assert!(paths[0].ends_with("/base.apk"), "{paths:?}");
+        assert!(
+            paths
+                .iter()
+                .any(|path| path.ends_with("split_config.arm64_v8a.apk")),
+            "{paths:?}"
+        );
+        assert!(
+            paths
+                .iter()
+                .any(|path| path.ends_with("split_config.xxhdpi.apk")),
+            "{paths:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_emulator_reports_arm64_and_a_480_density() -> Result<()> {
+        let head = emulator::Head::fresh()?;
+        let abis = head.adb().device_abilist("EMULATOR", &mut |_| {})?;
+        assert_eq!(abis.first().map(String::as_str), Some("arm64-v8a"));
+        assert_eq!(head.adb().device_density("EMULATOR", &mut |_| {})?, 480);
+        Ok(())
     }
 
     #[test]

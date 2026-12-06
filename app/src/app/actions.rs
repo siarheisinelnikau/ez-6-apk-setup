@@ -152,7 +152,7 @@ impl App {
                 PostMessageW(self.window, PICK_APKS, 0, 0);
             },
             Action::RemoveApk(index) if index < self.apks.len() => {
-                let name = self.apks.remove(index).name;
+                let name = self.apks.remove(index).name.clone();
                 self.focus = None;
                 self.summary = None;
                 self.apps_top = self

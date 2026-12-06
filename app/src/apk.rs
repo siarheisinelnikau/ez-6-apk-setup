@@ -1,7 +1,7 @@
 //! The APK files the operator selected on the PC: what each one is for, and
 //! whether the head unit already has that version.
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -15,6 +15,8 @@ use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 mod manifest;
 
 const MANIFEST_LIMIT: u64 = 4 * 1024 * 1024;
+const BUNDLE_MAX_PARTS: usize = 64;
+const BUNDLE_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 pub(crate) fn valid_package_name(name: &str) -> bool {
     name == "android"
@@ -34,13 +36,211 @@ pub struct Apk {
     pub size: u64,
     pub digest: Option<[u8; 32]>,
     pub metadata: Result<Metadata, String>,
+    /// A ZIP bundle keeps its original base and split APKs unpacked here.
+    pub bundle: Option<Bundle>,
 }
 
+#[derive(Clone, Debug)]
 pub struct Metadata {
     pub package: String,
     pub version_name: Option<String>,
     pub version_code: Option<u64>,
     pub min_sdk: Option<u32>,
+}
+
+/// The original APKs inside an XAPK/APKM/APKS archive. Nothing is merged or
+/// re-signed: base and the selected splits go to `install-multiple` as they
+/// were shipped.
+pub struct Bundle {
+    pub parts: Vec<BundlePart>,
+    pub base: usize,
+    pub total_size: u64,
+    pub required_split_types: Option<String>,
+    temp_dir: PathBuf,
+}
+
+impl Drop for Bundle {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.temp_dir);
+    }
+}
+
+#[derive(Clone)]
+pub struct BundlePart {
+    pub path: PathBuf,
+    pub name: String,
+    pub digest: [u8; 32],
+    pub metadata: Metadata,
+    pub split: Option<String>,
+    pub is_split_required: bool,
+    pub required_split_types: Option<String>,
+    pub split_types: Option<String>,
+}
+
+impl Bundle {
+    pub fn base(&self) -> &BundlePart {
+        &self.parts[self.base]
+    }
+
+    pub fn splits(&self) -> impl Iterator<Item = &BundlePart> {
+        self.parts
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != self.base)
+            .map(|(_, part)| part)
+    }
+}
+
+pub fn select_splits<'a>(
+    splits: impl IntoIterator<Item = &'a BundlePart>,
+    base_requires_splits: bool,
+    required_split_types: Option<&str>,
+    abis: &[String],
+    density: u32,
+) -> Result<Vec<&'a BundlePart>> {
+    let mut selected = Vec::new();
+    let mut abi_parts = Vec::new();
+    let mut density_parts = Vec::new();
+    for part in splits {
+        match split_kind(part) {
+            SplitKind::Abi(abi) => abi_parts.push((abi, part)),
+            SplitKind::Density(dpi) => density_parts.push((dpi, part)),
+            SplitKind::Language | SplitKind::Unknown => selected.push(part),
+        }
+    }
+    if !abi_parts.is_empty() {
+        let found = abis.iter().find_map(|abi| {
+            abi_parts
+                .iter()
+                .find(|(candidate, _)| candidate == abi)
+                .map(|(_, part)| *part)
+        });
+        selected.push(found.context("No split matches the head unit's ABI")?);
+    }
+    if !density_parts.is_empty() {
+        let (_, part) = density_parts
+            .into_iter()
+            .min_by_key(|(dpi, _)| dpi.abs_diff(density))
+            .context("No density split")?;
+        selected.push(part);
+    }
+    if base_requires_splits && selected.is_empty() {
+        bail!("The base APK requires splits, but none were selected");
+    }
+    if let Some(required) = required_split_types.filter(|types| !types.trim().is_empty()) {
+        for kind in required
+            .split([',', ';', '|', ' '])
+            .map(str::trim)
+            .filter(|kind| !kind.is_empty())
+        {
+            let kind = kind
+                .strip_prefix("base__")
+                .or_else(|| kind.strip_prefix("base_"))
+                .unwrap_or(kind);
+            let present = selected.iter().any(|part| match split_kind(part) {
+                SplitKind::Abi(_) => kind.eq_ignore_ascii_case("abi"),
+                SplitKind::Density(_) => kind.eq_ignore_ascii_case("density"),
+                SplitKind::Language => {
+                    kind.eq_ignore_ascii_case("language") || kind.eq_ignore_ascii_case("locale")
+                }
+                SplitKind::Unknown => true,
+            });
+            ensure!(present, "The bundle has no split for required type {kind}");
+        }
+    }
+    Ok(selected)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SplitKind<'a> {
+    Abi(&'a str),
+    Density(u32),
+    Language,
+    Unknown,
+}
+
+fn split_kind(part: &BundlePart) -> SplitKind<'_> {
+    let stem = part
+        .name
+        .rsplit('/')
+        .next()
+        .unwrap_or(&part.name)
+        .strip_suffix(".apk")
+        .unwrap_or(&part.name);
+    let keys = [part.split.as_deref().unwrap_or_default(), stem];
+    for raw in keys {
+        let key = raw
+            .strip_prefix("config.")
+            .or_else(|| raw.strip_prefix("split_config."))
+            .unwrap_or(raw)
+            .to_ascii_lowercase();
+        if let Some(abi) = abi_from_key(&key) {
+            return SplitKind::Abi(abi);
+        }
+        if let Some(dpi) = density_from_key(&key) {
+            return SplitKind::Density(dpi);
+        }
+        if is_language_key(&key) {
+            return SplitKind::Language;
+        }
+    }
+    if let Some(types) = part.split_types.as_deref() {
+        for token in types.split([',', ';', '|', ' ']).map(str::trim) {
+            let key = token
+                .strip_prefix("base__")
+                .or_else(|| token.strip_prefix("base_"))
+                .unwrap_or(token)
+                .to_ascii_lowercase();
+            if key.is_empty() {
+                continue;
+            }
+            if let Some(abi) = abi_from_key(&key) {
+                return SplitKind::Abi(abi);
+            }
+            if let Some(dpi) = density_from_key(&key) {
+                return SplitKind::Density(dpi);
+            }
+            if is_language_key(&key) {
+                return SplitKind::Language;
+            }
+        }
+    }
+    SplitKind::Unknown
+}
+
+fn abi_from_key(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "arm64_v8a" | "arm64-v8a" => "arm64-v8a",
+        "armeabi_v7a" | "armeabi-v7a" => "armeabi-v7a",
+        "armeabi" => "armeabi",
+        "x86_64" => "x86_64",
+        "x86" => "x86",
+        "mips" => "mips",
+        "mips64" => "mips64",
+        _ => return None,
+    })
+}
+
+fn density_from_key(key: &str) -> Option<u32> {
+    Some(match key {
+        "ldpi" => 120,
+        "mdpi" => 160,
+        "tvdpi" => 213,
+        "hdpi" => 240,
+        "xhdpi" => 320,
+        "xxhdpi" => 480,
+        "xxxhdpi" => 640,
+        "nodpi" => 0,
+        _ => return None,
+    })
+}
+
+fn is_language_key(key: &str) -> bool {
+    let mut parts = key.split('-').next().unwrap_or(key).split('_');
+    let Some(language) = parts.next() else {
+        return false;
+    };
+    (2..=3).contains(&language.len()) && language.bytes().all(|byte| byte.is_ascii_alphabetic())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,12 +356,24 @@ impl Apk {
             .unwrap_or_default();
         let mut size = 0;
         let mut digest = None;
+        let mut bundle = None;
         let metadata = (|| {
+            let extension = path
+                .extension()
+                .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            let is_bundle = matches!(extension.as_str(), "xapk" | "apkm" | "apks");
             ensure!(
-                path.extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("apk")),
-                "Expected an .apk file"
+                extension == "apk" || is_bundle,
+                "Expected an .apk, .xapk, .apkm, or .apks file"
             );
+            if is_bundle {
+                let unpacked = read_bundle_archive(&path)?;
+                size = unpacked.total_size;
+                let base = unpacked.base().metadata.clone();
+                bundle = Some(unpacked);
+                return Ok(base);
+            }
             let mut file = locked_apk(&path)?;
             size = file.metadata()?.len();
             let metadata = read_metadata(&mut file)?;
@@ -182,6 +394,7 @@ impl Apk {
             size,
             digest,
             metadata: metadata.map_err(|error: anyhow::Error| format!("{error:#}")),
+            bundle,
         }
     }
 
@@ -200,7 +413,12 @@ pub struct InstallSnapshot {
 }
 
 impl InstallSnapshot {
-    pub fn new(source: &Path, digest: &[u8; 32], cancelled: &AtomicBool) -> Result<Option<Self>> {
+    pub fn new_named(
+        source: &Path,
+        digest: &[u8; 32],
+        name: &str,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<Self>> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         if cancelled.load(Ordering::Acquire) {
             return Ok(None);
@@ -213,8 +431,18 @@ impl InstallSnapshot {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&folder).context("Create a private temporary directory for the APK")?;
+        let file_name = Path::new(name)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| {
+                !name.is_empty()
+                    && name.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
+                    })
+            })
+            .unwrap_or("selected.apk");
         let mut snapshot = Self {
-            path: folder.join("selected.apk"),
+            path: folder.join(file_name),
             folder,
             locked: None,
             size: 0,
@@ -302,6 +530,13 @@ fn apk_digest(file: &mut File) -> Result<[u8; 32]> {
 }
 
 fn read_metadata(file: impl Read + Seek) -> Result<Metadata> {
+    read_manifest_info(file, false).map(|info| info.metadata)
+}
+
+fn read_manifest_info(
+    file: impl Read + Seek,
+    allow_splits: bool,
+) -> Result<manifest::ManifestInfo> {
     let mut archive = zip::ZipArchive::new(file).context("Read APK archive")?;
     let manifest = archive
         .by_name("AndroidManifest.xml")
@@ -319,7 +554,203 @@ fn read_metadata(file: impl Read + Seek) -> Result<Metadata> {
         bytes.len() as u64 <= MANIFEST_LIMIT,
         "AndroidManifest.xml is too large"
     );
-    manifest::read(&bytes)
+    if allow_splits {
+        manifest::read_bundle(&bytes)
+    } else {
+        manifest::read(&bytes).map(|metadata| manifest::ManifestInfo {
+            metadata,
+            split: None,
+            is_split_required: false,
+            required_split_types: None,
+            required_split_types_unreadable: false,
+            split_types: None,
+        })
+    }
+}
+
+/// Unpack the original APKs from a bundle archive into a private temporary
+/// folder. The archive is never rewritten and no signature is touched.
+fn read_bundle_archive(path: &Path) -> Result<Bundle> {
+    let folder = bundle_temp_dir();
+    fs::create_dir(&folder).context("Create a private temporary directory for the bundle")?;
+    let result = (|| {
+        let mut archive = zip::ZipArchive::new(
+            File::open(path).with_context(|| format!("Open bundle {}", path.display()))?,
+        )
+        .context("Read bundle archive")?;
+        ensure!(
+            archive.len() <= BUNDLE_MAX_PARTS,
+            "The bundle contains too many files"
+        );
+        let mut entries = Vec::new();
+        let mut declared = 0_u64;
+        for index in 0..archive.len() {
+            let entry = archive.by_index(index).context("Read bundle entry")?;
+            if entry.is_dir() {
+                continue;
+            }
+            let Some(name) = entry.enclosed_name() else {
+                bail!("The bundle contains an unsafe path");
+            };
+            let name = name.to_string_lossy().into_owned();
+            if !name.to_ascii_lowercase().ends_with(".apk") {
+                continue;
+            }
+            declared = declared
+                .checked_add(entry.size())
+                .context("The bundle is too large")?;
+            ensure!(declared <= BUNDLE_MAX_BYTES, "The bundle is too large");
+            entries.push((index, name, entry.size()));
+            ensure!(
+                entries.len() <= BUNDLE_MAX_PARTS,
+                "The bundle contains too many APKs"
+            );
+        }
+        ensure!(!entries.is_empty(), "The bundle contains no APK files");
+
+        let mut parts = Vec::with_capacity(entries.len());
+        let mut total_size = 0_u64;
+        for (index, name, size) in entries {
+            let mut entry = archive.by_index(index)?;
+            let extracted = folder.join(format!("{index}.apk"));
+            let mut output = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .share_mode(0)
+                .open(&extracted)
+                .context("Create an unpacked APK")?;
+            let copied = copy_limited(&mut entry, &mut output, BUNDLE_MAX_BYTES - total_size)?;
+            ensure!(
+                copied == size,
+                "The bundle entry size does not match its contents"
+            );
+            total_size += copied;
+            drop(output);
+            let mut file = locked_apk(&extracted)?;
+            let digest = apk_digest(&mut file)?;
+            file.rewind()?;
+            let info = read_manifest_info(&mut file, true)
+                .with_context(|| format!("Read APK manifest from {name}"))?;
+            ensure!(
+                !info.required_split_types_unreadable,
+                "A bundle manifest declares required split types that cannot be resolved"
+            );
+            parts.push(BundlePart {
+                path: extracted,
+                name,
+                digest,
+                metadata: info.metadata,
+                split: info.split,
+                is_split_required: info.is_split_required,
+                required_split_types: info.required_split_types,
+                split_types: info.split_types,
+            });
+        }
+        let base = parts
+            .iter()
+            .position(|part| part.split.is_none())
+            .context("The bundle has no base APK")?;
+        ensure!(
+            parts.iter().filter(|part| part.split.is_none()).count() == 1,
+            "The bundle contains more than one base APK"
+        );
+        let package = parts[base].metadata.package.clone();
+        let version = parts[base]
+            .metadata
+            .version_code
+            .context("The base APK has no versionCode")?;
+        ensure!(
+            i64::try_from(version).is_ok(),
+            "Android versionCode is out of range"
+        );
+        for (index, part) in parts.iter().enumerate() {
+            ensure!(
+                part.metadata.package == package,
+                "The bundle APKs have different package names"
+            );
+            ensure!(
+                part.metadata.version_code == Some(version),
+                "The bundle APKs have different versionCode values"
+            );
+            if index != base {
+                ensure!(
+                    part.split.is_some(),
+                    "The bundle contains an APK that is not a split"
+                );
+            }
+        }
+        verify_bundle_signatures(&parts)?;
+        let required_split_types = parts[base].required_split_types.clone();
+        Ok(Bundle {
+            total_size,
+            base,
+            parts,
+            required_split_types,
+            temp_dir: folder.clone(),
+        })
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&folder);
+    }
+    result
+}
+
+fn bundle_temp_dir() -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    std::env::temp_dir().join(format!(
+        "ez6-bundle-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+fn copy_limited(input: &mut impl Read, output: &mut impl Write, limit: u64) -> Result<u64> {
+    let mut limited = input.take(limit + 1);
+    let copied = std::io::copy(&mut limited, output).context("Copy a bundle APK")?;
+    ensure!(copied <= limit, "A bundle APK exceeds the size limit");
+    Ok(copied)
+}
+
+/// Best-effort signature comparison for v1-signed APKs. v2/v3 signatures live
+/// outside META-INF and are enforced atomically by PackageManager.
+fn verify_bundle_signatures(parts: &[BundlePart]) -> Result<()> {
+    let mut signatures = Vec::new();
+    for part in parts {
+        let mut archive =
+            zip::ZipArchive::new(File::open(&part.path)?).context("Read APK for signatures")?;
+        let mut files = BTreeMap::new();
+        for index in 0..archive.len() {
+            let entry = archive.by_index(index)?;
+            let name = entry.name().to_owned();
+            if !name.starts_with("META-INF/") {
+                continue;
+            }
+            let lower = name.to_ascii_lowercase();
+            if !(lower.ends_with(".rsa") || lower.ends_with(".dsa") || lower.ends_with(".ec")) {
+                continue;
+            }
+            let mut bytes = Vec::new();
+            entry
+                .take(MANIFEST_LIMIT + 1)
+                .read_to_end(&mut bytes)
+                .context("Read an APK signature block")?;
+            ensure!(
+                bytes.len() as u64 <= MANIFEST_LIMIT,
+                "An APK signature block is too large"
+            );
+            let digest: [u8; 32] = Sha256::digest(&bytes).into();
+            files.insert(name, digest);
+        }
+        signatures.push(files);
+    }
+    if signatures.iter().all(|files| !files.is_empty()) {
+        let first = &signatures[0];
+        ensure!(
+            signatures.iter().all(|files| files == first),
+            "The bundle APKs are signed with different certificates"
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -369,6 +800,186 @@ pub(crate) mod tests {
         apk.start_file("AndroidManifest.xml", options).unwrap();
         apk.write_all(manifest).unwrap();
         apk.finish().unwrap().into_inner()
+    }
+
+    fn bundle_apk(
+        package: &str,
+        version_code: u32,
+        split: Option<&str>,
+        required_split_types: Option<&str>,
+        split_types: Option<&str>,
+    ) -> Vec<u8> {
+        let mut strings: Vec<&str> = MANIFEST_STRINGS.to_vec();
+        strings[2] = package;
+        let mut ids = Vec::new();
+        let mut push = |value: &'static str, id: u32| {
+            strings.push(value);
+            ids.push(id);
+            (strings.len() - 1) as u32
+        };
+        let mut attributes = vec![
+            (u32::MAX, 1, 0x03, 2),
+            (NS, 3, 0x03, 4),
+            (NS, 5, 0x10, version_code),
+        ];
+        if let Some(split) = split {
+            let name = push("split", 0);
+            let value = push(Box::leak(split.to_owned().into_boxed_str()), 0);
+            attributes.push((u32::MAX, name, 0x03, value));
+        }
+        if let Some(required) = required_split_types {
+            let name = push("isSplitRequired", 0x0101_0591);
+            attributes.push((NS, name, 0x12, 1));
+            let types = push("requiredSplitTypes", 0x0101_064e);
+            let value = push(Box::leak(required.to_owned().into_boxed_str()), 0);
+            attributes.push((NS, types, 0x03, value));
+        }
+        if let Some(types) = split_types {
+            let name = push("splitTypes", 0x0101_064f);
+            let value = push(Box::leak(types.to_owned().into_boxed_str()), 0);
+            attributes.push((NS, name, 0x03, value));
+        }
+        let manifest = manifest_with(
+            string_pool(&strings, false),
+            &[root_resource_map(&ids)],
+            &attributes,
+        );
+        zip_manifest(&manifest)
+    }
+
+    fn bundle_archive(files: &[(&str, Vec<u8>)]) -> Vec<u8> {
+        let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        for (name, bytes) in files {
+            archive.start_file(*name, options).unwrap();
+            archive.write_all(bytes).unwrap();
+        }
+        archive.finish().unwrap().into_inner()
+    }
+
+    pub(crate) fn sample_bundle_apkm() -> Vec<u8> {
+        let base = bundle_apk(
+            "com.example.sample",
+            123,
+            None,
+            Some("base__abi,base__density"),
+            None,
+        );
+        let arm = bundle_apk(
+            "com.example.sample",
+            123,
+            Some("config.arm64_v8a"),
+            None,
+            Some("abi"),
+        );
+        let xx = bundle_apk(
+            "com.example.sample",
+            123,
+            Some("config.xxhdpi"),
+            None,
+            Some("density"),
+        );
+        bundle_archive(&[
+            ("base.apk", base),
+            ("split_config.arm64_v8a.apk", arm),
+            ("split_config.xxhdpi.apk", xx),
+        ])
+    }
+
+    #[test]
+    fn a_bundle_entry_outside_the_archive_is_rejected() -> Result<()> {
+        let base = bundle_apk("com.example.bundle", 123, None, None, None);
+        let archive = bundle_archive(&[("base.apk", base), ("../evil.apk", vec![0])]);
+        let path = std::env::temp_dir().join(format!(
+            "ez6-bundle-slip-{}-{}.apkm",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+        ));
+        fs::write(&path, archive)?;
+        let apk = Apk::from_path(path.clone());
+        fs::remove_file(path)?;
+        assert!(apk.bundle.is_none());
+        assert!(apk
+            .metadata
+            .err()
+            .is_some_and(|error| error.contains("unsafe path")));
+        Ok(())
+    }
+
+    #[test]
+    fn reads_a_bundle_and_selects_one_abi_and_one_density_split() -> Result<()> {
+        let base = bundle_apk(
+            "com.example.bundle",
+            123,
+            None,
+            Some("base__abi,base__density"),
+            None,
+        );
+        let arm = bundle_apk(
+            "com.example.bundle",
+            123,
+            Some("config.arm64_v8a"),
+            None,
+            Some("abi"),
+        );
+        let x86 = bundle_apk(
+            "com.example.bundle",
+            123,
+            Some("config.x86_64"),
+            None,
+            Some("abi"),
+        );
+        let xx = bundle_apk(
+            "com.example.bundle",
+            123,
+            Some("config.xxhdpi"),
+            None,
+            Some("density"),
+        );
+        let xxx = bundle_apk(
+            "com.example.bundle",
+            123,
+            Some("config.xxxhdpi"),
+            None,
+            Some("density"),
+        );
+        let archive = bundle_archive(&[
+            ("base.apk", base),
+            ("split_config.arm64_v8a.apk", arm),
+            ("split_config.x86_64.apk", x86),
+            ("split_config.xxhdpi.apk", xx),
+            ("split_config.xxxhdpi.apk", xxx),
+        ]);
+        let path = std::env::temp_dir().join(format!(
+            "ez6-bundle-test-{}-{}.apkm",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+        ));
+        fs::write(&path, archive)?;
+        let apk = Apk::from_path(path.clone());
+        fs::remove_file(path)?;
+        let bundle = apk.bundle.as_ref().context("bundle was not read")?;
+        assert_eq!(bundle.parts.len(), 5);
+        assert_eq!(
+            apk.metadata
+                .as_ref()
+                .map_err(|error| anyhow::anyhow!(error.clone()))?
+                .package,
+            "com.example.bundle"
+        );
+        let selected = select_splits(
+            bundle.splits().collect::<Vec<_>>(),
+            bundle.base().is_split_required,
+            bundle.required_split_types.as_deref(),
+            &["arm64-v8a".to_owned()],
+            480,
+        )?;
+        let names: Vec<_> = selected.iter().map(|part| part.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["split_config.arm64_v8a.apk", "split_config.xxhdpi.apk"]
+        );
+        Ok(())
     }
 
     #[test]
@@ -428,8 +1039,8 @@ pub(crate) mod tests {
         fs::write(&source, &bytes)?;
         let digest = Sha256::digest(&bytes).into();
         let running = AtomicBool::new(false);
-        let mismatched = InstallSnapshot::new(&source, &[0; 32], &running);
-        let verified = InstallSnapshot::new(&source, &digest, &running);
+        let mismatched = InstallSnapshot::new_named(&source, &[0; 32], "selected.apk", &running);
+        let verified = InstallSnapshot::new_named(&source, &digest, "selected.apk", &running);
         fs::remove_file(source)?;
 
         let error = mismatched
@@ -942,6 +1553,7 @@ pub(crate) mod tests {
                 version_code,
                 min_sdk: None,
             }),
+            bundle: None,
         };
         let files = [
             file("com.example.match", Some(9)),

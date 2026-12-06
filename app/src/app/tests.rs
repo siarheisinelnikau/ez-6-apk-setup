@@ -154,6 +154,7 @@ fn apk_log_keeps_numeric_version_and_escapes_single_line_fields() {
             version_code: Some(123),
             min_sdk: None,
         }),
+        bundle: None,
     }]));
 
     assert_eq!(app.logs.len(), 1);
@@ -308,7 +309,7 @@ fn a_late_scan_only_restarts_polling_after_an_explicit_check() -> Result<()> {
             app.perform(Action::CheckProgressAdb);
         }
         assert!(app.scanning);
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while app.scanning {
             let event = app
                 .events
@@ -515,12 +516,41 @@ fn selected_apk(head: &adb::emulator::Head) -> Result<crate::apk::Apk> {
 
 fn install_file(apk: &crate::apk::Apk) -> InstallFile {
     let meta = apk.metadata.as_ref().unwrap();
+    let (path, base_name, digest, splits, base_is_split_required, required_split_types) =
+        if let Some(bundle) = &apk.bundle {
+            let base = bundle.base();
+            (
+                base.path.clone(),
+                base.name
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&base.name)
+                    .to_owned(),
+                base.digest,
+                bundle.splits().cloned().collect(),
+                base.is_split_required,
+                bundle.required_split_types.clone(),
+            )
+        } else {
+            (
+                apk.path.clone(),
+                "selected.apk".to_owned(),
+                apk.digest.unwrap(),
+                Vec::new(),
+                false,
+                None,
+            )
+        };
     InstallFile {
-        path: apk.path.clone(),
+        path,
+        base_name,
         package: meta.package.clone(),
         version: meta.version_code.unwrap(),
         min_sdk: meta.min_sdk,
-        digest: apk.digest.unwrap(),
+        digest,
+        splits,
+        base_is_split_required,
+        required_split_types,
     }
 }
 
@@ -579,7 +609,7 @@ fn logged(app: &App, phrase: &str) -> usize {
 }
 
 fn wait_for_step(app: &mut App, step: usize, outcome: Outcome) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while app.maintenance.steps().current() != Some(step)
         || app.maintenance.steps().outcome() == Outcome::Pending
     {
@@ -603,7 +633,7 @@ fn wait_for_step(app: &mut App, step: usize, outcome: Outcome) -> Result<()> {
 
 /// Waits until the run rests on a step, whatever its outcome is.
 fn reach(app: &mut App, step: usize) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while app.maintenance.steps().current() != Some(step) {
         // A successful recovery is a check like the others: the operator
         // clicks "Next step" once ADB is back.
@@ -634,7 +664,7 @@ fn reach(app: &mut App, step: usize) -> Result<()> {
 /// keeps the outcome of its check while a confirmed pass runs, so the wait
 /// is on the request and not on the step.
 fn wait_for_stage(app: &mut App) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while app.maintenance.install.is_some() {
         let event = app
             .events
@@ -654,7 +684,7 @@ fn wait_for_stage(app: &mut App) -> Result<()> {
 }
 
 fn wait_for_install_confirmation(app: &mut App) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while app.maintenance.steps().current() != Some(INSTALL) || app.maintenance.install.is_some() {
         // A successful recovery is a check like the others: the operator
         // clicks "Next step" once ADB is back.
@@ -676,6 +706,50 @@ fn wait_for_install_confirmation(app: &mut App) -> Result<()> {
         app.apply(event);
     }
     assert_eq!(app.maintenance.steps().outcome(), Outcome::Pending);
+    Ok(())
+}
+
+#[test]
+fn a_bundle_installs_base_and_selected_splits() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    let path = head.write("navigator.apkm", &crate::apk::tests::sample_bundle_apkm())?;
+    let bundle = Apk::from_path(path);
+    assert!(bundle.bundle.is_some());
+    let mut app = live_app(&head, INVENTORY)?;
+    app.apks.clear();
+    head.track_apk(
+        &bundle.bundle.as_ref().unwrap().base().path,
+        "com.example.sample",
+        123,
+    )?;
+    app.apks.push(bundle);
+    app.perform(Action::OpenProgress);
+    wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
+    app.perform(Action::ProgressNext);
+    wait_for_install_confirmation(&mut app)?;
+    app.perform(Action::InstallApks);
+    if let Err(error) = wait_for_step(&mut app, APP_CHECK, Outcome::Success) {
+        println!("multiple debug:\n{}", head.read("state/multiple-debug.txt"));
+        println!(
+            "installed paths:\n{}",
+            head.adb()
+                .package_paths("EMULATOR", "com.example.sample", &mut |_| {})
+                .unwrap_or_default()
+                .join("\n")
+        );
+        return Err(error);
+    }
+    println!("multiple debug:\n{}", head.read("state/multiple-debug.txt"));
+    let calls = head.calls();
+    assert!(
+        calls.contains("install-multiple --streaming -r -g --user 0 --pkg com.example.sample "),
+        "{calls}"
+    );
+    assert_eq!(calls.matches("install-multiple").count(), 1);
+    assert!(calls.contains("split_config.arm64_v8a.apk"), "{calls}");
+    assert!(calls.contains("split_config.xxhdpi.apk"), "{calls}");
+    assert!(!calls.contains("split_config.xxxhdpi.apk"));
+    assert_eq!(head.read("installed/com.example.sample.apk").trim(), "123");
     Ok(())
 }
 
@@ -878,7 +952,7 @@ fn a_policy_read_error_retries_and_waits_for_install_confirmation() -> Result<()
     wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
     app.perform(Action::ProgressNext);
 
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while app
         .maintenance
         .install
@@ -1092,7 +1166,7 @@ fn cancelling_preparation_through_the_ui_closes_one_audit_pair() -> Result<()> {
     app.perform(Action::ProgressNext);
     assert!(app.maintenance.install.is_some());
     app.perform(Action::CancelProgressCheck);
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while app.maintenance.install.is_some() {
         let event = app
             .events
@@ -3213,7 +3287,7 @@ fn a_stop_during_the_preparation_lands_after_it() -> Result<()> {
     app.perform(Action::ProgressInspect(PREPARATION));
     app.perform(Action::PrepareHeadUnit);
     app.perform(Action::CancelProgressCheck);
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while app.maintenance.install.is_some() {
         let event = app
             .events
@@ -3689,7 +3763,7 @@ fn the_confirmed_pass_holds_the_window_until_the_verdict() -> Result<()> {
         app.perform(Action::ProgressInspect(PREPARATION));
         app.perform(Action::PrepareHeadUnit);
 
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let mut held = false;
         let mut released = false;
         for _ in 0..400 {

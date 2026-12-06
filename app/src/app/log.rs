@@ -82,7 +82,7 @@ impl App {
                 "> Изменить показ заставки при запуске",
             ),
             Action::RefreshDevice => ("> Refresh head unit status", "> Обновить статус ГУ"),
-            Action::AddApks => ("> Select APK files", "> Выбрать APK"),
+            Action::AddApks => ("> Select APK / bundle files", "> Выбрать APK / bundle"),
             Action::SaveSettings => ("> Save preferences", "> Сохранить параметры"),
             Action::OpenProgress => ("> Open maintenance steps", "> Открыть этапы обслуживания"),
             Action::DialogClose => ("> Close current view", "> Закрыть текущий экран"),
