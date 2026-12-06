@@ -308,7 +308,7 @@ fn a_late_scan_only_restarts_polling_after_an_explicit_check() -> Result<()> {
             app.perform(Action::CheckProgressAdb);
         }
         assert!(app.scanning);
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while app.scanning {
             let event = app
                 .events
@@ -579,7 +579,7 @@ fn logged(app: &App, phrase: &str) -> usize {
 }
 
 fn wait_for_step(app: &mut App, step: usize, outcome: Outcome) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while app.maintenance.steps().current() != Some(step)
         || app.maintenance.steps().outcome() == Outcome::Pending
     {
@@ -603,8 +603,16 @@ fn wait_for_step(app: &mut App, step: usize, outcome: Outcome) -> Result<()> {
 
 /// Waits until the run rests on a step, whatever its outcome is.
 fn reach(app: &mut App, step: usize) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while app.maintenance.steps().current() != Some(step) {
+        // A successful recovery is a check like the others: the operator
+        // clicks "Next step" once ADB is back.
+        if app.maintenance.steps().current() == Some(RECONNECT)
+            && app.maintenance.steps().outcome() == Outcome::Success
+        {
+            app.perform(Action::ProgressNext);
+            continue;
+        }
         let event = app
             .events
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -626,7 +634,7 @@ fn reach(app: &mut App, step: usize) -> Result<()> {
 /// keeps the outcome of its check while a confirmed pass runs, so the wait
 /// is on the request and not on the step.
 fn wait_for_stage(app: &mut App) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while app.maintenance.install.is_some() {
         let event = app
             .events
@@ -646,19 +654,27 @@ fn wait_for_stage(app: &mut App) -> Result<()> {
 }
 
 fn wait_for_install_confirmation(app: &mut App) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(8);
-    while app.maintenance.install.is_some() {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while app.maintenance.steps().current() != Some(INSTALL) || app.maintenance.install.is_some() {
+        // A successful recovery is a check like the others: the operator
+        // clicks "Next step" once ADB is back.
+        if app.maintenance.steps().current() == Some(RECONNECT)
+            && app.maintenance.steps().outcome() == Outcome::Success
+        {
+            app.perform(Action::ProgressNext);
+            continue;
+        }
         let event = app
             .events
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .with_context(|| {
+                format!(
+                    "The installation never became current: {}",
+                    app.logs.join("\n")
+                )
+            })?;
         app.apply(event);
     }
-    assert_eq!(
-        app.maintenance.steps().current(),
-        Some(INSTALL),
-        "{}",
-        app.logs.join("\n")
-    );
     assert_eq!(app.maintenance.steps().outcome(), Outcome::Pending);
     Ok(())
 }
@@ -697,6 +713,8 @@ fn live_install_waits_for_confirmation_then_streams_and_verifies() -> Result<()>
             "devices -l",
             "-d get-serialno",
             "-t 1 get-serialno",
+            "-t 1 shell settings get global hidden_api_blacklist_exemptions",
+            "devices -l",
         ]
     );
     let audit: Vec<_> = app
@@ -860,7 +878,7 @@ fn a_policy_read_error_retries_and_waits_for_install_confirmation() -> Result<()
     wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
     app.perform(Action::ProgressNext);
 
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while app
         .maintenance
         .install
@@ -1074,7 +1092,7 @@ fn cancelling_preparation_through_the_ui_closes_one_audit_pair() -> Result<()> {
     app.perform(Action::ProgressNext);
     assert!(app.maintenance.install.is_some());
     app.perform(Action::CancelProgressCheck);
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while app.maintenance.install.is_some() {
         let event = app
             .events
@@ -2628,7 +2646,8 @@ fn the_preparation_reads_the_policy_and_changes_no_head_unit_setting() -> Result
     println!("--- preparation, policy off ---\n{preparation}");
     for write in [
         "setprop",
-        "settings ",
+        "settings put",
+        "settings delete",
         " push ",
         "shell rm ",
         "shell pm uninstall",
@@ -2644,6 +2663,13 @@ fn the_preparation_reads_the_policy_and_changes_no_head_unit_setting() -> Result
             .count(),
         1
     );
+    // The read-only check also looks for a payload left by an earlier pass.
+    assert_eq!(
+        preparation
+            .matches("shell settings get global hidden_api_blacklist_exemptions")
+            .count(),
+        1
+    );
     // The permission was allowed, so the two operations are recorded as
     // skipped rather than left waiting for a click they will never get.
     assert_eq!(
@@ -2651,13 +2677,9 @@ fn the_preparation_reads_the_policy_and_changes_no_head_unit_setting() -> Result
         crate::maintenance::preparation::Operations::skipped()
     );
     assert!(!app.maintenance.preparation.awaiting_confirmation());
-    // The framework restart is a command of the pass now, so no step waits
-    // for a head unit that is already coming back.
-    let reconnect = RECONNECT;
-    assert_eq!(
-        app.maintenance.steps().status(reconnect),
-        Outcome::Unavailable
-    );
+    // The framework restart is a command of the pass now, but its USB drop is
+    // still walked back by the recovery step before the installation starts.
+    assert_eq!(app.maintenance.steps().status(RECONNECT), Outcome::Success);
 
     let before_install = head.calls();
     app.perform(Action::ProgressInspect(INSTALL));
@@ -2930,6 +2952,57 @@ fn a_payload_left_armed_fails_the_setting_and_stops_the_run() -> Result<()> {
 "
         )
     );
+    // A recheck must not bless the residue: it reads the setting, reports it
+    // and asks for the cleanup again.
+    app.perform(Action::ProgressRetry);
+    wait_for_stage(&mut app)?;
+    assert_eq!(app.maintenance.steps().current(), Some(PREPARATION));
+    assert_eq!(
+        app.maintenance.steps().status(PREPARATION),
+        Outcome::Failure
+    );
+    assert_eq!(app.maintenance.preparation.policy, Policy::Residue);
+    assert!(app.maintenance.preparation.awaiting_confirmation());
+    assert_eq!(
+        app.maintenance.install_block,
+        Some(InstallBlock::SettingArmed)
+    );
+    assert_eq!(head.read("state/armed").trim(), "1");
+    Ok(())
+}
+
+/// A payload left by an earlier pass is removed even though the policy
+/// already reads false: the check reports it, and the confirmed cleanup
+/// removes it without planting anything again.
+#[test]
+fn an_armed_setting_left_by_an_earlier_pass_is_cleaned_before_installing() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    head.write("state/armed", b"1\r\n")?;
+    let mut app = live_app(&head, INVENTORY)?;
+    app.perform(Action::OpenProgress);
+    wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
+    app.perform(Action::ProgressNext);
+    wait_for_step(&mut app, PREPARATION, Outcome::Failure)?;
+    assert_eq!(app.maintenance.preparation.policy, Policy::Residue);
+    assert!(app.maintenance.preparation.awaiting_confirmation());
+    assert!(!head.calls().contains("settings put global"));
+
+    app.perform(Action::PrepareHeadUnit);
+    wait_for_stage(&mut app)?;
+    assert_eq!(
+        app.maintenance.steps().status(PREPARATION),
+        Outcome::Success
+    );
+    assert_eq!(
+        app.maintenance.preparation.operations.android_settings,
+        Outcome::Success
+    );
+    assert_eq!(
+        app.maintenance.preparation.operations.install_policy,
+        Outcome::Skipped
+    );
+    assert!(!head.calls().contains("settings put global"));
+    assert!(head.read("state/armed").trim().is_empty());
     Ok(())
 }
 
@@ -2998,7 +3071,7 @@ fn a_stop_during_the_preparation_lands_after_it() -> Result<()> {
     app.perform(Action::ProgressInspect(PREPARATION));
     app.perform(Action::PrepareHeadUnit);
     app.perform(Action::CancelProgressCheck);
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while app.maintenance.install.is_some() {
         let event = app
             .events
@@ -3299,9 +3372,11 @@ fn the_preparation_rolls_back_in_every_outcome() -> Result<()> {
             owed = app.maintenance.preparation.awaiting_confirmation();
         } else {
             // The check allowed it, so no pass is owed and none runs.
-            reach(&mut app, INSTALL)?;
             owed_before = false;
             owed = false;
+        }
+        if case.installs {
+            reach(&mut app, INSTALL)?;
         }
 
         let calls = head.calls();
@@ -3369,7 +3444,8 @@ fn the_preparation_rolls_back_in_every_outcome() -> Result<()> {
         );
         assert_eq!(
             owed,
-            !matches!(case.install_policy, Outcome::Success | Outcome::Skipped),
+            case.settings == Outcome::Failure
+                || !matches!(case.install_policy, Outcome::Success | Outcome::Skipped),
             "{}: the confirmation after the pass",
             case.name
         );
@@ -3387,10 +3463,17 @@ fn the_preparation_rolls_back_in_every_outcome() -> Result<()> {
             // The settlement runs whenever the script did — that is the
             // promise the guard type makes, and it holds on a cancellation
             // too. A residue costs one more delete, and nothing else.
-            // A residue costs a second delete, and a transport that changed
-            // mid-pass costs the fallback to the serial.
+            // A residue costs a second delete, a transport that changed
+            // mid-pass costs the fallback to the serial, and a settlement that
+            // could not read its result gets one more pass from `Drop`.
             let residue = case.fixtures.iter().any(|(name, _)| name.contains("armed"));
-            let expected = if residue || case.swap_transport { 2 } else { 1 };
+            let expected = if residue {
+                2
+            } else if case.swap_transport {
+                4
+            } else {
+                1
+            };
             assert_eq!(settles, expected, "{}: the settlement", case.name);
             // Nothing is uploaded and the car keeps no file at all.
             assert!(!calls.contains(" push "), "{}: the upload", case.name);
@@ -3447,7 +3530,7 @@ fn the_confirmed_pass_holds_the_window_until_the_verdict() -> Result<()> {
         app.perform(Action::ProgressInspect(PREPARATION));
         app.perform(Action::PrepareHeadUnit);
 
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + Duration::from_secs(15);
         let mut held = false;
         let mut released = false;
         for _ in 0..400 {

@@ -29,8 +29,10 @@
 //! the triggered application, which once left the screen black after a restart;
 //! and a listener as the only thing it runs.
 //!
-//! The property is *not* restarted here. `ctl.restart zygote` applies it, and
-//! also drops USB back to Host, so the operator decides when that happens.
+//! The pass ends with `ctl.restart zygote`, after the read-back rather than
+//! before: it applies what was written, and a restart that does not answer has
+//! not un-written the policy or the removal. The restart also drops USB back to
+//! Host, which is why the workflow restores Device afterwards.
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Unlock {
@@ -40,6 +42,9 @@ pub enum Unlock {
     /// The property was set to `false` through the raised shell, and the
     /// setting was read back as `null`.
     Unlocked,
+    /// The policy already read `false`; the setting left armed by an earlier
+    /// pass was removed and read back as `null`.
+    Cleaned,
     /// The property did not change. The text is what the head unit said, which
     /// is the whole point: a preparation that failed has to name itself.
     Blocked {
@@ -59,6 +64,7 @@ impl std::fmt::Display for Unlock {
         match self {
             Self::Ready => formatter.write_str("the installer checks were already off"),
             Self::Unlocked => formatter.write_str("the installer checks are off"),
+            Self::Cleaned => formatter.write_str("the payload left by an earlier pass was removed"),
             Self::Blocked { reason, armed, .. } => {
                 write!(formatter, "the installer checks are still on: {reason}")?;
                 if *armed {

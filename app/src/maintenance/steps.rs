@@ -168,7 +168,7 @@ impl StepView {
         match index {
             0 => match self.preparation.policy {
                 Policy::Allowed => Outcome::Success,
-                Policy::Blocked => Outcome::Failure,
+                Policy::Blocked | Policy::Residue => Outcome::Failure,
                 Policy::Unconfirmed | Policy::UserUnavailable => Outcome::Failure,
                 Policy::Unread => Outcome::Pending,
             },
@@ -674,6 +674,19 @@ impl Step for PreparationStep {
                 "Прошивка запрещает установку APK через ADB.",
             );
         }
+        if view.preparation.policy == Policy::Residue {
+            return if view.running {
+                text(
+                    "Removing the setting left by an earlier pass.",
+                    "Снимаем настройку, оставшуюся от прошлого прохода.",
+                )
+            } else {
+                text(
+                    "The install flag is off, but a firmware setting is still armed.\nConfirm to remove it before installing.",
+                    "Флаг установки выключен, но настройка прошивки ещё взведена.\nПодтвердите, чтобы снять её перед установкой.",
+                )
+            };
+        }
         if view.policy_attempt.is_some() && view.outcome == Outcome::Pending {
             return text(
                 "Checking the install flag. Read-only.",
@@ -687,16 +700,16 @@ impl Step for PreparationStep {
                 "Останавливаем подготовку после этой команды.",
             ),
             Outcome::Pending if view.running => text(
-                "One confirmed pass writes both operations.\nThe head unit is not restarted.",
-                "Одно подтверждение пишет обе операции.\nПерезапуска ГУ не будет.",
+                "One confirmed pass writes both operations.\nThe framework restarts after the verdict.",
+                "Одно подтверждение пишет обе операции.\nПерезапуск framework — после вердикта.",
             ),
             Outcome::Pending => text(
                 "One confirmation writes both operations.",
                 "Одно подтверждение пишет обе операции.",
             ),
             Outcome::Success => text(
-                "The firmware allows installation over ADB.\nThe permission is read again before every APK.",
-                "Прошивка разрешает установку через ADB.\nРазрешение читается заново перед каждым APK.",
+                "The firmware allows installation over ADB.\nIf ADB drops after the restart, restore USB Device.",
+                "Прошивка разрешает установку через ADB.\nЕсли после перезапуска пропадёт ADB, верните USB Device.",
             ),
             Outcome::Failure if view.preparation.policy == Policy::UserUnavailable => text(
                 "Authorized ADB and Android user 0 required.",
@@ -717,6 +730,15 @@ impl Step for PreparationStep {
     }
 
     fn label(&self, view: &StepView) -> Label {
+        if view.voice.is_live()
+            && view.outcome == Outcome::Failure
+            && view.preparation.policy == Policy::Residue
+        {
+            return Label {
+                text: text("Cleanup required", "Нужна очистка"),
+                tone: Tone::Warning,
+            };
+        }
         if view.voice.is_live() && view.blocked && view.outcome == Outcome::Failure {
             return Label {
                 text: text("Blocked", "Запрещено"),
@@ -754,6 +776,7 @@ impl Step for PreparationStep {
                 Policy::Unread => (POLICY_UNREAD, Tone::Muted),
                 Policy::Allowed => (POLICY_OFF, Tone::Good),
                 Policy::Blocked => (POLICY_ON, Tone::Bad),
+                Policy::Residue => (text("Residue", "Остаток"), Tone::Warning),
                 Policy::Unconfirmed => (POLICY_UNCONFIRMED, Tone::Warning),
                 Policy::UserUnavailable => (POLICY_UNREAD, Tone::Muted),
             };
@@ -849,6 +872,13 @@ impl Step for ReconnectStep {
     }
 
     fn reads_the_head_unit(&self) -> bool {
+        true
+    }
+
+    /// The recovery is a live stage: the framework restart at the end of the
+    /// preparation can drop USB back to Host, and the operator restores it
+    /// before the installation continues.
+    fn is_performed_live(&self) -> bool {
         true
     }
 }
@@ -1173,7 +1203,7 @@ pub const STEPS: [&dyn Step; 15] = [
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::maintenance::StepKind;
+    use crate::maintenance::{StepKind, PREPARATION};
 
     /// Every step is its own object, and the registry is the workflow: no
     /// duplicate, no gap, and the kinds the tests and the log name are the
@@ -1273,7 +1303,7 @@ mod tests {
                 step.kind()
             );
         }
-        let preparation = STEPS[7];
+        let preparation = STEPS[PREPARATION];
         assert_eq!(preparation.iterations().len(), 3);
         assert!(!preparation.iterations()[0].confirmed);
         assert!(preparation.iterations()[1].confirmed);

@@ -474,11 +474,6 @@ impl App {
                                     _ => HeadUnitError::Operation(format!("{error:#}")),
                                 }
                             })?;
-                        // A pass is approved on one transport; a head unit
-                        // that came back on another one is not the one that
-                        // was approved.
-                        require_approved_transport(&adb, &serial, transport, &mut log)
-                            .map_err(|error| HeadUnitError::Target(format!("{error:#}")))?;
                         Ok(answer)
                     });
                 Event::Preparation { request, result }
@@ -515,10 +510,9 @@ impl App {
         // The audit pair owns its strings: a blocked preparation names the
         // reason the head unit gave, and that line is the whole point of the
         // failure.
-        let (outcome, skip, audit): (Outcome, bool, (String, String)) = match &result {
+        let (outcome, audit): (Outcome, (String, String)) = match &result {
             Ok(Unlock::Unlocked) => (
                 Outcome::Success,
-                false,
                 (
                     "< Preparation exited: the firmware allows installation over ADB. The policy is off, the payload was removed and its removal read back, so the head unit keeps nothing of the pass — it is safe to go on."
                         .to_owned(),
@@ -528,7 +522,6 @@ impl App {
             ),
             Ok(Unlock::Ready) => (
                 Outcome::Success,
-                true,
                 (
                     "< Preparation exited: the firmware already allowed installation. Nothing was planted, so there is nothing to remove — it is safe to go on."
                         .to_owned(),
@@ -536,9 +529,17 @@ impl App {
                         .to_owned(),
                 ),
             ),
+            Ok(Unlock::Cleaned) => (
+                Outcome::Success,
+                (
+                    "< Preparation exited: the firmware already allowed installation. The payload left by an earlier pass was removed and its removal read back — the head unit keeps nothing of it, so it is safe to go on."
+                        .to_owned(),
+                    "< Выход из подготовки. Прошивка уже разрешала установку. Взведённая прошлым проходом настройка снята и снятие прочитано обратно — на ГУ от неё ничего не осталось, можно двигаться дальше."
+                        .to_owned(),
+                ),
+            ),
             Ok(Unlock::Blocked { reason, policy, .. }) => (
                 Outcome::Failure,
-                false,
                 (
                     format!(
                         "< Preparation exited: the policy is {policy} and the head unit said — {reason}"
@@ -550,7 +551,6 @@ impl App {
             ),
             Err(error) => (
                 Outcome::Failure,
-                false,
                 (
                     format!("< Preparation exited: {error}"),
                     format!("< Выход из подготовки. {error}"),
@@ -562,6 +562,7 @@ impl App {
         // policy, and the card has to say which one.
         let (android_settings, install_policy) = match &result {
             Ok(Unlock::Unlocked) => (Outcome::Success, Outcome::Success),
+            Ok(Unlock::Cleaned) => (Outcome::Success, Outcome::Skipped),
             Ok(Unlock::Ready) => (Outcome::Skipped, Outcome::Skipped),
             Ok(Unlock::Blocked { armed, policy, .. }) => (
                 if *armed {
@@ -602,9 +603,7 @@ impl App {
         }
         self.reset_dialog_hits();
         self.start_motion(Motion::Step { from });
-        if !skip {
-            self.request_progress_check();
-        }
+        self.request_progress_check();
     }
 
     /// Runs one installation stage in a worker thread and logs its results.
@@ -741,6 +740,22 @@ impl App {
                         {
                             require_approved_transport(&adb, &serial, transport, &mut log)
                                 .map_err(|error| HeadUnitError::Target(format!("{error:#}")))?;
+                            match adb
+                                .setting_is_armed(transport, &mut log)
+                                .map_err(|error| HeadUnitError::Operation(format!("{error:#}")))?
+                            {
+                                Some(false) => {}
+                                Some(true) => {
+                                    return Err(HeadUnitError::InstallBlocked(
+                                        InstallBlock::SettingArmed,
+                                    ))
+                                }
+                                None => {
+                                    return Err(HeadUnitError::InstallBlocked(
+                                        InstallBlock::PolicyUnknown,
+                                    ))
+                                }
+                            }
                         }
                         Ok(outcome)
                     });
@@ -816,6 +831,11 @@ impl App {
                     Policy::Unconfirmed,
                     "< Permission check exited: access unconfirmed. No system settings changed.",
                     "< Выход из проверки допуска. Допуск не подтверждён. Настройки не менялись.",
+                ),
+                Err(HeadUnitError::InstallBlocked(InstallBlock::SettingArmed)) => (
+                    Policy::Residue,
+                    "< Permission check exited: installation is allowed, but a setting is still armed. Cleanup is owed.",
+                    "< Выход из проверки допуска. Установка разрешена, но настройка всё ещё взведена. Нужна очистка.",
                 ),
                 Err(_) => (
                     Policy::Unread,

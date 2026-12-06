@@ -1,7 +1,7 @@
 //! The maintenance dialog: the steps of the workflow and the current one.
 
 use super::*;
-use crate::maintenance::{DISCOVERY, INSTALL, PREPARATION};
+use crate::maintenance::{Policy, DISCOVERY, INSTALL, PREPARATION};
 use crate::model::InstallBlock;
 
 /// How wide the column of step rows is; the detail panel takes the rest of the
@@ -14,6 +14,18 @@ const RISKY: Text = text("risky", "риск");
 impl ProgressView<'_> {
     fn firmware_blocks_install(self) -> bool {
         !self.demo && self.install_block == Some(InstallBlock::FirmwareDenied)
+    }
+
+    /// A blocked policy or a payload left by an earlier pass both need the
+    /// confirmed preparation. The card is red only for a firmware refusal; a
+    /// residue is reported as a warning.
+    fn preparation_is_owed(self) -> bool {
+        !self.demo
+            && (self.preparation.policy.owed()
+                || matches!(
+                    self.install_block,
+                    Some(InstallBlock::FirmwareDenied | InstallBlock::SettingArmed)
+                ))
     }
 }
 
@@ -778,6 +790,11 @@ refused. Restart the head unit and repeat.",
                         // The one confirmation of the whole procedure. It is
                         // offered while the firmware refuses and until the
                         // confirmed pass has answered.
+                        Some(StepKind::Preparation)
+                            if owed && view.preparation.policy == Policy::Residue =>
+                        {
+                            self.t("Clean up the head unit", "Очистить ГУ")
+                        }
                         Some(StepKind::Preparation) if owed => {
                             self.t("Prepare the head unit", "Подготовить ГУ")
                         }
@@ -885,7 +902,7 @@ refused. Restart the head unit and repeat.",
                     // check that would find it again.
                     let prepare = !demo
                         && inspected_step == Some(PREPARATION)
-                        && view.firmware_blocks_install()
+                        && view.preparation_is_owed()
                         && view.preparation.awaiting_confirmation();
                     if prepare {
                         self.choice(
@@ -1139,7 +1156,7 @@ refused. Restart the head unit and repeat.",
             stopped_later: view.install_block.is_some()
                 && progress.status(INSTALL) == Outcome::Failure
                 && progress.status(PREPARATION).succeeded(),
-            policy_already_allows: view.preparation.policy == crate::maintenance::Policy::Allowed
+            policy_already_allows: view.preparation.policy == Policy::Allowed
                 && view.install_block == Some(InstallBlock::FirmwareDenied),
             preparation,
         }

@@ -97,12 +97,17 @@ In the live workflow, **Prepare for installation** shows three iterations:
 **Android settings** and **Install policy** — the two writes the operator
 confirms.
 
-The first iteration runs on its own and only reads the head unit. If every APK
+The first iteration runs on its own and only reads the head unit: the policy, the
+active user, and the setting an earlier pass may have left armed. If every APK
 version already matches, the step is skipped without reading the flag.
 
 - **The block is off.** The flag is green, both writes are marked **Skipped**,
   nothing is written to the head unit, and the step gives way to the installation
   confirmation.
+- **An armed setting remains.** The flag is off, but the setting left by an
+  earlier pass is still armed: the step is marked with a warning, the button
+  reads **Clean up the head unit**, and the pass only removes the setting and
+  writes nothing.
 - **The block is on.** The card turns red, both writes wait for a confirmation,
   and one button appears: **Prepare the head unit**. The sub-items have no
   buttons of their own.
@@ -122,7 +127,7 @@ there too. Closing the window during the pass becomes a request to close once th
 head unit answers. A read-only check does not hold the window: it can be cancelled
 and the operator can look at another step.
 
-One confirmation, one worker and **four commands on the head unit, and no file
+One confirmation, one worker and **five commands on the head unit, and no file
 on the car at all**: no `push`, no `sh`, no `/data/local/tmp`. The session is fed
 line by line from the host, and the stdin of each command is what reaches the
 shell:
@@ -132,6 +137,7 @@ settings put global hidden_api_blacklist_exemptions $(printf '<payload>')
 toybox nc -w 10 127.0.0.1 4321          ← stdin: id, setprop, getprop, exit
 settings delete global hidden_api_blacklist_exemptions
 settings get global hidden_api_blacklist_exemptions
+setprop ctl.restart zygote              ← after the verdict
 ```
 
 The payload is multi-line and a command line cannot carry it, so its lines go as

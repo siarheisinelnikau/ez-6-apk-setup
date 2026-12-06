@@ -743,10 +743,12 @@ impl Adb {
     /// the firmware setting, write the install policy through the shell it
     /// raises, then clean the setting up again and read both settings back.
     ///
-    /// The cleanup runs whatever happened above it, because a payload left
-    /// armed is replayed by zygote at every start. The pass takes no outside
-    /// hand: once it has started it runs to its verdict, and a stop is a
-    /// request to stop after it rather than inside it.
+    /// If the policy already reads `false`, nothing is planted, but a setting
+    /// left armed by an earlier pass is removed and read back before the pass
+    /// returns. The cleanup runs whatever happened above it, because a payload
+    /// left armed is replayed by zygote at every start. The pass takes no
+    /// outside hand: once it has started it runs to its verdict, and a stop is
+    /// a request to stop after it rather than inside it.
     pub fn prepare_installer(
         &self,
         transport: u64,
@@ -758,7 +760,36 @@ impl Adb {
                 "< {} already reads false — the preparation has nothing to plant",
                 unlock::PROPERTY
             ));
-            return Ok(Unlock::Ready);
+            let setting = self.setting_value(transport, log)?;
+            if setting.as_deref() == Some("null") {
+                return Ok(Unlock::Ready);
+            }
+            log(format!(
+                "< {} still holds a payload; removing it before the installation",
+                unlock::SETTING
+            ));
+            let cleaned = match self.settle_setting(transport, serial, log) {
+                Ok(value) => value,
+                Err(error) => {
+                    return Ok(Unlock::Blocked {
+                        policy: true,
+                        armed: true,
+                        reason: format!("{error:#}"),
+                    })
+                }
+            };
+            if cleaned.as_deref() == Some("null") {
+                return Ok(Unlock::Cleaned);
+            }
+            return Ok(Unlock::Blocked {
+                policy: true,
+                armed: true,
+                reason: format!(
+                    "the payload is still armed in {}: {}",
+                    unlock::SETTING,
+                    cleaned.as_deref().unwrap_or("unknown")
+                ),
+            });
         }
         let result = (|| -> Result<Unlock> {
             // The block ends before the settlement, so the borrow of the log
@@ -891,6 +922,19 @@ impl Adb {
             Some(true) => Err(InstallBlock::FirmwareDenied.into()),
             None => Err(InstallBlock::PolicyUnknown.into()),
         }
+    }
+
+    /// Whether `hidden_api_blacklist_exemptions` still holds a payload. `None`
+    /// means the setting could not be read, and the caller must not treat the
+    /// unknown as clean.
+    pub fn setting_is_armed(
+        &self,
+        transport: u64,
+        log: &mut impl FnMut(String),
+    ) -> Result<Option<bool>> {
+        Ok(self
+            .setting_value(transport, log)?
+            .map(|value| value != "null"))
     }
 
     /// Read the install flag, reading it again when the head unit does not
@@ -1217,8 +1261,8 @@ where
     transport: u64,
     serial: &'a str,
     log: &'a mut F,
-    /// Set when the pass settled the setting itself, so `Drop` does not repeat
-    /// it.
+    /// Set when the pass read the setting back as `null`, so `Drop` does not
+    /// repeat a settlement that is already proven.
     settled: bool,
 }
 
@@ -1239,10 +1283,14 @@ where
     /// This is the state the pass has to leave the head unit in, so it runs on
     /// every way out.
     fn settle(&mut self) -> Result<String> {
-        self.settled = true;
-        self.adb
-            .settle_setting(self.transport, self.serial, self.log)
-            .map(|value| value.unwrap_or_else(|| "unknown".to_owned()))
+        let value = self
+            .adb
+            .settle_setting(self.transport, self.serial, self.log)?;
+        // A confirmed residue already got its second delete. An error or an
+        // unreadable answer leaves `Drop` a chance to settle it before the
+        // pass reports.
+        self.settled = value.is_some();
+        Ok(value.unwrap_or_else(|| "unknown".to_owned()))
     }
 }
 

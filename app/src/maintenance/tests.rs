@@ -30,8 +30,8 @@ fn each_demo_step_can_fail_retry_and_succeed() {
 }
 
 /// A failed preparation repeats itself: its confirmation is only worth
-/// offering again once the policy is known. A failed restart repeats the
-/// cable, because the restart is what sends USB back to Host.
+/// offering again once the policy is known. A failed recovery repeats the
+/// cable, because USB has to come back before the installation can go on.
 #[test]
 fn a_risky_stage_that_failed_repeats_what_it_depends_on() {
     let mut progress = Progress::default();
@@ -96,7 +96,7 @@ fn firmware_denial_and_already_present_have_distinct_paths() {
 }
 
 /// A head unit whose installer already answers skips the preparation, the
-/// restart and the reconnection: those are the demo's simulation of a
+/// reconnection and the verification: those are the demo's simulation of a
 /// firmware that had to be changed.
 #[test]
 fn an_answering_installer_skips_the_firmware_stages() {
@@ -124,7 +124,7 @@ fn an_answering_installer_skips_the_firmware_stages() {
 }
 
 #[test]
-fn retry_reuses_a_confirmed_restart_and_rechecks_packages_before_reinstalling() {
+fn retry_reuses_a_confirmed_recovery_and_rechecks_packages_before_reinstalling() {
     let mut progress = Progress::default();
     for _ in 0..RECONNECT + 1 {
         assert!(progress.mark(Outcome::Success));
@@ -165,10 +165,10 @@ fn a_live_run_keeps_its_hidden_steps_hidden_when_everything_is_present() {
     assert!(progress.mark(Outcome::AlreadyPresent));
     assert!(progress.advance());
     assert_eq!(progress.current(), Some(SUMMARY));
-    assert_eq!(progress.shown().len(), STEPS.len() - 4);
-    assert_eq!(progress.number(SUMMARY), STEPS.len() - 4);
+    assert_eq!(progress.shown().len(), STEPS.len() - 3);
+    assert_eq!(progress.number(SUMMARY), STEPS.len() - 3);
     assert_eq!(progress.status(PREPARATION), Outcome::Skipped);
-    assert_eq!(progress.status(RECONNECT), Outcome::Unavailable);
+    assert_eq!(progress.status(RECONNECT), Outcome::Skipped);
     assert_eq!(progress.status(TRANSFER), Outcome::Unavailable);
 }
 
@@ -177,10 +177,10 @@ fn a_live_run_keeps_its_hidden_steps_hidden_when_everything_is_present() {
 fn the_neighbours_of_a_live_step_are_shown_steps() {
     let progress = walk_live_to(PREPARATION);
     assert_eq!(progress.previous(), Some(INVENTORY));
-    assert_eq!(progress.next(), Some(INSTALL));
+    assert_eq!(progress.next(), Some(RECONNECT));
     let progress = walk_live_to(INSTALL);
-    assert_eq!(progress.previous(), Some(PREPARATION));
-    assert_eq!(progress.number(INSTALL), PREPARATION + 2);
+    assert_eq!(progress.previous(), Some(RECONNECT));
+    assert_eq!(progress.number(INSTALL), PREPARATION + 3);
     assert_eq!(progress.status(PREPARATION), Outcome::Success);
     // The demo lists every step, so its neighbours are adjacent.
     let demo = Progress::default();
@@ -202,10 +202,9 @@ fn live_workflow_keeps_all_steps_and_does_not_complete_unavailable_actions() {
         }
         assert!(progress.advance());
     }
-    // The restart, reconnection, verification, transfer and approval
-    // stages need the firmware installer API, so they are never completed
-    // live.
-    assert_eq!(progress.status(RECONNECT), Outcome::Unavailable);
+    // The verification, transfer and approval stages need the firmware
+    // installer API, so they are never completed live.
+    assert_eq!(progress.status(RECONNECT), Outcome::Success);
     assert_eq!(progress.status(ADMISSION), Outcome::Unavailable);
     assert!(!progress.mark(Outcome::Skipped));
     assert!(progress.mark(Outcome::Failure));
@@ -246,7 +245,14 @@ fn live_workflow_runs_every_install_stage_after_the_versions_differ() {
         assert!(progress.mark(Outcome::Success));
         assert!(progress.advance());
     }
-    assert_eq!(ran, [StepKind::Preparation, StepKind::Install]);
+    assert_eq!(
+        ran,
+        [
+            StepKind::Preparation,
+            StepKind::Reconnect,
+            StepKind::Install
+        ]
+    );
 
     assert!(progress.mark(Outcome::Success));
     assert!(progress.advance());
@@ -254,12 +260,12 @@ fn live_workflow_runs_every_install_stage_after_the_versions_differ() {
     assert!(progress.advance());
     assert_eq!(progress.current(), None);
     assert_eq!(progress.shown_completed(), progress.shown().len());
-    assert_eq!(progress.shown().len(), STEPS.len() - 4);
+    assert_eq!(progress.shown().len(), STEPS.len() - 3);
     assert_eq!(progress.fraction(), 1.);
 }
 
 #[test]
-fn a_live_retry_keeps_the_firmware_stages_unavailable() {
+fn a_live_retry_keeps_the_firmware_api_stages_unavailable() {
     let mut progress = Progress::live();
     while progress.current() != Some(INSTALL) {
         if progress.outcome() == Outcome::Pending {
@@ -270,7 +276,7 @@ fn a_live_retry_keeps_the_firmware_stages_unavailable() {
     assert!(progress.mark(Outcome::Failure));
     assert!(progress.retry());
     assert_eq!(progress.current(), Some(INVENTORY));
-    assert_eq!(progress.status(RECONNECT), Outcome::Unavailable);
+    assert_eq!(progress.status(RECONNECT), Outcome::Pending);
     assert_eq!(progress.status(ADMISSION), Outcome::Unavailable);
     assert_eq!(progress.status(PREPARATION), Outcome::Pending);
 }
@@ -300,6 +306,7 @@ fn a_blocked_preparation_retries_its_own_check() {
     assert!(progress.retry());
     assert_eq!(progress.current(), Some(PREPARATION));
     assert_eq!(progress.outcome(), Outcome::Pending);
-    // The stages behind it stay hidden while it is the one being retried.
-    assert_eq!(progress.status(RECONNECT), Outcome::Unavailable);
+    // The recovery is not hidden: the preparation's restart can drop USB, and
+    // the operator has to walk it back before the installation.
+    assert_eq!(progress.status(RECONNECT), Outcome::Pending);
 }

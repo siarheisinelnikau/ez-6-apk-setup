@@ -14,16 +14,21 @@
 //! Iteration 1 decides whether 2 and 3 are owed at all. A head unit whose
 //! firmware already allows installation skips both, and the card says so.
 //!
-//! Iterations 2 and 3 are one confirmed pass, and the pass is **one command**:
-//! a single approval, one worker, one invocation of the script on the head
-//! unit. That is what makes it atomic — a pass split over two commands could
-//! be cut short between them, and the interruption would leave the setting
-//! armed, which zygote replays at every start. A head unit that once came up
-//! with a black screen and no ADB is why the cleanup is not a second call.
+//! Iterations 2 and 3 are one confirmed pass: a single approval, one worker,
+//! and the commands that plant the payload, feed the raised shell and settle
+//! the setting. The cleanup is what makes the pass safe to interrupt — a pass
+//! cut short with the setting armed would be replayed by zygote at every start.
+//! A head unit that once came up with a black screen and no ADB is why the
+//! cleanup is a command of its own, not a second call to the shell.
 //!
-//! What one command does not give is a rollback: the script writes, reads back
-//! and reports, and the verdict is the read-back. A pass that left the setting
-//! armed says so on the card instead of hiding it, and the run stops.
+//! The pass ends with the framework restart the recipe ends with, after the
+//! read-back: the restart applies what was written, and an answer it does not
+//! give has not un-written the policy or the removal.
+//!
+//! What the pass does not give is a rollback: it writes, reads back and
+//! reports, and the verdict is the read-back. A pass that left the setting
+//! armed says so on the card instead of hiding it, and the run stays on the
+//! step until the cleanup is confirmed.
 //!
 //! Nothing here knows about the window: the app records what the head unit
 //! answered, and the card reads it back.
@@ -40,6 +45,9 @@ pub enum Policy {
     Allowed,
     /// The firmware refuses installation over ADB.
     Blocked,
+    /// The policy allows installation, but the setting that raises the system
+    /// shell is still armed from an earlier pass.
+    Residue,
     /// The head unit answered something this program cannot read.
     Unconfirmed,
     /// The shell is not authorized, or the active user is not user 0.
@@ -47,9 +55,10 @@ pub enum Policy {
 }
 
 impl Policy {
-    /// Whether the two operations are owed: only a refusal asks for them.
+    /// Whether the two operations are owed: a refusal asks for both, and a
+    /// residue asks for the cleanup.
     pub const fn owed(self) -> bool {
-        matches!(self, Self::Blocked)
+        matches!(self, Self::Blocked | Self::Residue)
     }
 }
 
@@ -135,12 +144,15 @@ impl Preparation {
     }
 
     /// Whether the window may offer the confirmation for the two operations.
+    /// A failed cleanup is owed again even when the policy itself was written:
+    /// the payload is the part that must not stay armed.
     pub const fn awaiting_confirmation(&self) -> bool {
         self.policy.owed()
-            && !matches!(
-                self.operations.install_policy,
-                Outcome::Success | Outcome::Skipped
-            )
+            && (matches!(self.operations.android_settings, Outcome::Failure)
+                || !matches!(
+                    self.operations.install_policy,
+                    Outcome::Success | Outcome::Skipped
+                ))
     }
 }
 
@@ -148,11 +160,12 @@ impl Preparation {
 mod tests {
     use super::*;
 
-    /// Only a refusal owes the operator the two operations: an allowed policy
-    /// skips them, and an unreadable one has said nothing yet.
+    /// A refusal and a residue owe the operator the pass: an allowed policy
+    /// skips it, and an unreadable one has said nothing yet.
     #[test]
-    fn only_a_refusal_owes_the_two_operations() {
+    fn only_a_refusal_or_a_residue_owes_the_operations() {
         assert!(Policy::Blocked.owed());
+        assert!(Policy::Residue.owed());
         assert!(!Policy::Allowed.owed());
         assert!(!Policy::Unconfirmed.owed());
         assert!(!Policy::UserUnavailable.owed());
@@ -173,18 +186,23 @@ mod tests {
         preparation.record_policy(Policy::Blocked);
         assert_eq!(preparation.operations, Operations::not_run());
         assert!(preparation.awaiting_confirmation());
+
+        preparation.record_policy(Policy::Residue);
+        assert_eq!(preparation.operations, Operations::not_run());
+        assert!(preparation.awaiting_confirmation());
     }
 
     /// A residue in the setting is a failure of iteration 2 even when the
-    /// policy is the one that changed, and a reset forgets everything.
+    /// policy is the one that changed. The cleanup stays owed, so the operator
+    /// can try it again; a reset forgets everything.
     #[test]
-    fn a_residue_fails_the_setting_and_a_reset_forgets_the_run() {
+    fn a_residue_fails_the_setting_and_stays_owed() {
         let mut preparation = Preparation::new();
         preparation.record_policy(Policy::Blocked);
         preparation.record_operations(Outcome::Failure, Outcome::Success);
         assert_eq!(preparation.operations.get(0), Outcome::Failure);
         assert_eq!(preparation.operations.get(1), Outcome::Success);
-        assert!(!preparation.awaiting_confirmation());
+        assert!(preparation.awaiting_confirmation());
 
         let fresh = Preparation::new();
         assert_eq!(fresh.policy, Policy::Unread);

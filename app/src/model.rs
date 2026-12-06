@@ -43,6 +43,7 @@ pub enum InstallBlock {
     UserUnavailable,
     FirmwareDenied,
     PolicyUnknown,
+    SettingArmed,
 }
 
 impl InstallBlock {
@@ -59,6 +60,10 @@ impl InstallBlock {
             Self::PolicyUnknown => (
                 "Could not confirm firmware permission for ADB installation.",
                 "Не удалось подтвердить разрешение прошивки на установку через ADB.",
+            ),
+            Self::SettingArmed => (
+                "A firmware setting is still armed on the head unit. Clean it up before installing.",
+                "На ГУ осталась взведённая настройка прошивки. Снимите её перед установкой.",
             ),
         }
     }
