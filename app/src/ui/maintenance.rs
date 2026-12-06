@@ -1,12 +1,15 @@
 //! The maintenance dialog: the steps of the workflow and the current one.
 
 use super::*;
-use crate::maintenance::{DISCOVERY, INSTALL, INSTALLER_PREPARE};
+use crate::maintenance::{DISCOVERY, INSTALL, PREPARATION};
 use crate::model::InstallBlock;
 
 /// How wide the column of step rows is; the detail panel takes the rest of the
 /// dialog.
 const STEP_LIST_WIDTH: f32 = 224.;
+
+/// The chip on the one step that changes the head unit.
+const RISKY: Text = text("risky", "риск");
 
 impl ProgressView<'_> {
     fn firmware_blocks_install(self) -> bool {
@@ -100,7 +103,7 @@ impl Draw<'_> {
         let position = shown.iter().position(|&step| step == index).unwrap_or(0);
         let start = position / PROGRESS_ROWS * PROGRESS_ROWS;
         for (row_index, &step_index) in shown.iter().enumerate().skip(start).take(PROGRESS_ROWS) {
-            let step = &STEPS[step_index];
+            let step = STEPS[step_index];
             let row = A::new(
                 x,
                 y + 107. + (row_index - start) as f32 * 53.,
@@ -109,42 +112,40 @@ impl Draw<'_> {
             );
             let active = progress.current() == Some(step_index);
             let selected = index == step_index;
-            let blocked = step_index == INSTALLER_CHECK && view.firmware_blocks_install();
-            let (status, tone) = if blocked {
-                (self.t("Blocked", "Запрещено"), p.bad)
-            } else {
-                self.step_status(step.kind, progress.status(step_index), active, demo)
-            };
+            let status_view = self.step_view(progress, step_index, active, view);
+            let Label { text: status, tone } = step.label(&status_view);
+            let color = self.color(tone);
             let action = Action::ProgressInspect(step_index);
-            let risk_label = step.kind.risky_label(demo).filter(|_| demo || blocked);
+            // The chip marks the one step that changes the head unit.
+            let risky = step.is_risky();
             let mut fill = if self.pressed == Some(action) {
-                blend(tone, p.window, 52)
+                blend(color, p.window, 52)
             } else if active {
-                blend(tone, p.panel, 26)
+                blend(color, p.panel, 26)
             } else if self.hot == Some(action) {
                 p.raised
             } else {
                 p.window
             };
-            if risk_label.is_some() {
+            if risky {
                 fill = blend(p.bad, fill, 58);
             }
             let edge = if selected {
-                blend(tone, p.outline, (145. + 40. * motion.emphasis) as u32)
+                blend(color, p.outline, (145. + 40. * motion.emphasis) as u32)
             } else {
                 p.outline
             };
             self.canvas.panel(row, 8., fill, Some(edge));
             self.surround(row.inset(2., 2.), 7., action);
             let badge = A::new(row.x + 10., row.y + 11., 24., 24.);
-            self.canvas.panel(badge, 6., blend(tone, fill, 52), None);
-            self.text(badge, &(row_index + 1).to_string(), 12, true, tone, Center);
+            self.canvas.panel(badge, 6., blend(color, fill, 52), None);
+            self.text(badge, &(row_index + 1).to_string(), 12, true, color, Center);
             let text_width = row.w - 53.;
-            let status_width = text_width - if risk_label.is_some() { 46. } else { 0. };
-            let (en, ru) = step.display_name(demo);
+            let status_width = text_width - if risky { 46. } else { 0. };
+            let title = step.title();
             self.text(
                 A::new(row.x + 44., row.y + 4., text_width, 19.),
-                self.t(en, ru),
+                self.word(&title),
                 12,
                 selected,
                 p.text,
@@ -152,14 +153,14 @@ impl Draw<'_> {
             );
             self.text(
                 A::new(row.x + 44., row.y + 24., status_width, 18.),
-                status,
+                self.word(&status),
                 11,
                 false,
-                tone,
+                self.color(tone),
                 Left,
             );
-            if let Some(label) = risk_label {
-                self.risky_chip(A::new(row.right() - 48., row.y + 23., 42., 17.), 10, label);
+            if risky {
+                self.risky_chip(A::new(row.right() - 48., row.y + 23., 42., 17.), 10, RISKY);
             }
             self.hit(action, row);
         }
@@ -222,10 +223,6 @@ impl Draw<'_> {
             demo,
             checking,
             checked_device,
-            check_cancelled,
-            package_checking,
-            installing,
-            stopping_install,
             install_block,
             install_serial,
             package_report,
@@ -238,12 +235,12 @@ impl Draw<'_> {
             width - STEP_LIST_WIDTH - 14.,
             360.,
         );
-        let step = &STEPS[index];
+        let step = STEPS[index];
         let selected_current = progress.current() == Some(index);
         let outcome = progress.status(index);
-        let showing_preparation = step.kind.is_risky(demo);
-        let blocked = index == INSTALLER_CHECK && view.firmware_blocks_install();
-        let risk_label = step.kind.risky_label(demo).filter(|_| demo || blocked);
+        let risky = step.is_risky();
+        let blocked = index == PREPARATION && view.firmware_blocks_install();
+        let view = self.step_view(progress, index, selected_current, view);
         let (fill, edge) = if blocked {
             (blend(p.bad, p.raised, 30), blend(p.bad, p.outline, 80))
         } else {
@@ -252,18 +249,18 @@ impl Draw<'_> {
         self.canvas.panel(detail, 12., fill, Some(edge));
         let dx = detail.x + 16.;
         let dw = detail.w - 32.;
-        let replay_width = if showing_preparation { 0. } else { 115. };
-        let title_width = dw - replay_width - if risk_label.is_some() { 52. } else { 0. };
-        let (en, ru) = step.display_name(demo);
+        let replay_width = if risky { 0. } else { 115. };
+        let title_width = dw - replay_width - if risky { 52. } else { 0. };
+        let title = step.title();
         self.text(
             A::new(dx, detail.y + 10., title_width, 27.),
-            self.t(en, ru),
+            self.word(&title),
             15,
             true,
             p.text,
             Left,
         );
-        if let Some(label) = risk_label {
+        if risky {
             self.risky_chip(
                 A::new(
                     detail.right() - 63. - replay_width,
@@ -272,11 +269,11 @@ impl Draw<'_> {
                     25.,
                 ),
                 11,
-                label,
+                text("risky", "риск"),
             );
         }
-        if showing_preparation {
-            self.preparation_detail(A::new(dx, detail.y + 47., dw, 294.), view);
+        if risky {
+            self.preparation_detail(A::new(dx, detail.y + 47., dw, 294.), &view, step);
             return;
         }
         self.choice(
@@ -286,12 +283,8 @@ impl Draw<'_> {
             false,
             11,
         );
-        let purpose = if demo {
-            step.purpose
-        } else {
-            step.kind.live_purpose().unwrap_or(step.purpose)
-        };
-        let purpose = self.t(purpose.0, purpose.1);
+        let purpose = step.purpose(if demo { Voice::Demo } else { Voice::Live });
+        let purpose = self.word(&purpose);
         for (line, text) in purpose
             .lines()
             .flat_map(|line| wrap_line(line, 47))
@@ -309,90 +302,29 @@ impl Draw<'_> {
         }
         self.step_scene(
             A::new(dx, detail.y + 90., dw, 127.),
-            step.kind,
+            step.kind(),
             outcome,
             motion.scene,
             demo,
         );
 
-        let adb_step = !demo && step.kind.can_check_adb();
-        let live = if demo {
-            None
-        } else {
-            step.kind.live_outcome(outcome)
+        // The step answers for its own wording; the window only picks the
+        // colour and, for an installation the firmware stopped, the reason
+        // the head unit gave.
+        let notice = step.notice(&view);
+        let tone = match outcome {
+            Outcome::Pending if view.running => Tone::Accent,
+            Outcome::Pending if selected_current && view.stopping => Tone::Warning,
+            Outcome::Pending if !demo && selected_current && step.kind() == StepKind::Install => {
+                Tone::Warning
+            }
+            Outcome::Pending => Tone::Muted,
+            Outcome::Skipped | Outcome::Unavailable => tone_of(outcome),
+            Outcome::Failure if install_block.is_some() && selected_current => Tone::Bad,
+            _ => tone_of(outcome),
         };
-        let ((en, ru), color) = match outcome {
-            Outcome::Pending if adb_step && selected_current && check_cancelled => {
-                (("Check cancelled.", "Проверка отменена."), p.muted)
-            }
-            Outcome::Pending if adb_step && selected_current && checking => {
-                (step.pending, p.accent)
-            }
-            Outcome::Pending if adb_step => {
-                (("Waiting to check ADB.", "Ожидает проверки ADB."), p.muted)
-            }
-            Outcome::Pending if selected_current && package_checking => (
-                (
-                    "Reading installed versions…",
-                    "Читаем версии пакетов на ГУ…",
-                ),
-                p.accent,
-            ),
-            Outcome::Pending if selected_current && stopping_install => (
-                (
-                    "Stopping after the current operation.",
-                    "Останавливаемся после текущей операции.",
-                ),
-                p.warning,
-            ),
-            Outcome::Pending if selected_current && installing => (step.pending, p.accent),
-            Outcome::Pending if !demo && selected_current && step.kind == StepKind::Install => {
-                (live.unwrap_or(step.pending), p.warning)
-            }
-            Outcome::Pending => (live.unwrap_or(step.pending), p.muted),
-            Outcome::Success | Outcome::AlreadyPresent if live.is_some() => {
-                (live.unwrap_or(step.success), p.good)
-            }
-            Outcome::Success => (step.success, p.good),
-            Outcome::AlreadyPresent if adb_step => (step.success, p.good),
-            Outcome::AlreadyPresent if step.kind == StepKind::InstallerCheck => (
-                (
-                    "The installer API is already responding.",
-                    "API установки уже отвечает.",
-                ),
-                p.good,
-            ),
-            Outcome::AlreadyPresent => (
-                (
-                    "The expected apps are already present.",
-                    "Ожидаемые приложения уже на ГУ.",
-                ),
-                p.good,
-            ),
-            Outcome::Skipped => (("This step was skipped.", "Этот этап пропущен."), p.muted),
-            Outcome::Unavailable => (
-                (
-                    "A supported firmware installer is required.",
-                    "Нужен поддерживаемый интерфейс установки.",
-                ),
-                p.warning,
-            ),
-            Outcome::Failure if !demo && selected_current && step.kind.is_install_stage() => (
-                install_block
-                    .map_or_else(|| live.unwrap_or(step.failure), |reason| reason.message()),
-                p.bad,
-            ),
-            Outcome::Failure => (live.unwrap_or(step.failure), p.bad),
-            Outcome::Denied if adb_step => (step.failure, p.bad),
-            Outcome::Denied => (
-                (
-                    "The firmware blocked this package.",
-                    "Прошивка отклонила пакет.",
-                ),
-                p.bad,
-            ),
-        };
-        let message = self.t(en, ru);
+        let color = self.color(tone);
+        let message = self.word(&notice);
         let notice = A::new(dx, detail.y + 229., dw, 114.);
         self.canvas.panel(
             notice,
@@ -418,7 +350,7 @@ impl Draw<'_> {
         }
         let package_details = !demo
             && matches!(
-                step.kind,
+                step.kind(),
                 StepKind::Inventory | StepKind::AppCheck | StepKind::Summary
             );
         let package_counts = package_report.filter(|_| package_details).map(|report| {
@@ -447,7 +379,7 @@ impl Draw<'_> {
             .filter(|_| {
                 !demo
                     && selected_current
-                    && step.kind == StepKind::Install
+                    && step.kind() == StepKind::Install
                     && outcome == Outcome::Pending
             })
             .map(|serial| format!("{} {serial}", self.t("Head unit", "ГУ")));
@@ -455,7 +387,7 @@ impl Draw<'_> {
             target.as_deref()
         } else if package_details {
             package_counts.as_deref().or_else(|| {
-                if step.kind == StepKind::Summary {
+                if step.kind() == StepKind::Summary {
                     Some(self.t(
                         "Installed versions have yet to be verified.",
                         "Сверка версий на ГУ не завершена.",
@@ -465,7 +397,7 @@ impl Draw<'_> {
                         .then_some(self.t("See the log for details.", "Причина указана в журнале."))
                 }
             })
-        } else if !demo && selected_current && step.kind.can_check_adb() {
+        } else if !demo && selected_current && step.reads_the_head_unit() {
             if checking {
                 checked_device
                     .map(|device| self.adb_check_detail(device))
@@ -481,8 +413,8 @@ impl Draw<'_> {
         } else {
             match outcome {
                 Outcome::Failure if !demo && selected_current && install_block.is_some() => {
-                    match step.kind {
-                        StepKind::InstallerCheck => {
+                    match step.kind() {
+                        StepKind::Preparation => {
                             Some(self.t("No APKs were sent.", "APK не отправлялись."))
                         }
                         StepKind::Install => Some(self.t(
@@ -496,11 +428,13 @@ impl Draw<'_> {
                     "Choose a package approved by the manufacturer.",
                     "Выберите пакет, разрешённый производителем.",
                 )),
-                Outcome::Failure if !demo && step.kind == StepKind::Install => Some(self.t(
+                Outcome::Failure if !demo && step.kind() == StepKind::Install => Some(self.t(
                     "See the command log for the reason.",
                     "Причина указана в журнале.",
                 )),
-                Outcome::Failure if matches!(step.kind, StepKind::AppCheck | StepKind::Install) => {
+                Outcome::Failure
+                    if matches!(step.kind(), StepKind::AppCheck | StepKind::Install) =>
+                {
                     Some(self.t(
                         "Check package compatibility and the message on the head unit.",
                         "Проверьте совместимость и сообщение на ГУ.",
@@ -533,109 +467,37 @@ impl Draw<'_> {
         }
     }
 
-    fn preparation_detail(&mut self, area: A, view: ProgressView<'_>) {
+    /// The card of the one step that changes the head unit: one row per
+    /// iteration, each answered by the step itself. Nothing here has a
+    /// control of its own — the whole procedure is confirmed once, by the
+    /// button below, and every row reports what the head unit answered.
+    fn preparation_detail(&mut self, area: A, view: &StepView, step: &dyn Step) {
         let p = self.palette;
-        let progress = view.state;
-        let checked = progress.status(INSTALLER_CHECK);
-        let blocked = view.firmware_blocks_install();
-        let user_unavailable = checked == Outcome::Failure
-            && view.install_block == Some(InstallBlock::UserUnavailable);
-        let (policy, color) = match checked {
-            _ if blocked => (self.t("On", "Включён"), p.bad),
-            Outcome::Success => (self.t("Off", "Выключен"), p.good),
-            Outcome::Skipped => (self.t("Not required", "Не требовался"), p.muted),
-            Outcome::Failure if user_unavailable => {
-                (self.t("Not checked", "Не проверялся"), p.muted)
-            }
-            Outcome::Failure => (self.t("Unconfirmed", "Не подтверждён"), p.warning),
-            Outcome::Pending if progress.current() == Some(INSTALLER_CHECK) && view.installing => {
-                if view.stopping_install {
-                    (self.t("Stopping", "Останавливаем"), p.warning)
-                } else {
-                    (self.t("Checking", "Проверяем"), p.accent)
-                }
-            }
-            _ => (self.t("Not checked", "Не проверялся"), p.muted),
-        };
-        let (policy, color) = if view.demo {
-            (self.t("Simulated", "Демо"), p.muted)
-        } else {
-            (policy, color)
-        };
-        let preparation_status = if view.demo {
-            match progress.status(INSTALLER_PREPARE) {
-                Outcome::Skipped => self.t("Skipped", "Пропущено"),
-                Outcome::Success => self.t("Simulated", "Симуляция"),
-                Outcome::Failure => self.t("Incomplete", "Не завершено"),
-                _ => self.t("Waiting", "Ожидание"),
-            }
-        } else if checked.succeeded() && !blocked {
-            self.t("Skipped", "Пропущено")
-        } else {
-            self.t("Disabled", "Недоступно")
-        };
+        let blocked = view.blocked;
+        let headline = step.notice(view);
         self.text(
             A::new(area.x, area.y, area.w, 24.),
-            if view.demo {
-                self.t(
-                    "Simulation. No changes to the head unit.",
-                    "Симуляция. ГУ остаётся без изменений.",
-                )
-            } else if blocked {
-                self.t(
-                    "Firmware blocks APK installation via ADB.",
-                    "Прошивка запрещает установку APK через ADB.",
-                )
-            } else if user_unavailable {
-                self.t(
-                    "Authorized ADB and Android user 0 required.",
-                    "Нужны авторизация ADB и пользователь Android 0.",
-                )
-            } else if checked == Outcome::Failure && view.install_block.is_none() {
-                self.t(
-                    "Check the command log for the reason.",
-                    "Причина указана в журнале команд.",
-                )
-            } else {
-                self.t(
-                    "Initial policy check. Read-only.",
-                    "Первичная проверка допуска. Только чтение.",
-                )
-            },
+            self.word(&headline),
             12,
             false,
             p.muted,
             Left,
         );
-        for (index, (name, status, tone)) in [
-            (
-                self.t("ADB install block", "Запрет APK через ADB"),
-                policy,
-                color,
-            ),
-            (
-                self.t("Android settings", "Настройки Android"),
-                preparation_status,
-                p.muted,
-            ),
-            (
-                self.t("Install policy", "Политика установки"),
-                preparation_status,
-                p.muted,
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        for (index, iteration) in step.iterations().iter().enumerate() {
             let row = A::new(area.x, area.y + 43. + index as f32 * 51., area.w, 42.);
-            let (fill, edge, label_color) = if view.demo || (blocked && index == 0) {
-                let fill = if view.demo {
+            let Row { status, tone } = step.row(view, index);
+            let color = self.color(tone);
+            // The row a refusal is about is drawn in the same red as the
+            // refusal, so the operator reads the cause and the answer together.
+            let reported = !iteration.confirmed;
+            let (fill, edge, label_color) = if view.voice.is_demo() || (blocked && reported) {
+                let fill = if view.voice.is_demo() {
                     p.panel
                 } else {
                     blend(p.bad, p.panel, 16)
                 };
                 (fill, blend(p.bad, p.outline, 68), p.bad)
-            } else if index == 0 {
+            } else if reported {
                 (p.panel, p.outline, p.text)
             } else {
                 (p.panel, p.outline, p.muted)
@@ -650,37 +512,57 @@ impl Draw<'_> {
                 Center,
             );
             self.text(
-                A::new(row.x + 41., row.y, row.w - 178., row.h),
-                name,
+                A::new(row.x + 41., row.y, row.w - 190., row.h),
+                self.word(&iteration.name),
                 12,
                 true,
                 label_color,
                 Left,
             );
+            // The answer is right-aligned in a column wide enough for the
+            // longest of them: a clipped status names nothing.
             self.text(
-                A::new(row.right() - 132., row.y, 121., row.h),
-                status,
+                A::new(row.right() - 145., row.y, 145., row.h),
+                self.word(&status),
                 12,
                 false,
-                tone,
+                color,
                 Right,
             );
         }
-        if checked == Outcome::Success
-            && progress.status(INSTALL) == Outcome::Failure
-            && view.install_block.is_some()
-        {
-            self.text(
-                A::new(area.x, area.y + 210., area.w, 24.),
-                self.t(
-                    "A later check stopped APK transfer.",
-                    "Повторная проверка остановила отправку APK.",
-                ),
-                12,
-                true,
-                p.bad,
-                Left,
-            );
+        if view.stopped_later {
+            // A later refusal with the policy already off is not a block to
+            // recheck: the install service read the property when it started,
+            // and only a restart makes it read it again.
+            let (wording, tone) = if view.policy_already_allows {
+                (
+                    text(
+                        "The policy is off, and the install service still
+refused. Restart the head unit and repeat.",
+                        "Политика выключена, а служба установки всё
+равно отклонила. Перезапустите ГУ и повторите.",
+                    ),
+                    p.warning,
+                )
+            } else {
+                (
+                    text(
+                        "A later check stopped APK transfer.",
+                        "Повторная проверка остановила отправку APK.",
+                    ),
+                    p.bad,
+                )
+            };
+            for (line, text) in self.word(&wording).lines().enumerate() {
+                self.text(
+                    A::new(area.x, area.y + 204. + line as f32 * 16., area.w, 24.),
+                    text,
+                    12,
+                    true,
+                    tone,
+                    Left,
+                );
+            }
         }
     }
 
@@ -701,10 +583,7 @@ impl Draw<'_> {
         } = view;
         let secondary = A::new(x, y + 490., 146., 42.);
         let primary = A::new(area.right() - 182., y + 490., 160., 42.);
-        if !demo
-            && inspected_step == Some(INSTALLER_CHECK)
-            && progress.current() != Some(INSTALLER_CHECK)
-        {
+        if !demo && inspected_step == Some(PREPARATION) && progress.current() != Some(PREPARATION) {
             let (action, label) = if let Some(step) = progress.current() {
                 (
                     Action::ProgressInspect(step),
@@ -849,8 +728,11 @@ impl Draw<'_> {
                         13,
                     );
                 }
-                Outcome::Pending
-                    if !demo && progress.kind().is_some_and(StepKind::is_install_stage) =>
+                Outcome::Pending | Outcome::Failure
+                    if !demo
+                        && progress
+                            .current_step()
+                            .is_some_and(|step| step.is_performed_live()) =>
                 {
                     self.button(
                         secondary,
@@ -864,11 +746,25 @@ impl Draw<'_> {
                         !stopping_install,
                         13,
                     );
+                    let preparing = progress.kind() == Some(StepKind::Preparation);
+                    let owed = preparing && view.preparation.awaiting_confirmation();
                     let reviewing_other_step = progress.current() == Some(INSTALL)
                         && inspected_step.is_some_and(|step| step != INSTALL);
                     let label = match progress.kind() {
                         _ if stopping_install => self.t("Stopping…", "Останавливаем…"),
                         _ if scanning => self.t("Checking USB…", "Проверяем USB…"),
+                        Some(StepKind::Preparation) if installing => {
+                            self.t("Preparing…", "Готовим…")
+                        }
+                        // The one confirmation of the whole procedure. It is
+                        // offered while the firmware refuses and until the
+                        // confirmed pass has answered.
+                        Some(StepKind::Preparation) if owed => {
+                            self.t("Prepare the head unit", "Подготовить ГУ")
+                        }
+                        Some(StepKind::Preparation) => {
+                            self.t("Recheck permission", "Повторить проверку")
+                        }
                         Some(StepKind::Install) if installing => {
                             self.t("Installing…", "Устанавливаем…")
                         }
@@ -885,8 +781,10 @@ impl Draw<'_> {
                             Action::ProgressInspect(INSTALL)
                         } else if progress.kind() == Some(StepKind::Install) {
                             Action::InstallApks
+                        } else if owed {
+                            Action::PrepareHeadUnit
                         } else {
-                            Action::CheckProgressAdb
+                            Action::ProgressRetry
                         },
                         label,
                         true,
@@ -940,7 +838,7 @@ impl Draw<'_> {
                             12,
                         );
                     }
-                    let installer = progress.kind() == Some(StepKind::InstallerCheck);
+                    let installer = progress.kind() == Some(StepKind::Preparation);
                     if installer {
                         self.choice(
                             A::new(x + 168., y + 490., 154., 42.),
@@ -963,6 +861,29 @@ impl Draw<'_> {
                     );
                 }
                 Outcome::Failure => {
+                    // A check that found the firmware blocking the installation
+                    // offers the procedure that removes the block, next to the
+                    // check that would find it again.
+                    let prepare = !demo
+                        && inspected_step == Some(PREPARATION)
+                        && view.firmware_blocks_install();
+                    if prepare {
+                        self.choice(
+                            secondary,
+                            Action::ProgressRetry,
+                            self.t("Recheck permission", "Повторить проверку"),
+                            false,
+                            12,
+                        );
+                        self.choice(
+                            primary,
+                            Action::PrepareHeadUnit,
+                            self.t("Prepare the head unit", "Подготовить ГУ"),
+                            true,
+                            13,
+                        );
+                        return;
+                    }
                     self.choice(
                         secondary,
                         Action::DialogClose,
@@ -974,7 +895,7 @@ impl Draw<'_> {
                         Some(USB_DEVICE | DISCOVERY) => {
                             self.t("Retry connection", "Повторить подключение")
                         }
-                        Some(INSTALLER_CHECK) => self.t("Recheck permission", "Повторить проверку"),
+                        Some(PREPARATION) => self.t("Recheck permission", "Повторить проверку"),
                         Some(RECONNECT) => self.t("Restore USB and check", "Проверить USB и API"),
                         Some(INVENTORY) => self.t("Recheck apps", "Перепроверить APK"),
                         _ => self.t("Retry", "Повторить"),
@@ -1009,19 +930,27 @@ impl Draw<'_> {
         let text_width = scene.x - 57.;
         let neighbor_width = (CURRENT_CARD.w - 50.) * 0.5;
         if let Some(index) = progress.current() {
-            let step = &STEPS[index];
+            let step = STEPS[index];
             let outcome = progress.outcome();
-            let (status, color) = self.step_status(step.kind, outcome, true, demo);
+            let view = StepView {
+                outcome,
+                current: true,
+                voice: if demo { Voice::Demo } else { Voice::Live },
+                ..StepView::new(outcome)
+            };
+            let Label { text: status, tone } = step.label(&view);
+            let color = self.color(tone);
             let mode = if demo {
                 self.t("Demo · ", "Демо · ")
             } else {
                 ""
             };
             let meta = format!(
-                "{mode}{} {}/{} · {status}",
+                "{mode}{} {}/{} · {}",
                 self.t("Step", "Этап"),
                 progress.number(index),
-                progress.shown().len()
+                progress.shown().len(),
+                self.word(&status)
             );
             self.text(
                 A::new(42., CURRENT_CARD.y + 7., text_width, 18.),
@@ -1031,21 +960,17 @@ impl Draw<'_> {
                 color,
                 Left,
             );
-            let (en, ru) = step.display_name(demo);
+            let title = step.title();
             self.text(
                 A::new(42., CURRENT_CARD.y + 28., text_width, 25.),
-                self.t(en, ru),
+                self.word(&title),
                 17,
                 true,
                 p.text,
                 Left,
             );
-            let purpose = if demo {
-                step.purpose
-            } else {
-                step.kind.live_purpose().unwrap_or(step.purpose)
-            };
-            for (line, text) in self.t(purpose.0, purpose.1).lines().enumerate() {
+            let purpose = step.purpose(if demo { Voice::Demo } else { Voice::Live });
+            for (line, text) in self.word(&purpose).lines().enumerate() {
                 self.text(
                     A::new(
                         42.,
@@ -1060,7 +985,7 @@ impl Draw<'_> {
                     Left,
                 );
             }
-            self.step_scene(scene, step.kind, outcome, motion.scene, demo);
+            self.step_scene(scene, step.kind(), outcome, motion.scene, demo);
             self.hit(Action::ReplayScene, scene);
         } else {
             self.text(
@@ -1103,7 +1028,6 @@ impl Draw<'_> {
             progress.previous(),
             self.t("Previous", "Предыдущий"),
             Left,
-            demo,
         );
         self.step_neighbor(
             A::new(
@@ -1115,24 +1039,15 @@ impl Draw<'_> {
             progress.next(),
             self.t("Next", "Следующий"),
             Right,
-            demo,
         );
     }
 
-    fn step_neighbor(
-        &mut self,
-        area: A,
-        step: Option<usize>,
-        caption: &str,
-        align: Align,
-        demo: bool,
-    ) {
+    fn step_neighbor(&mut self, area: A, step: Option<usize>, caption: &str, align: Align) {
         let p = self.palette;
         if let Some(index) = step {
-            let step = &STEPS[index];
             let action = Action::ProgressInspect(index);
-            let (en, ru) = step.display_name(demo);
-            let label = format!("{caption} · {}", self.t(en, ru));
+            let title = STEPS[index].title();
+            let label = format!("{caption} · {}", self.word(&title));
             let color = if self.hot == Some(action) {
                 p.accent
             } else {
@@ -1153,38 +1068,55 @@ impl Draw<'_> {
         }
     }
 
-    /// Marks steps involving system modification.
-    fn risky_chip(&mut self, area: A, size: u8, label: (&'static str, &'static str)) {
+    /// Marks the one step that changes the head unit.
+    fn risky_chip(&mut self, area: A, size: u8, label: Text) {
         let p = self.palette;
         self.canvas
             .panel(area, 5., blend(p.bad, p.raised, 46), None);
-        self.text(area, self.t(label.0, label.1), size, true, p.bad, Center);
+        self.text(area, self.word(&label), size, true, p.bad, Center);
     }
 
-    fn step_status(
-        &self,
-        step: StepKind,
-        outcome: Outcome,
-        current: bool,
-        demo: bool,
-    ) -> (&'static str, Color) {
+    /// A step in the operator's language.
+    fn word(&self, text: &Text) -> &'static str {
+        text.get(self.language)
+    }
+
+    /// The colour a status is drawn in.
+    fn color(&self, tone: Tone) -> Color {
         let p = self.palette;
-        match outcome {
-            Outcome::Pending if current => (self.t("Current", "Текущий"), p.accent),
-            Outcome::Pending => (self.t("Waiting", "Ожидание"), p.muted),
-            Outcome::Success if !demo && step == StepKind::Install => (
-                self.t("Install step completed", "Этап установки завершён"),
-                p.muted,
-            ),
-            Outcome::Success => (self.t("Completed", "Готово"), p.good),
-            Outcome::AlreadyPresent => (self.t("Already present", "Уже установлено"), p.good),
-            Outcome::Skipped => (self.t("Skipped", "Пропущено"), p.muted),
-            Outcome::Unavailable => (self.t("Unavailable", "Недоступно"), p.warning),
-            Outcome::Failure if !demo && step == StepKind::InstallerCheck => {
-                (self.t("Check failed", "Сбой проверки"), p.warning)
-            }
-            Outcome::Failure => (self.t("Failed", "Сбой"), p.bad),
-            Outcome::Denied => (self.t("Blocked", "Отклонено"), p.bad),
+        match tone {
+            Tone::Muted => p.muted,
+            Tone::Good => p.good,
+            Tone::Warning => p.warning,
+            Tone::Bad => p.bad,
+            Tone::Accent => p.accent,
+        }
+    }
+
+    /// What the window knows about one step, gathered in one place.
+    fn step_view(
+        &self,
+        progress: Progress,
+        index: usize,
+        current: bool,
+        view: ProgressView<'_>,
+    ) -> StepView {
+        let preparation = view.preparation;
+        StepView {
+            outcome: progress.status(index),
+            current,
+            voice: if view.demo { Voice::Demo } else { Voice::Live },
+            running: view.installing && current,
+            cancelled: view.check_cancelled && current,
+            blocked: index == PREPARATION && view.firmware_blocks_install(),
+            reading_packages: view.package_checking && current,
+            stopping: view.stopping_install && current,
+            stopped_later: view.install_block.is_some()
+                && progress.status(INSTALL) == Outcome::Failure
+                && progress.status(PREPARATION).succeeded(),
+            policy_already_allows: view.preparation.policy == crate::maintenance::Policy::Allowed
+                && view.install_block == Some(InstallBlock::FirmwareDenied),
+            preparation,
         }
     }
 

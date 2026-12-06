@@ -111,7 +111,11 @@ pub(super) fn preview(
                 app.apply(Event::DeviceScan(Ok(Device::Unauthorized.into())));
             }
         }
-        "progress-live-install" | "progress-live-review-install" | "progress-live-blocked" => {
+        "progress-live-install"
+        | "progress-live-review-install"
+        | "progress-live-blocked"
+        | "progress-live-preparation"
+        | "progress-live-prepared" => {
             app.dialog = Some(Dialog::Progress);
             app.device = Device::Ready("DEMO-HEAD-UNIT".to_owned());
             app.maintenance.target_serial = Some("DEMO-HEAD-UNIT".to_owned());
@@ -119,8 +123,11 @@ pub(super) fn preview(
                 .push(example_apk("Offline Maps.apk", "com.example.maps"));
             app.maintenance.package_report =
                 Some(PackageReport::compare(&app.apks, BTreeMap::new()));
-            let target = if screen == "progress-live-blocked" {
-                INSTALLER_CHECK
+            let target = if matches!(
+                screen,
+                "progress-live-blocked" | "progress-live-preparation"
+            ) {
+                PREPARATION
             } else {
                 INSTALL
             };
@@ -136,13 +143,34 @@ pub(super) fn preview(
             if screen == "progress-live-review-install" {
                 app.inspected_step = Some(INVENTORY);
             }
-            if screen == "progress-live-blocked" {
+            if matches!(
+                screen,
+                "progress-live-preparation" | "progress-live-prepared"
+            ) {
+                app.inspected_step = Some(PREPARATION);
+            }
+            if screen == "progress-live-blocked" || screen == "progress-live-preparation" {
+                // The firmware refuses, so the two operations are owed and
+                // the card offers the one confirmation that writes them.
+                app.maintenance
+                    .preparation
+                    .record_policy(crate::maintenance::Policy::Blocked);
                 app.maintenance.steps_mut().mark(Outcome::Failure);
                 app.maintenance.install_block = Some(crate::model::InstallBlock::FirmwareDenied);
                 app.log_text(
                     "The head unit firmware blocks installation over ADB.",
-                    "Прошивка запрещает установку через ADB.",
+                    "Прошивка запрещает установку APK через ADB.",
                 );
+            }
+            if screen == "progress-live-prepared" {
+                app.maintenance
+                    .preparation
+                    .record_policy(crate::maintenance::Policy::Allowed);
+                app.maintenance.preparation.record_operations(
+                    crate::maintenance::Outcome::Success,
+                    crate::maintenance::Outcome::Success,
+                );
+                app.maintenance.install_block = None;
             }
         }
         "progress-live-downgrade" => {

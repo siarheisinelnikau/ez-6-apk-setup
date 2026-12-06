@@ -10,7 +10,8 @@ use super::{
     head_unit::{install_stage, InstallFile},
     screenshots::example_apk,
 };
-use crate::maintenance::{INSTALLER_PREPARE, VIN};
+use crate::maintenance::steps::{StepView, Voice};
+use crate::maintenance::{PREPARATION, RESTART, STEPS, VIN};
 use crate::model::{HeadUnitError, InstallBlock, InstallStageOutcome};
 
 fn with_saved_vin() -> App {
@@ -449,11 +450,11 @@ fn differing_versions_start_the_live_install_stages() {
 
     app.perform(Action::ProgressNext);
 
-    assert_eq!(app.maintenance.steps().current(), Some(INSTALLER_CHECK));
+    assert_eq!(app.maintenance.steps().current(), Some(PREPARATION));
     // The stage runs for real, so without an authorized ADB session the
     // installer check reports the failure instead of staying pending.
     assert_eq!(
-        app.maintenance.steps().status(INSTALLER_CHECK),
+        app.maintenance.steps().status(PREPARATION),
         Outcome::Failure
     );
     assert!(app
@@ -471,7 +472,7 @@ fn install_action_is_only_reachable_with_the_consent_details_visible() -> Result
     app.render_surface(ui::WIDTH, ui::HEIGHT, Some(1.));
     assert!(app.hits.iter().any(|hit| hit.action == Action::InstallApks));
 
-    app.perform(Action::ProgressInspect(INSTALLER_CHECK));
+    app.perform(Action::ProgressInspect(PREPARATION));
     // A hit from the old frame can arrive before the next paint.
     app.perform(Action::InstallApks);
     assert_eq!(app.maintenance.steps().outcome(), Outcome::Pending);
@@ -562,6 +563,21 @@ fn live_app(head: &adb::emulator::Head, step: usize) -> Result<App> {
     Ok(app)
 }
 
+/// How many times the log says this. The window wraps a long line over
+/// several rows, so the whole log is read as one text.
+fn logged(app: &App, phrase: &str) -> usize {
+    let words = app
+        .logs
+        .join(" ")
+        .split_whitespace()
+        // A wrapped line continues with its own "< " marker, which would
+        // otherwise stand in the middle of the sentence.
+        .filter(|word| !matches!(*word, "<" | ">"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    words.matches(phrase).count()
+}
+
 fn wait_for_step(app: &mut App, step: usize, outcome: Outcome) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(8);
     while app.maintenance.steps().current() != Some(step)
@@ -582,6 +598,50 @@ fn wait_for_step(app: &mut App, step: usize, outcome: Outcome) -> Result<()> {
         "{}",
         app.logs.join("\n")
     );
+    Ok(())
+}
+
+/// Waits until the run rests on a step, whatever its outcome is.
+fn reach(app: &mut App, step: usize) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while app.maintenance.steps().current() != Some(step) {
+        let event = app
+            .events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .with_context(|| {
+                format!(
+                    "The run never reached step {step}: {}",
+                    app.logs.join(
+                        "
+"
+                    )
+                )
+            })?;
+        app.apply(event);
+    }
+    Ok(())
+}
+
+/// Waits for the head unit to answer the stage that is running. The step
+/// keeps the outcome of its check while a confirmed pass runs, so the wait
+/// is on the request and not on the step.
+fn wait_for_stage(app: &mut App) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while app.maintenance.install.is_some() {
+        let event = app
+            .events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .with_context(|| {
+                format!(
+                    "No stage result: {}",
+                    app.logs.join(
+                        "
+"
+                    )
+                )
+            })?;
+        app.apply(event);
+    }
     Ok(())
 }
 
@@ -611,14 +671,14 @@ fn live_install_waits_for_confirmation_then_streams_and_verifies() -> Result<()>
     wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
     let before_check = head.calls();
     app.perform(Action::ProgressNext);
-    assert_eq!(app.maintenance.steps().current(), Some(INSTALLER_CHECK));
+    assert_eq!(app.maintenance.steps().current(), Some(PREPARATION));
     wait_for_install_confirmation(&mut app)?;
     assert_eq!(app.maintenance.steps().status(INSTALL), Outcome::Pending);
     assert!(!head.calls().contains(" install "), "{}", head.calls());
     assert!(app.maintenance.install.is_none());
 
     assert_eq!(
-        app.maintenance.steps().status(INSTALLER_CHECK),
+        app.maintenance.steps().status(PREPARATION),
         Outcome::Success
     );
     let calls = head.calls();
@@ -642,12 +702,12 @@ fn live_install_waits_for_confirmation_then_streams_and_verifies() -> Result<()>
     let audit: Vec<_> = app
         .logs
         .iter()
-        .filter(|row| row.contains("Risk check"))
+        .filter(|row| row.contains("Permission check"))
         .collect();
     assert_eq!(audit.len(), 2);
-    assert!(audit[0].contains("Risk check entered"));
-    assert!(audit[1].contains("Risk check exited: ADB allowed"));
-    app.perform(Action::ProgressInspect(INSTALLER_CHECK));
+    assert!(audit[0].contains("Permission check entered"));
+    assert!(audit[1].contains("Permission check exited: ADB allowed"));
+    app.perform(Action::ProgressInspect(PREPARATION));
     app.perform(Action::InstallApks);
     assert!(app.maintenance.install.is_none());
     assert!(!head.calls().contains(" install "), "{}", head.calls());
@@ -686,12 +746,42 @@ fn live_install_waits_for_confirmation_then_streams_and_verifies() -> Result<()>
 
 #[test]
 fn denied_unknown_and_wrong_user_stop_before_install() -> Result<()> {
-    for (policy, user, reason) in [
-        ("true", "0", InstallBlock::FirmwareDenied),
-        ("", "0", InstallBlock::PolicyUnknown),
-        ("false\r\ntrue", "0", InstallBlock::PolicyUnknown),
-        ("false in warning", "0", InstallBlock::PolicyUnknown),
-        ("false", "10", InstallBlock::UserUnavailable),
+    for (policy, user, reason, answer, exit) in [
+        (
+            "true",
+            "0",
+            InstallBlock::FirmwareDenied,
+            Policy::Blocked,
+            "firmware denied ADB",
+        ),
+        (
+            "",
+            "0",
+            InstallBlock::PolicyUnknown,
+            Policy::Unconfirmed,
+            "the policy did not answer",
+        ),
+        (
+            "false\r\ntrue",
+            "0",
+            InstallBlock::PolicyUnknown,
+            Policy::Unconfirmed,
+            "the policy did not answer",
+        ),
+        (
+            "false in warning",
+            "0",
+            InstallBlock::PolicyUnknown,
+            Policy::Unconfirmed,
+            "the policy did not answer",
+        ),
+        (
+            "false",
+            "10",
+            InstallBlock::UserUnavailable,
+            Policy::UserUnavailable,
+            "no authorized shell or user 0",
+        ),
     ] {
         let head = adb::emulator::Head::fresh()?;
         head.write("state/policy", format!("{policy}\r\n").as_bytes())?;
@@ -701,7 +791,7 @@ fn denied_unknown_and_wrong_user_stop_before_install() -> Result<()> {
         wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
         let before_check = head.calls();
         app.perform(Action::ProgressNext);
-        wait_for_step(&mut app, INSTALLER_CHECK, Outcome::Failure)?;
+        wait_for_step(&mut app, PREPARATION, Outcome::Failure)?;
         assert_eq!(app.maintenance.install_block, Some(reason));
         let mut expected = vec![
             "devices -l",
@@ -721,24 +811,26 @@ fn denied_unknown_and_wrong_user_stop_before_install() -> Result<()> {
                 .collect::<Vec<_>>(),
             expected
         );
+        // The step reports what the head unit answered, and the two
+        // operations wait for the confirmation only when it refused.
         assert_eq!(
-            app.maintenance.steps().status(INSTALLER_PREPARE),
-            Outcome::Unavailable
+            app.maintenance.steps().status(PREPARATION),
+            Outcome::Failure
+        );
+        assert_eq!(app.maintenance.preparation.policy, answer);
+        assert_eq!(
+            app.maintenance.preparation.awaiting_confirmation(),
+            reason == InstallBlock::FirmwareDenied
         );
         assert_eq!(
             app.logs
                 .iter()
-                .filter(|row| row.contains("Risk check entered"))
+                .filter(|row| row.contains("Permission check entered"))
                 .count(),
             1
         );
-        let exit = if policy == "true" {
-            "Risk check exited: firmware denied ADB"
-        } else {
-            "Risk check exited: access unconfirmed"
-        };
-        assert_eq!(app.logs.iter().filter(|row| row.contains(exit)).count(), 1);
-        app.perform(Action::ProgressInspect(INSTALLER_CHECK));
+        assert_eq!(logged(&app, exit), 1);
+        app.perform(Action::ProgressInspect(PREPARATION));
         app.perform(Action::CheckProgressAdb);
         assert_eq!(head.calls(), calls);
         assert!(app.maintenance.install.is_none());
@@ -762,13 +854,13 @@ fn matching_versions_skip_preparation_even_on_blocked_firmware() -> Result<()> {
     app.perform(Action::ProgressNext);
     assert_eq!(app.maintenance.steps().current(), Some(SUMMARY));
     assert_eq!(
-        app.maintenance.steps().status(INSTALLER_CHECK),
+        app.maintenance.steps().status(PREPARATION),
         Outcome::Skipped
     );
     assert_eq!(app.maintenance.steps().status(INSTALL), Outcome::Skipped);
     assert_eq!(head.calls(), inventory);
     assert!(!inventory.contains(" getprop ") && !inventory.contains(" install "));
-    assert!(!app.logs.iter().any(|row| row.contains("Risk check")));
+    assert!(!app.logs.iter().any(|row| row.contains("Permission check")));
     Ok(())
 }
 
@@ -780,40 +872,34 @@ fn preparation_rejects_a_same_serial_reattach_during_the_policy_read() -> Result
     wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
     head.write("state/transport-after-policy", b"2\r\n")?;
     app.perform(Action::ProgressNext);
-    wait_for_step(&mut app, INSTALLER_CHECK, Outcome::Failure)?;
+    wait_for_step(&mut app, PREPARATION, Outcome::Failure)?;
     assert_eq!(app.maintenance.steps().retry_start(), Some(DISCOVERY));
     assert!(head.calls().contains("-t 2 get-serialno"));
     assert!(!head.calls().contains(" install "));
-    assert!(!app
-        .logs
-        .iter()
-        .any(|row| row.contains("Risk check exited: ADB allowed")));
-    assert!(app
-        .logs
-        .iter()
-        .any(|row| row.contains("Risk check exited: access unconfirmed")));
+    assert_eq!(logged(&app, "Permission check exited: ADB allowed"), 0);
+    assert_eq!(logged(&app, "Permission check exited: no answer"), 1);
     Ok(())
 }
 
 #[test]
 fn cancelling_the_read_only_policy_check_ignores_a_late_allow() {
     let mut app = with_saved_vin();
-    advance_live(&mut app, INSTALLER_CHECK);
-    let request = PackageRequest::new(1, INSTALLER_CHECK);
+    advance_live(&mut app, PREPARATION);
+    let request = PackageRequest::new(1, PREPARATION);
     request.cancelled.store(true, Ordering::Release);
     app.maintenance.install = Some(request);
-    app.finish_install_stage(1, INSTALLER_CHECK, Ok(InstallStageOutcome::Complete));
+    app.finish_install_stage(1, PREPARATION, Ok(InstallStageOutcome::Complete));
     assert!(app.maintenance.install.is_none());
-    assert_eq!(app.maintenance.steps().current(), Some(INSTALLER_CHECK));
+    assert_eq!(app.maintenance.steps().current(), Some(PREPARATION));
     assert_eq!(app.maintenance.steps().outcome(), Outcome::Pending);
     assert_eq!(
-        app.maintenance.steps().status(INSTALLER_PREPARE),
-        Outcome::Unavailable
+        app.maintenance.steps().status(PREPARATION),
+        Outcome::Pending
     );
     assert!(app
         .logs
         .iter()
-        .any(|row| row.contains("Risk check exited: cancelled")));
+        .any(|row| row.contains("Permission check exited: cancelled")));
     assert!(!app
         .logs
         .iter()
@@ -823,13 +909,13 @@ fn cancelling_the_read_only_policy_check_ignores_a_late_allow() {
 #[test]
 fn cancelling_preparation_still_expires_an_unverified_target() {
     let mut app = with_saved_vin();
-    advance_live(&mut app, INSTALLER_CHECK);
-    let request = PackageRequest::new(1, INSTALLER_CHECK);
+    advance_live(&mut app, PREPARATION);
+    let request = PackageRequest::new(1, PREPARATION);
     request.cancelled.store(true, Ordering::Release);
     app.maintenance.install = Some(request);
     app.finish_install_stage(
         1,
-        INSTALLER_CHECK,
+        PREPARATION,
         Err(HeadUnitError::Target("USB connection changed".into())),
     );
     assert!(app.maintenance.install.is_none());
@@ -856,12 +942,12 @@ fn cancelling_preparation_through_the_ui_closes_one_audit_pair() -> Result<()> {
     let audit: Vec<_> = app
         .logs
         .iter()
-        .filter(|row| row.contains("Risk check"))
+        .filter(|row| row.contains("Permission check"))
         .collect();
     assert_eq!(audit.len(), 2);
-    assert!(audit[0].contains("Risk check entered"));
-    assert!(audit[1].contains("Risk check exited: cancelled"));
-    assert_eq!(app.maintenance.steps().current(), Some(INSTALLER_CHECK));
+    assert!(audit[0].contains("Permission check entered"));
+    assert!(audit[1].contains("Permission check exited: cancelled"));
+    assert_eq!(app.maintenance.steps().current(), Some(PREPARATION));
     assert_eq!(app.maintenance.steps().outcome(), Outcome::Pending);
     assert!(!head.calls().contains(" install "));
     Ok(())
@@ -2377,4 +2463,801 @@ fn closing_during_a_removal_closes_once_the_batch_has_reported() {
 
     // Nothing is running any more, so the window the operator closed goes too.
     assert!(matches!(app.maintenance.adb, Some(AdbCheck::Cancelled)));
+}
+
+/// The preparation reads the policy and the active user and writes nothing:
+/// the two operations of the legacy script stay untouched, and the install
+/// waits for its own confirmation.
+#[test]
+fn the_preparation_reads_the_policy_and_changes_no_head_unit_setting() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    let mut app = live_app(&head, INVENTORY)?;
+    app.perform(Action::OpenProgress);
+    wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
+    let before = head.calls();
+    app.perform(Action::ProgressNext);
+    assert_eq!(app.maintenance.steps().current(), Some(PREPARATION));
+    wait_for_install_confirmation(&mut app)?;
+    let preparation = head
+        .calls()
+        .strip_prefix(&before)
+        .unwrap_or(&head.calls())
+        .to_owned();
+    println!("--- preparation, policy off ---\n{preparation}");
+    for write in [
+        "setprop",
+        "settings ",
+        " push ",
+        "shell rm ",
+        "shell pm uninstall",
+        "shell am start",
+        " install ",
+    ] {
+        assert!(!preparation.contains(write), "{write:?} in:\n{preparation}");
+    }
+    assert_eq!(preparation.matches("shell am get-current-user").count(), 1);
+    assert_eq!(
+        preparation
+            .matches("shell getprop sys.config.app_install_disabled")
+            .count(),
+        1
+    );
+    // The permission was allowed, so the two operations are recorded as
+    // skipped rather than left waiting for a click they will never get.
+    assert_eq!(
+        app.maintenance.preparation.operations,
+        crate::maintenance::preparation::Operations::skipped()
+    );
+    assert!(!app.maintenance.preparation.awaiting_confirmation());
+    let restart = RESTART;
+    assert_eq!(
+        app.maintenance.steps().status(restart),
+        Outcome::Unavailable
+    );
+
+    let before_install = head.calls();
+    app.perform(Action::ProgressInspect(INSTALL));
+    app.perform(Action::InstallApks);
+    wait_for_step(&mut app, APP_CHECK, Outcome::Success)?;
+    let install = head
+        .calls()
+        .strip_prefix(&before_install)
+        .unwrap_or(&head.calls())
+        .to_owned();
+    println!("--- install stage, one APK ---\n{install}");
+    Ok(())
+}
+
+/// The permission is read again before **every** dispatch, and immediately
+/// before it: a count over the whole batch would let two reads before the
+/// first APK stand in for a missing one before the second.
+#[test]
+fn every_apk_rechecks_the_permission_before_its_dispatch() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    let mut app = live_app(&head, INVENTORY)?;
+    let path = head.write(
+        "second.apk",
+        &crate::apk::tests::sample_apk_for("com.example.second"),
+    )?;
+    let second = Apk::from_path(path);
+    let metadata = second.metadata.as_ref().unwrap();
+    head.track_apk(
+        &second.path,
+        &metadata.package,
+        metadata.version_code.unwrap(),
+    )?;
+    app.apks.push(second);
+    app.perform(Action::OpenProgress);
+    wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
+    let before = head.calls();
+    app.perform(Action::ProgressNext);
+    wait_for_install_confirmation(&mut app)?;
+    let preparation = head
+        .calls()
+        .strip_prefix(&before)
+        .unwrap_or(&head.calls())
+        .to_owned();
+    assert!(!preparation.contains(" install "), "{preparation}");
+    let before_install = head.calls();
+    app.perform(Action::ProgressInspect(INSTALL));
+    app.perform(Action::InstallApks);
+    wait_for_step(&mut app, APP_CHECK, Outcome::Success)?;
+    let install = head
+        .calls()
+        .strip_prefix(&before_install)
+        .unwrap_or(&head.calls())
+        .to_owned();
+    println!("{install}");
+    // Each dispatch is preceded, since the one before it, by both reads of
+    // the permission — and by nothing but reads and proofs.
+    let dispatches = install
+        .split("-s EMULATOR install --streaming")
+        .collect::<Vec<_>>();
+    assert_eq!(dispatches.len(), 3, "two APKs, two dispatches: {install}");
+    for (index, before_dispatch) in dispatches[..2].iter().enumerate() {
+        let policy = before_dispatch
+            .rfind("shell getprop sys.config.app_install_disabled")
+            .unwrap_or_else(|| panic!("APK {} had no policy read", index + 1));
+        let user = before_dispatch
+            .rfind("shell am get-current-user")
+            .unwrap_or_else(|| panic!("APK {} had no user read", index + 1));
+        assert!(
+            policy > user,
+            "APK {} read the policy before the user: {before_dispatch}",
+            index + 1
+        );
+        // Nothing that writes stands between the last read and the dispatch.
+        let tail = &before_dispatch[policy..];
+        for write in ["push", "settings ", "setprop", "shell rm ", "shell pm "] {
+            assert!(
+                !tail.contains(write),
+                "APK {} wrote {write}: {tail}",
+                index + 1
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A blocked preparation stops the run: no click reaches the install step,
+/// no background request is left standing, and the way forward is a recheck
+/// that reads the policy again.
+#[test]
+fn a_blocked_preparation_offers_no_way_to_the_install() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    head.write("state/policy", b"true\r\n")?;
+    let mut app = live_app(&head, INVENTORY)?;
+    app.perform(Action::OpenProgress);
+    wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
+    let before = head.calls();
+    app.perform(Action::ProgressNext);
+    wait_for_step(&mut app, PREPARATION, Outcome::Failure)?;
+    let preparation = head
+        .calls()
+        .strip_prefix(&before)
+        .unwrap_or(&head.calls())
+        .to_owned();
+    println!("--- preparation, policy on ---\n{preparation}");
+    assert_eq!(
+        app.maintenance.install_block,
+        Some(InstallBlock::FirmwareDenied)
+    );
+    assert_eq!(app.maintenance.steps().retry_start(), Some(PREPARATION));
+    for action in [Action::ProgressNext, Action::InstallApks] {
+        app.perform(action);
+        assert_eq!(
+            app.maintenance.steps().current(),
+            Some(PREPARATION),
+            "{action:?} moved the run"
+        );
+        // A rejected click leaves no worker holding the head unit.
+        assert!(
+            app.maintenance.install.is_none(),
+            "{action:?} started a stage"
+        );
+    }
+    assert!(!head.calls().contains(" install "));
+
+    // The recheck reads the policy again, and reads nothing else.
+    let before_retry = head.calls();
+    app.perform(Action::ProgressRetry);
+    wait_for_step(&mut app, PREPARATION, Outcome::Failure)?;
+    let calls = head.calls();
+    let retry = calls.strip_prefix(&before_retry).unwrap().to_owned();
+    println!("--- recheck ---\n{retry}");
+    assert_eq!(
+        retry
+            .lines()
+            .filter(|line| line.contains("getprop") || line.contains("get-current-user"))
+            .count(),
+        2,
+        "the recheck reads the policy and the user: {retry}"
+    );
+    assert!(!retry.contains(" install "), "{retry}");
+    assert!(!retry.contains("push"), "{retry}");
+    assert_eq!(
+        app.maintenance.preparation.policy,
+        crate::maintenance::Policy::Blocked
+    );
+    assert!(app.maintenance.preparation.awaiting_confirmation());
+    assert_eq!(app.maintenance.steps().current(), Some(PREPARATION));
+    Ok(())
+}
+
+/// The confirmed preparation: one click writes both operations, the script is
+/// a delivery vehicle and leaves with it, and the permission is read again
+/// before the step may pass.
+#[test]
+fn the_confirmed_preparation_writes_both_operations_and_cleans_up() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    head.write("state/policy", b"true\r\n")?;
+    let mut app = live_app(&head, INVENTORY)?;
+    app.perform(Action::OpenProgress);
+    wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
+    app.perform(Action::ProgressNext);
+    wait_for_step(&mut app, PREPARATION, Outcome::Failure)?;
+    assert_eq!(
+        app.maintenance.preparation.policy,
+        crate::maintenance::Policy::Blocked
+    );
+    assert!(app.maintenance.preparation.awaiting_confirmation());
+    // Nothing was written before the confirmation.
+    assert!(!head.calls().contains(" push "), "{}", head.calls());
+
+    let before = head.calls();
+    app.perform(Action::ProgressInspect(PREPARATION));
+    app.perform(Action::PrepareHeadUnit);
+    wait_for_stage(&mut app)?;
+    let calls = head.calls();
+    let pass = calls.strip_prefix(&before).unwrap_or(&calls).to_owned();
+    println!("--- confirmed preparation ---\n{pass}");
+    let push = pass
+        .find(" push ")
+        .unwrap_or_else(|| panic!("the script is uploaded: {pass}"));
+    let script = pass
+        .find("shell sh /data/local/tmp/ez6-prepare.sh")
+        .unwrap_or_else(|| panic!("the pass runs the script: {pass}"));
+    let removal = pass
+        .find("rm -f /data/local/tmp/ez6-prepare.sh")
+        .unwrap_or_else(|| panic!("the script leaves with the pass: {pass}"));
+    let read_back = pass[script..]
+        .find("shell getprop sys.config.app_install_disabled")
+        .map(|at| script + at)
+        .unwrap_or_else(|| panic!("the verdict is a read-back: {pass}"));
+    let plant = pass
+        .find("sh /data/local/tmp/ez6-prepare.sh plant")
+        .unwrap_or_else(|| panic!("the plant call runs: {pass}"));
+    let clean = pass
+        .find("sh /data/local/tmp/ez6-prepare.sh clean")
+        .unwrap_or_else(|| panic!("the cleanup call runs: {pass}"));
+    assert!(
+        push < plant && plant < clean && clean < removal && removal < read_back,
+        "upload, plant, cleanup, removal, read-back: {pass}"
+    );
+    // One file, two calls: the cleanup is a call of its own so that the pass
+    // can run it whatever happened to the plant.
+    assert_eq!(
+        pass.matches("shell sh /data/local/tmp/ez6-prepare.sh")
+            .count(),
+        2,
+        "the plant and the cleanup: {pass}"
+    );
+
+    assert_eq!(
+        app.maintenance.preparation.policy,
+        crate::maintenance::Policy::Allowed
+    );
+    assert_eq!(
+        app.maintenance.preparation.operations,
+        crate::maintenance::preparation::Operations {
+            android_settings: Outcome::Success,
+            install_policy: Outcome::Success,
+        }
+    );
+    assert_eq!(
+        app.maintenance.steps().status(PREPARATION),
+        Outcome::Success
+    );
+    assert_eq!(app.maintenance.install_block, None);
+    // The head unit kept nothing of the pass.
+    assert!(head.read("pushed/ez6-prepare.sh").is_empty());
+    assert_eq!(head.read("state/policy").trim(), "false");
+    Ok(())
+}
+
+/// A payload left armed in the setting is the residue zygote replays at every
+/// start, so it fails the operation that left it and keeps the run stopped.
+#[test]
+fn a_payload_left_armed_fails_the_setting_and_stops_the_run() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    head.write("state/policy", b"true\r\n")?;
+    head.write("state/prepare-armed", b"1\r\n")?;
+    let mut app = live_app(&head, INVENTORY)?;
+    app.perform(Action::OpenProgress);
+    wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
+    app.perform(Action::ProgressNext);
+    wait_for_step(&mut app, PREPARATION, Outcome::Failure)?;
+    app.perform(Action::ProgressInspect(PREPARATION));
+    app.perform(Action::PrepareHeadUnit);
+    wait_for_stage(&mut app)?;
+    assert_eq!(
+        app.maintenance.steps().status(PREPARATION),
+        Outcome::Failure
+    );
+    // The policy switched; the residue is the setting that failed.
+    assert_eq!(
+        app.maintenance.preparation.operations.android_settings,
+        Outcome::Failure
+    );
+    assert_eq!(
+        app.maintenance.preparation.operations.install_policy,
+        Outcome::Success
+    );
+    assert_eq!(app.maintenance.steps().current(), Some(PREPARATION));
+    assert!(!head.calls().contains(" install "), "{}", head.calls());
+    // The residue is reported, not hidden: the pass ran and the head unit
+    // answered for both settings by its own commands.
+    let calls = head.calls();
+    assert!(
+        calls.contains("shell sh /data/local/tmp/ez6-prepare.sh"),
+        "{calls}"
+    );
+    assert!(
+        calls.contains("shell settings get global hidden_api_blacklist_exemptions"),
+        "{calls}"
+    );
+    // Both the script's note and the host's reason name the residue.
+    assert!(
+        logged(&app, "still armed") >= 1,
+        "{}",
+        app.logs.join(
+            "
+"
+        )
+    );
+    Ok(())
+}
+
+/// A head unit whose system shell never answered keeps refusing, and the
+/// preparation says so instead of claiming a verdict.
+#[test]
+fn a_preparation_the_head_unit_refuses_reports_the_refusal() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    head.write("state/policy", b"true\r\n")?;
+    head.write("state/prepare-blocked", b"1\r\n")?;
+    let mut app = live_app(&head, INVENTORY)?;
+    app.perform(Action::OpenProgress);
+    wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
+    app.perform(Action::ProgressNext);
+    wait_for_step(&mut app, PREPARATION, Outcome::Failure)?;
+    app.perform(Action::ProgressInspect(PREPARATION));
+    app.perform(Action::PrepareHeadUnit);
+    wait_for_stage(&mut app)?;
+    assert_eq!(
+        app.maintenance.preparation.operations.install_policy,
+        Outcome::Failure
+    );
+    assert!(
+        logged(&app, "failed to switch") >= 1,
+        "{}",
+        app.logs.join(
+            "
+"
+        )
+    );
+    assert_eq!(app.maintenance.steps().current(), Some(PREPARATION));
+    assert!(!head.calls().contains(" install "), "{}", head.calls());
+    Ok(())
+}
+
+/// The confirmation belongs to the card that names the two operations: a
+/// click from another step writes nothing.
+#[test]
+fn the_confirmation_is_only_reachable_from_its_own_card() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    head.write("state/policy", b"true\r\n")?;
+    let mut app = live_app(&head, INVENTORY)?;
+    app.perform(Action::OpenProgress);
+    wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
+    app.perform(Action::ProgressNext);
+    wait_for_step(&mut app, PREPARATION, Outcome::Failure)?;
+    app.perform(Action::ProgressInspect(INVENTORY));
+    app.perform(Action::PrepareHeadUnit);
+    assert!(app.maintenance.install.is_none());
+    assert!(!head.calls().contains(" push "), "{}", head.calls());
+    assert_eq!(app.maintenance.steps().current(), Some(PREPARATION));
+    Ok(())
+}
+
+/// A preparation asked to stop still cleans up: the setting it planted is the
+/// one thing zygote would replay at every start.
+#[test]
+fn a_cancelled_preparation_still_cleans_up_what_it_planted() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    head.write("state/policy", b"true\r\n")?;
+    let mut app = live_app(&head, INVENTORY)?;
+    app.perform(Action::OpenProgress);
+    wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
+    app.perform(Action::ProgressNext);
+    wait_for_step(&mut app, PREPARATION, Outcome::Failure)?;
+    app.perform(Action::ProgressInspect(PREPARATION));
+    app.perform(Action::PrepareHeadUnit);
+    app.perform(Action::CancelProgressCheck);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while app.maintenance.install.is_some() {
+        let event = app
+            .events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
+        app.apply(event);
+    }
+    let calls = head.calls();
+    println!("--- cancelled preparation ---\n{calls}");
+    // The stop is noticed by the worker, but the pass itself is one command
+    // and its cleanup is inside it: the car keeps neither the script nor a
+    // payload the next start would replay.
+    assert_eq!(
+        calls
+            .matches("shell sh /data/local/tmp/ez6-prepare.sh")
+            .count(),
+        2,
+        "the plant and the cleanup both ran: {calls}"
+    );
+    assert!(
+        calls.contains("sh /data/local/tmp/ez6-prepare.sh clean"),
+        "the cleanup is its own call: {calls}"
+    );
+    assert!(
+        calls.contains("rm -f /data/local/tmp/ez6-prepare.sh"),
+        "{calls}"
+    );
+    assert!(!calls.contains(" install "), "{calls}");
+    Ok(())
+}
+
+/// The demo has no head unit, so the preparation there is a simulation: the
+/// operator answers it, and the card says so instead of reporting a head unit.
+#[test]
+fn the_demo_prepares_by_simulation_and_says_so() {
+    let mut app = with_saved_vin();
+    app.maintenance.mode = crate::app::mode::Mode::showing_demo(
+        crate::app::screenshots::demo_case("progress-8-pending").unwrap(),
+    );
+    app.dialog = Some(Dialog::Progress);
+    app.inspected_step = Some(PREPARATION);
+    let step = STEPS[PREPARATION];
+    let demo = StepView {
+        voice: Voice::Demo,
+        current: true,
+        ..StepView::new(Outcome::Pending)
+    };
+    assert_eq!(step.row(&demo, 0).status.get(Language::Russian), "Демо");
+    assert_eq!(step.row(&demo, 1).status.get(Language::Russian), "Ожидание");
+    let notice = step.notice(&demo).get(Language::Russian);
+    assert!(
+        notice.contains('м'),
+        "the demo says it is a simulation: {notice}"
+    );
+
+    let live = StepView::new(Outcome::Pending);
+    assert_ne!(
+        step.row(&live, 1).status.get(Language::Russian),
+        "Ожидание",
+        "a live run reports the head unit, not a simulation"
+    );
+}
+
+/// A plant that exits unsuccessfully is judged by the read-back, not by its
+/// exit code — and the cleanup runs after it whatever the plant answered.
+#[test]
+fn a_plant_that_exits_unsuccessfully_is_judged_by_the_read_back() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    head.write("state/policy", b"true\r\n")?;
+    head.write("state/prepare-failed", b"1\r\n")?;
+    let mut app = live_app(&head, INVENTORY)?;
+    app.perform(Action::OpenProgress);
+    wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
+    app.perform(Action::ProgressNext);
+    wait_for_step(&mut app, PREPARATION, Outcome::Failure)?;
+    app.perform(Action::ProgressInspect(PREPARATION));
+    app.perform(Action::PrepareHeadUnit);
+    wait_for_stage(&mut app)?;
+    let calls = head.calls();
+    println!("--- failed plant ---\n{calls}");
+    assert!(
+        calls.contains("sh /data/local/tmp/ez6-prepare.sh plant"),
+        "{calls}"
+    );
+    // The cleanup ran after the failed plant, and the script left with it.
+    let plant = calls
+        .find("sh /data/local/tmp/ez6-prepare.sh plant")
+        .unwrap_or_else(|| panic!("the plant ran: {calls}"));
+    let clean = calls
+        .find("sh /data/local/tmp/ez6-prepare.sh clean")
+        .unwrap_or_else(|| panic!("the cleanup runs after a failed plant: {calls}"));
+    let removal = calls
+        .find("rm -f /data/local/tmp/ez6-prepare.sh")
+        .unwrap_or_else(|| panic!("the script leaves: {calls}"));
+    assert!(plant < clean && clean < removal, "{calls}");
+    // The setting was planted and cleaned, so that iteration is done; the
+    // policy never changed, so that one failed. The exit code decided nothing.
+    assert_eq!(
+        app.maintenance.preparation.operations.android_settings,
+        Outcome::Success
+    );
+    assert_eq!(
+        app.maintenance.preparation.operations.install_policy,
+        Outcome::Failure
+    );
+    assert_eq!(app.maintenance.steps().current(), Some(PREPARATION));
+    assert!(!calls.contains(" install "), "{calls}");
+    Ok(())
+}
+
+/// A refusal with the policy already off is not a block to recheck: the card
+/// says the install service reads the property at its own start, and the
+/// operator is told to restart rather than to repeat the check.
+#[test]
+fn a_refusal_after_the_policy_is_off_asks_for_a_restart() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    let mut app = live_app(&head, INVENTORY)?;
+    app.perform(Action::OpenProgress);
+    wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
+    app.perform(Action::ProgressNext);
+    wait_for_install_confirmation(&mut app)?;
+    assert_eq!(
+        app.maintenance.preparation.policy,
+        crate::maintenance::Policy::Allowed
+    );
+    // The firmware turns the block back on after the permission was allowed.
+    head.write("state/policy", b"true\r\n")?;
+    app.perform(Action::ProgressInspect(INSTALL));
+    app.perform(Action::InstallApks);
+    wait_for_step(&mut app, INSTALL, Outcome::Failure)?;
+    assert_eq!(
+        app.maintenance.install_block,
+        Some(InstallBlock::FirmwareDenied)
+    );
+
+    let view = app.view();
+    let Some(DialogView::Progress(view)) = &view.dialog else {
+        panic!("the progress dialog is not open");
+    };
+    let step = STEPS[PREPARATION];
+    let state = StepView {
+        outcome: view.state.status(PREPARATION),
+        current: false,
+        blocked: true,
+        stopped_later: true,
+        policy_already_allows: true,
+        preparation: view.preparation,
+        ..StepView::new(Outcome::Success)
+    };
+    let notice = step.notice(&state);
+    assert_eq!(
+        notice.get(Language::Russian),
+        "Прошивка запрещает установку APK через ADB."
+    );
+    // The install step, not the preparation, is what carries the advice.
+    let install = STEPS[INSTALL];
+    let state = StepView {
+        outcome: Outcome::Failure,
+        policy_already_allows: true,
+        ..StepView::new(Outcome::Failure)
+    };
+    let advice = install.notice(&state);
+    assert!(
+        advice.get(Language::Russian).contains("Перезапустите ГУ"),
+        "{advice:?}"
+    );
+    assert!(advice
+        .get(Language::English)
+        .contains("Restart the head unit"));
+    // And the same state without the allowed policy keeps the old wording.
+    let state = StepView {
+        outcome: Outcome::Failure,
+        ..StepView::new(Outcome::Failure)
+    };
+    assert!(install
+        .notice(&state)
+        .get(Language::Russian)
+        .contains("сверьте приложения"));
+    Ok(())
+}
+
+/// What the preparation left on the head unit and on the card, in every
+/// outcome the head unit can give. Each case names the fixtures that answer
+/// for it, and every case is held to the same promises: the car keeps neither
+/// the script nor an armed setting it did not ask for, the cleanup runs
+/// whenever the plant did, and the run moves to the installation only on an
+/// answer the head unit itself gave.
+#[test]
+fn the_preparation_rolls_back_in_every_outcome() -> Result<()> {
+    /// One row of the matrix.
+    struct Case {
+        name: &'static str,
+        /// The policy the head unit starts with.
+        policy: &'static str,
+        /// Fixtures that make an answer disagree with itself.
+        fixtures: &'static [(&'static str, &'static str)],
+        /// Cancel the pass instead of letting it answer.
+        cancel: bool,
+        /// A different USB transport appears during the pass.
+        swap_transport: bool,
+        /// What the two operations must report on the card.
+        settings: Outcome,
+        install_policy: Outcome,
+        /// Whether the run may reach the installation.
+        installs: bool,
+    }
+
+    let cases = [
+        Case {
+            name: "the firmware already allows installation",
+            policy: "false",
+            fixtures: &[],
+            cancel: false,
+            swap_transport: false,
+            settings: Outcome::Skipped,
+            install_policy: Outcome::Skipped,
+            installs: true,
+        },
+        Case {
+            name: "the pass switches the policy and cleans up",
+            policy: "true",
+            fixtures: &[],
+            cancel: false,
+            swap_transport: false,
+            settings: Outcome::Success,
+            install_policy: Outcome::Success,
+            installs: true,
+        },
+        Case {
+            name: "the system shell never answers",
+            policy: "true",
+            fixtures: &[("state/prepare-blocked", "1")],
+            cancel: false,
+            swap_transport: false,
+            settings: Outcome::Success,
+            install_policy: Outcome::Failure,
+            installs: false,
+        },
+        Case {
+            name: "the plant exits unsuccessfully",
+            policy: "true",
+            fixtures: &[("state/prepare-failed", "1")],
+            cancel: false,
+            swap_transport: false,
+            settings: Outcome::Success,
+            install_policy: Outcome::Failure,
+            installs: false,
+        },
+        Case {
+            name: "the cleanup leaves the payload armed",
+            policy: "true",
+            fixtures: &[("state/prepare-armed", "1")],
+            cancel: false,
+            swap_transport: false,
+            settings: Outcome::Failure,
+            install_policy: Outcome::Success,
+            installs: false,
+        },
+        Case {
+            name: "the operator cancels the pass",
+            policy: "true",
+            fixtures: &[],
+            cancel: true,
+            swap_transport: false,
+            settings: Outcome::Success,
+            install_policy: Outcome::Success,
+            installs: true,
+        },
+        Case {
+            name: "the USB transport changes during the pass",
+            policy: "true",
+            fixtures: &[],
+            cancel: false,
+            swap_transport: true,
+            settings: Outcome::Pending,
+            install_policy: Outcome::Pending,
+            installs: false,
+        },
+    ];
+
+    let mut report = String::new();
+    for case in &cases {
+        let head = adb::emulator::Head::fresh()?;
+        head.write("state/policy", format!("{}\r\n", case.policy).as_bytes())?;
+        for (name, contents) in case.fixtures {
+            head.write(name, format!("{contents}\r\n").as_bytes())?;
+        }
+        let mut app = live_app(&head, INVENTORY)?;
+        app.perform(Action::OpenProgress);
+        wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
+        app.perform(Action::ProgressNext);
+
+        let owed_before;
+        let owed;
+        if case.policy == "true" {
+            wait_for_step(&mut app, PREPARATION, Outcome::Failure)?;
+            owed_before = app.maintenance.preparation.awaiting_confirmation();
+            app.perform(Action::ProgressInspect(PREPARATION));
+            app.perform(Action::PrepareHeadUnit);
+            if case.cancel {
+                app.perform(Action::CancelProgressCheck);
+            }
+            if case.swap_transport {
+                head.write("state/transport-after-script", b"2\r\n")?;
+            }
+            wait_for_stage(&mut app)?;
+            owed = app.maintenance.preparation.awaiting_confirmation();
+        } else {
+            // The check allowed it, so no pass is owed and none runs.
+            reach(&mut app, INSTALL)?;
+            owed_before = false;
+            owed = false;
+        }
+
+        let calls = head.calls();
+        let preparation = crate::maintenance::STEPS[PREPARATION];
+        let view = StepView {
+            outcome: app.maintenance.steps().status(PREPARATION),
+            preparation: app.maintenance.preparation,
+            blocked: app.maintenance.install_block.is_some(),
+            ..StepView::new(Outcome::Failure)
+        };
+        let card_settings = preparation.row(&view, 1).status.get(Language::Russian);
+        let card_policy = preparation.row(&view, 2).status.get(Language::Russian);
+        let reached_install = app.maintenance.steps().current() == Some(INSTALL);
+        let script_left = !head.read("pushed/ez6-prepare.sh").is_empty();
+        let armed = !head.read("state/armed").is_empty();
+        let pushes = calls.matches(" push ").count();
+        let plants = calls.matches("prepare.sh plant").count();
+        let cleans = calls.matches("prepare.sh clean").count();
+
+        if case.swap_transport {
+            println!("--- {} ---\n{calls}", case.name);
+        }
+        report.push_str(&format!(
+            "\n{:<44} policy={:<5} push={pushes} plant={plants} clean={cleans} | file={:<4} armed={:<5} | card: {card_settings} / {card_policy} | step={:?} install={reached_install}\n",
+            case.name,
+            case.policy,
+            if script_left { "LEFT" } else { "gone" },
+            if armed { "ARMED" } else { "clean" },
+            app.maintenance.steps().status(PREPARATION),
+        ));
+
+        assert_eq!(
+            app.maintenance.preparation.operations.android_settings, case.settings,
+            "{}: the Android settings row",
+            case.name
+        );
+        assert_eq!(
+            app.maintenance.preparation.operations.install_policy, case.install_policy,
+            "{}: the install policy row",
+            case.name
+        );
+        assert_eq!(
+            reached_install, case.installs,
+            "{}: the installation",
+            case.name
+        );
+        // The confirmation is owed exactly when the firmware refused and the
+        // pass has not answered it yet.
+        assert_eq!(
+            owed_before,
+            case.policy == "true",
+            "{}: the confirmation was owed",
+            case.name
+        );
+        assert_eq!(
+            owed,
+            !matches!(case.install_policy, Outcome::Success | Outcome::Skipped),
+            "{}: the confirmation after the pass",
+            case.name
+        );
+        // A head unit that already allows installation is never touched.
+        assert_eq!(
+            pushes,
+            if case.policy == "false" { 0 } else { 1 },
+            "{}: the pushes",
+            case.name
+        );
+        if pushes == 1 {
+            assert_eq!(plants, 1, "{}: the plant ran once", case.name);
+            // The cleanup runs whenever the plant did — that is the promise
+            // the guard type makes, and it holds on a cancellation too. A
+            // transport that changed mid-pass costs one more call, because
+            // the cleanup then reaches the car by the serial instead.
+            let expected = if case.swap_transport { 2 } else { 1 };
+            assert_eq!(cleans, expected, "{}: the cleanup", case.name);
+            // The script is a delivery vehicle and leaves with the pass, in
+            // every outcome including a changed transport.
+            assert!(!script_left, "{}: the script is left on the car", case.name);
+        }
+        // The payload stays armed only where a fixture asked for it.
+        let residue = case.fixtures.iter().any(|(name, _)| name.contains("armed"));
+        assert_eq!(armed, residue, "{}: the setting", case.name);
+    }
+    println!("{report}");
+    Ok(())
 }

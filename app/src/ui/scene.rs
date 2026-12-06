@@ -155,11 +155,11 @@ impl Draw<'_> {
                 self.scene_caption(area, left, self.t("ADB files", "Файлы ADB"));
                 self.scene_caption(area, pc, self.t("PC", "ПК"));
             }
-            StepKind::AdbReady | StepKind::InstallerCheck | StepKind::InstallerVerify => {
+            StepKind::AdbReady | StepKind::Preparation | StepKind::InstallerVerify => {
                 let (x, _) = area.center();
                 self.scene_screen(x, mid_y, 152. * scale, 47. * scale, color);
                 let adb = kind == StepKind::AdbReady;
-                let label = if kind == StepKind::InstallerCheck && !demo {
+                let label = if kind == StepKind::Preparation && !demo {
                     self.t("ADB policy", "Допуск ADB")
                 } else if !adb {
                     self.t("Installer API", "API установки")
@@ -217,8 +217,8 @@ impl Draw<'_> {
                 }
                 self.scene_caption(area, x, self.t("Head unit", "ГУ"));
             }
-            StepKind::InstallerPrepare | StepKind::Transfer => {
-                let preparing = kind == StepKind::InstallerPrepare;
+            StepKind::Transfer => {
+                let preparing = false;
                 let link_left = left + 29. * scale;
                 let link_right = right - 35. * scale;
                 let blocked = matches!(outcome, Outcome::Failure | Outcome::Denied);

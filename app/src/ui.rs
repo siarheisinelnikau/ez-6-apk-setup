@@ -10,7 +10,8 @@ use crate::canvas::{
     Area, BrandIcon, Canvas, Color,
 };
 use crate::maintenance::{
-    Outcome, Progress, StepKind, INSTALLER_CHECK, INVENTORY, RECONNECT, STEPS, USB_DEVICE,
+    steps::{text, tone_of, Label, Row, Step, StepView, Text, Tone, Voice},
+    Outcome, Progress, StepKind, INVENTORY, RECONNECT, STEPS, USB_DEVICE,
 };
 use crate::model::{format_size, ApkNotice, CodeLength, Device, DeviceNotice};
 use crate::pin;
@@ -136,6 +137,8 @@ pub enum Action {
     ReplayScene,
     CheckProgressAdb,
     InstallApks,
+    /// Confirms the whole preparation: both of its operations, one screen.
+    PrepareHeadUnit,
     CancelProgressCheck,
     CodeLength(CodeLength),
     ScrollApps(i32),
@@ -234,6 +237,8 @@ pub struct ProgressView<'a> {
     pub checking: bool,
     pub installing: bool,
     pub stopping_install: bool,
+    /// What the two operations of the preparation ended as.
+    pub preparation: crate::maintenance::Preparation,
     pub install_block: Option<crate::model::InstallBlock>,
     pub install_serial: Option<&'a str>,
     pub scanning: bool,

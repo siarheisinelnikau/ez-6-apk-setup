@@ -81,7 +81,7 @@ Notes:
 |---|---|---|
 | `adb devices` list is empty | The head unit is in USB Host mode or has rebooted | 7–10 taps on the clock → service PIN → USB Device |
 | `Please enter password` | The shell is asking after a reboot | `adb shell password '*2@#Shell'` |
-| `not support adb install <package>` | The firmware blocks this package or installation method | Use a package and installation method approved by the firmware |
+| `not support adb install <package>` | The firmware blocks this package or installation method | Confirm **Prepare the head unit** on the preparation card |
 | Streamed install is unavailable | The ADB transport cannot stream APKs | Check support for streamed ADB installs on your firmware |
 | `INSTALL_FAILED_VERSION_DOWNGRADE` | The APK is older than the installed version | Choose an APK of the same or a newer version |
 | Service PIN rejected | The code is tied to the head unit's date | Enter the code for the current date |
@@ -92,7 +92,51 @@ The shell password is stored as plain text in `%LOCALAPPDATA%\MazdaEZ6Installer\
 
 The demo uses sample data and simulates system changes.
 
-In the live workflow, **Prepare for installation** shows **ADB install block**, **Android settings**, and **Install policy** together. If all APK versions already match, the whole step is skipped without reading the flag. When the block is off, the flag status is green, both system changes are marked skipped, and the standard installation confirmation opens. A confirmed block tints the card red. A blocked or unconfirmed result stops APK transfer. The retry button repeats the check. The command log records the start, finish, and result.
+In the live workflow, **Prepare for installation** shows three iterations:
+**ADB install block** — reading the firmware policy and the active user, and
+**Android settings** and **Install policy** — the two writes the operator
+confirms.
+
+The first iteration runs on its own and only reads the head unit. If every APK
+version already matches, the step is skipped without reading the flag.
+
+- **The block is off.** The flag is green, both writes are marked **Skipped**,
+  nothing is written to the head unit, and the step gives way to the installation
+  confirmation.
+- **The block is on.** The card turns red, both writes wait for a confirmation,
+  and one button appears: **Prepare the head unit**. The sub-items have no
+  buttons of their own.
+
+One confirmation, one worker and **one file on the head unit**:
+`Assets/ez6-prepare.sh`, which the program uploads, calls, and removes after
+itself. The file has two calls, and the order between them is the whole design:
+
+```
+sh ez6-prepare.sh plant    arm the setting, write the policy, report
+sh ez6-prepare.sh clean    remove the setting again and report
+```
+
+The verdict is always the read-back, never the exit code: the program reads both
+values with its own commands and compares them with what the script printed.
+
+The cleanup is a call of its own because it cannot be skipped — a cut-short
+plant, a shell that failed, a worker that stopped early would all leave the
+setting armed, and an armed setting is what zygote replays at every start of the
+head unit, which is how one came up with a black screen and no ADB. In the code
+that is structure rather than a promise: the cleanup call lives in a guard type
+and runs on every way out of the pass. And `plant` clears a residue an earlier
+cut-short pass left behind before it arms anything.
+
+The framework is not restarted — `ctl.restart zygote` drops USB back to Host, so
+that decision stays with the operator. When the policy already reads off and the
+install service still refuses, the card says the service reads the property at
+its own start and asks for a head unit restart: repeating the check cannot help
+there.
+
+The transition to the installation is allowed only after the permission is read
+again. A block or an unconfirmed answer stops APK transfer. The retry button
+repeats the check. The command log records the start and the finish of both the
+check and the pass, with the result.
 
 ```powershell
 .\EZ6APKSetup-vVERSION.exe --demo en graphite
@@ -103,6 +147,10 @@ To exercise the working flow without a vehicle, start the installer with the scr
 ```powershell
 .\EZ6APKSetup-vVERSION.exe --emulated-head-unit
 ```
+
+![Prepare for installation: the block is on and both writes wait for a confirmation](docs/screenshots/progress-blocked-ru.png)
+
+![Prepare for installation: both writes are done](docs/screenshots/progress-prepared-ru.png)
 
 ![APK installation confirmation with permission notice](docs/screenshots/progress.png)
 

@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::model::{HeadUnitError, InstallBlock, InstallStageOutcome};
+use crate::unlock::Unlock;
 pub(super) struct InstallFile {
     pub(super) path: PathBuf,
     pub(super) package: String,
@@ -27,7 +28,7 @@ pub(super) fn install_stage(
         return Ok(Cancelled);
     }
     match step {
-        INSTALLER_CHECK => {
+        PREPARATION => {
             adb.install_ready(transport, log)?;
             Ok(Complete)
         }
@@ -271,6 +272,7 @@ impl App {
         self.maintenance.install_transport = None;
         self.maintenance.install_block = None;
         self.maintenance.package_report = None;
+        self.maintenance.preparation = Preparation::new();
         if matches!(self.maintenance.adb, Some(AdbCheck::Checked { .. })) {
             self.maintenance.adb = None;
         }
@@ -399,22 +401,221 @@ impl App {
         }
     }
 
-    /// Runs one installation stage in a worker thread and logs its results.
-    pub(super) fn start_install_stage(&mut self, step: usize) {
-        if self.update_in_progress()
+    /// Whether nothing else holds the window or the head unit: an update, a
+    /// stage, a version check, a scan, the settings, a removal, or a dialog
+    /// that is not the progress one.
+    fn stage_slot_is_free(&self) -> bool {
+        !(self.update_in_progress()
             || self.maintenance.install.is_some()
             || self.maintenance.package_request.is_some()
             || self.scanning
             || self.opening_settings
             || matches!(self.removal.phase, Phase::Running { .. } | Phase::Loading)
             || self.dialog != Some(Dialog::Progress)
-            || !self.maintenance.mode.polls_the_head_unit()
+            || !self.maintenance.mode.polls_the_head_unit())
+    }
+
+    /// Runs the confirmed pass of the preparation: iterations 2 and 3 of the
+    /// card, one procedure, and the permission read again at the end. The
+    /// step keeps the outcome of its check while the pass runs, so a failure
+    /// here is reported by the head unit and not by the workflow.
+    pub(super) fn start_preparation(&mut self) {
+        if !self.stage_slot_is_free() {
+            return;
+        }
+        if self.maintenance.steps().current() != Some(PREPARATION)
+            || !self.maintenance.preparation.awaiting_confirmation()
+        {
+            return;
+        }
+        let (Some(adb), Some(serial)) = (self.adb.clone(), self.maintenance.target_serial.clone())
+        else {
+            self.maintenance
+                .preparation
+                .record_operations(Outcome::Failure, Outcome::Failure);
+            self.maintenance.steps_mut().rediscover_on_retry();
+            self.log_text(
+                "No authorized ADB session for the preparation.",
+                "Нет авторизованной ADB-сессии для подготовки.",
+            );
+            self.mark_dirty();
+            return;
+        };
+        let approved_transport = self.maintenance.install_transport;
+        self.next_install_request = self.next_install_request.wrapping_add(1);
+        let request = self.next_install_request;
+        let pending = PackageRequest::new(request, PREPARATION);
+        let cancelled = Arc::clone(&pending.cancelled);
+        self.maintenance.install = Some(pending);
+        self.log_text(
+            "> Preparation entered: the firmware setting and the install policy.",
+            "> Вход в подготовку: настройка прошивки и политика установки.",
+        );
+        self.mark_dirty();
+        self.sender.spawn(
+            move |sender| {
+                let mut log = |entry: String| sender.log(entry);
+                let result = adb
+                    .install_transport(&serial, &mut log)
+                    .map_err(|error| HeadUnitError::Target(format!("{error:#}")))
+                    .and_then(|transport| {
+                        if approved_transport != Some(transport) {
+                            return Err(HeadUnitError::Target(
+                                "The approved USB connection changed. Recheck the head unit".into(),
+                            ));
+                        }
+                        let answer = adb
+                            .prepare_installer(transport, &serial, &cancelled, &mut log)
+                            .map_err(|error| {
+                                // A pass whose verdict could not be read on
+                                // the approved transport has not answered, and
+                                // that is not the same as an answer of no.
+                                match adb.install_transport(&serial, &mut log) {
+                                    Ok(live) if live != transport => HeadUnitError::Target(
+                                        "The approved USB connection changed. Recheck the head unit"
+                                            .into(),
+                                    ),
+                                    _ => HeadUnitError::Operation(format!("{error:#}")),
+                                }
+                            })?;
+                        // A pass is approved on one transport; a head unit
+                        // that came back on another one is not the one that
+                        // was approved.
+                        require_approved_transport(&adb, &serial, transport, &mut log)
+                            .map_err(|error| HeadUnitError::Target(format!("{error:#}")))?;
+                        Ok(answer)
+                    });
+                Event::Preparation { request, result }
+            },
+            move |error| Event::Preparation {
+                request,
+                result: Err(HeadUnitError::Operation(error)),
+            },
+        );
+    }
+
+    /// Reports what the preparation ended as, on the card that names both of
+    /// its operations, and moves the workflow only on a verdict the head unit
+    /// itself confirmed.
+    pub(super) fn finish_preparation(
+        &mut self,
+        request: u64,
+        result: Result<Unlock, HeadUnitError>,
+    ) {
+        let Some(active) = self.maintenance.install.as_ref() else {
+            return;
+        };
+        if request != active.id {
+            return;
+        }
+        self.maintenance.install = None;
+        if self.maintenance.steps().current() != Some(PREPARATION) {
+            return;
+        }
+        if !self.maintenance.mode.accepts_head_unit_results() {
+            return;
+        }
+        let from = self.maintenance.steps().fraction();
+        // The audit pair owns its strings: a blocked preparation names the
+        // reason the head unit gave, and that line is the whole point of the
+        // failure.
+        let (outcome, skip, audit): (Outcome, bool, (String, String)) = match &result {
+            Ok(Unlock::Unlocked) => (
+                Outcome::Success,
+                false,
+                (
+                    "< Preparation exited: the firmware allows installation over ADB.".to_owned(),
+                    "< Выход из подготовки. Прошивка разрешает установку через ADB.".to_owned(),
+                ),
+            ),
+            Ok(Unlock::Ready) => (
+                Outcome::Success,
+                true,
+                (
+                    "< Preparation exited: the firmware already allowed installation.".to_owned(),
+                    "< Выход из подготовки. Прошивка уже разрешала установку.".to_owned(),
+                ),
+            ),
+            Ok(Unlock::Blocked { reason, policy, .. }) => (
+                Outcome::Failure,
+                false,
+                (
+                    format!(
+                        "< Preparation exited: the policy is {policy} and the head unit said — {reason}"
+                    ),
+                    format!(
+                        "< Выход из подготовки. Политика: {policy}. ГУ сказал — {reason}"
+                    ),
+                ),
+            ),
+            Err(error) => (
+                Outcome::Failure,
+                false,
+                (
+                    format!("< Preparation exited: {error}"),
+                    format!("< Выход из подготовки. {error}"),
+                ),
+            ),
+        };
+        // Each operation reports what happened to it. A pass that switched the
+        // policy and then left the payload armed failed the setting, not the
+        // policy, and the card has to say which one.
+        let (android_settings, install_policy) = match &result {
+            Ok(Unlock::Unlocked) => (Outcome::Success, Outcome::Success),
+            Ok(Unlock::Ready) => (Outcome::Skipped, Outcome::Skipped),
+            Ok(Unlock::Blocked { armed, policy, .. }) => (
+                if *armed {
+                    Outcome::Failure
+                } else {
+                    Outcome::Success
+                },
+                if *policy {
+                    Outcome::Success
+                } else {
+                    Outcome::Failure
+                },
+            ),
+            Err(HeadUnitError::Target(_)) => (Outcome::Pending, Outcome::Pending),
+            Err(_) => (Outcome::Failure, Outcome::Failure),
+        };
+        if outcome == Outcome::Success {
+            // The check reported a fact that is no longer the fact on the
+            // car: the block it found is gone. The policy is recorded before
+            // the operations, because recording a policy resets what the two
+            // operations owe.
+            self.maintenance.install_block = None;
+            self.maintenance.preparation.record_policy(Policy::Allowed);
+        } else if let Err(error) = &result {
+            if matches!(error, HeadUnitError::Target(_)) {
+                self.maintenance.steps_mut().rediscover_on_retry();
+            }
+        }
+        self.maintenance
+            .preparation
+            .record_operations(android_settings, install_policy);
+        self.log_text(&audit.0, &audit.1);
+        // The step answers with its check's failure until this pass reports,
+        // so its verdict replaces that outcome instead of joining it.
+        let changed = self.maintenance.steps_mut().settle(outcome);
+        if changed {
+            self.maintenance.steps_mut().advance();
+        }
+        self.reset_dialog_hits();
+        self.start_motion(Motion::Step { from });
+        if !skip {
+            self.request_progress_check();
+        }
+    }
+
+    /// Runs one installation stage in a worker thread and logs its results.
+    pub(super) fn start_install_stage(&mut self, step: usize) {
+        if !self.stage_slot_is_free()
             || self.maintenance.steps().current() != Some(step)
             || self.maintenance.steps().outcome() != Outcome::Pending
         {
             return;
         }
-        if !matches!(step, INSTALLER_CHECK | INSTALL) {
+        if !matches!(step, PREPARATION | INSTALL) {
             return;
         }
         self.maintenance.install_block = None;
@@ -493,8 +694,8 @@ impl App {
             self.maintenance.package_report = None;
         } else {
             self.log_text(
-                "> Risk check entered (read-only).",
-                "> Вход в проверку зоны риска (только чтение).",
+                "> Permission check entered (read-only).",
+                "> Вход в проверку допуска (только чтение).",
             );
         }
         self.mark_dirty();
@@ -522,7 +723,7 @@ impl App {
                                 |reason| HeadUnitError::InstallBlocked(*reason),
                             )
                         })?;
-                        if step == INSTALLER_CHECK
+                        if step == PREPARATION
                             && outcome == InstallStageOutcome::Complete
                             && !cancelled.load(Ordering::Acquire)
                         {
@@ -566,7 +767,7 @@ impl App {
         if step != active_step {
             return;
         }
-        let result = if step == INSTALLER_CHECK
+        let result = if step == PREPARATION
             && cancelled
             && !matches!(&result, Err(HeadUnitError::Target(_)))
         {
@@ -574,25 +775,45 @@ impl App {
         } else {
             result
         };
-        if step == INSTALLER_CHECK {
-            let (en, ru) = match &result {
+        if step == PREPARATION {
+            // The first iteration of the preparation: what the firmware and
+            // the active user said. The audit pair goes to the log, and the
+            // same answer goes to the card that names it.
+            let (policy, en, ru) = match &result {
                 Ok(InstallStageOutcome::Complete) => (
-                    "< Risk check exited: ADB allowed. System preparation skipped.",
-                    "< Выход из проверки зоны риска. Допуск есть, подготовка пропущена.",
+                    Policy::Allowed,
+                    "< Permission check exited: ADB allowed, nothing to prepare.",
+                    "< Выход из проверки допуска. ADB разрешён, готовить нечего.",
                 ),
                 Ok(InstallStageOutcome::Cancelled) => (
-                    "< Risk check exited: cancelled. No system changes.",
-                    "< Выход из проверки зоны риска. Отменено, изменений системы нет.",
+                    Policy::Unread,
+                    "< Permission check exited: cancelled. Nothing was read.",
+                    "< Выход из проверки допуска. Отменено, ничего не прочитано.",
                 ),
                 Err(HeadUnitError::InstallBlocked(InstallBlock::FirmwareDenied)) => (
-                    "< Risk check exited: firmware denied ADB. No system changes.",
-                    "< Выход из проверки зоны риска. Прошивка запретила установку. Система не менялась.",
+                    Policy::Blocked,
+                    "< Permission check exited: firmware denied ADB. The two operations are owed.",
+                    "< Выход из проверки допуска. Прошивка запретила установку. Две операции ждут подтверждения.",
+                ),
+                Err(HeadUnitError::InstallBlocked(InstallBlock::UserUnavailable)) => (
+                    Policy::UserUnavailable,
+                    "< Permission check exited: no authorized shell or user 0.",
+                    "< Выход из проверки допуска. Нет авторизованной оболочки или пользователя 0.",
+                ),
+                Err(HeadUnitError::InstallBlocked(InstallBlock::PolicyUnknown)) => (
+                    Policy::Unconfirmed,
+                    "< Permission check exited: the policy did not answer. Nothing was read.",
+                    "< Выход из проверки допуска. Политика не ответила. Ничего не прочитано.",
                 ),
                 Err(_) => (
-                    "< Risk check exited: access unconfirmed. No system changes.",
-                    "< Выход из проверки зоны риска. Допуск не подтверждён. Система не менялась.",
+                    Policy::Unread,
+                    "< Permission check exited: no answer from the head unit.",
+                    "< Выход из проверки допуска. Нет ответа от ГУ.",
                 ),
             };
+            if !matches!(result, Ok(InstallStageOutcome::Cancelled)) {
+                self.maintenance.preparation.record_policy(policy);
+            }
             self.log_text(en, ru);
         }
         if let Err(error) = &result {
@@ -655,7 +876,7 @@ impl App {
             if request.cancelled.swap(true, Ordering::AcqRel) {
                 return;
             }
-            if request.step == INSTALLER_CHECK {
+            if request.step == PREPARATION {
                 self.log_text(
                     "Stopping the policy check…",
                     "Останавливаем проверку допуска…",

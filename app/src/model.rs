@@ -106,6 +106,11 @@ pub enum Event {
         step: usize,
         result: Result<InstallStageOutcome, HeadUnitError>,
     },
+    /// The confirmed preparation answered: both of its operations, one verdict.
+    Preparation {
+        request: u64,
+        result: Result<crate::unlock::Unlock, HeadUnitError>,
+    },
     UpdateReady(Result<crate::updates::Check, String>),
     UpdateProgress(u8),
     UpdateDone(Result<crate::updates::StagedUpdate, String>),

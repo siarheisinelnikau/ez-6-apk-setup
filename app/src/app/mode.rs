@@ -158,10 +158,10 @@ impl Mode {
 
     /// What the command log puts in front of a step the operator decided, so
     /// a rehearsal is never mistaken for a command the head unit answered.
-    pub(super) fn caption(&self) -> Option<(&'static str, &'static str)> {
+    pub(super) fn caption(&self) -> Option<crate::maintenance::steps::Text> {
         match self {
             Self::Live(_) => None,
-            Self::Demo(_) => Some(("Demo", "Демо")),
+            Self::Demo(_) => Some(crate::maintenance::steps::text("Demo", "Демо")),
         }
     }
 }

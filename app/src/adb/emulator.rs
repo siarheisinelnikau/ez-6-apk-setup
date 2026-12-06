@@ -34,9 +34,18 @@ impl Head {
     pub fn fresh() -> Result<Self> {
         let script = SCRIPT
             .replace("@@SERIAL@@", SERIAL)
-            .replace("@@PROPERTY@@", super::INSTALL_POLICY);
+            .replace("@@PROPERTY@@", super::INSTALL_POLICY)
+            .replace("@@SETTING@@", super::unlock::SETTING)
+            .replace("@@SCRIPT@@", super::unlock::SCRIPT);
         let head = Self::create(&script)?;
-        for folder in ["state", "fixtures", "installed", "system", "owner-known"] {
+        for folder in [
+            "state",
+            "fixtures",
+            "installed",
+            "system",
+            "owner-known",
+            "pushed",
+        ] {
             fs::create_dir(head.dir.join(folder)).context("Prepare the emulated head unit")?;
         }
         fs::write(head.dir.join("state/authorized"), [])?;
@@ -162,6 +171,7 @@ if exist "state\transport" (
 )
 if not "%~2"=="%transport%" exit /b 91
 if "%~3"=="shell" goto :shell
+if "%~3"=="push" goto :push
 if not "%~3"=="get-serialno" exit /b 91
 if exist "state\transport-serial" (
   type "state\transport-serial"
@@ -192,6 +202,11 @@ if not exist "state\authorized" goto :identity
 if "%~4"=="pm" goto :pm
 if "%~4"=="am" goto :user
 if "%~4"=="getprop" goto :getprop
+if "%~4"=="settings" goto :setting
+if "%~4"=="sh" goto :prepare
+exit /b 93
+
+:remove
 exit /b 93
 
 :identity
@@ -300,6 +315,70 @@ if exist "state\sdk" (
 ) else (
   echo 30
 )
+exit /b 0
+
+:push
+rem A pushed file arrives quoted; the quoted `for` keeps a name with a space
+rem whole, so the preparation script lands under its own name.
+if not exist "%~4" exit /b 96
+for %%f in ("%~5") do type nul >"pushed\%%~nxf"
+exit /b 0
+
+:setting
+if not "%~7"=="@@SETTING@@" exit /b 98
+if exist "state\armed" (
+  echo a-payload
+) else (
+  echo null
+)
+exit /b 0
+
+:prepare
+rem The two calls of one preparation file. `plant` arms the setting, writes
+rem the policy through the raised shell and reports; `clean` removes the
+rem setting again and reports. Fixtures make a call disagree with itself:
+rem `state\prepare-blocked` keeps the policy on, `state\prepare-armed` keeps
+rem the payload armed after the cleanup, `state\prepare-failed` fails the plant.
+if not "%~5"=="@@SCRIPT@@" exit /b 97
+if not exist "pushed\ez6-prepare.sh" exit /b 97
+if exist "state\transport-after-script" (
+  type "state\transport-after-script" >"state\transport"
+  del "state\transport-after-script"
+)
+if "%~6"=="plant" (
+  >"state\armed" echo 1
+  if exist "state\prepare-failed" (
+    echo note=the plant failed on this head unit
+    echo prop=true
+    echo setting=a-payload
+    exit /b 1
+  )
+  if exist "state\prepare-blocked" (
+    echo prop=true
+    echo note=the system shell on port 4321 failed to switch the policy
+    echo setting=a-payload
+    exit /b 0
+  )
+  >"state\policy" echo false
+  echo prop=false
+  echo setting=a-payload
+  exit /b 0
+)
+if "%~6"=="clean" (
+  if not exist "state\prepare-armed" del /q "state\armed" 2>nul
+  if exist "state\armed" (
+    echo note=the setting is still armed after the cleanup
+    echo setting=a-payload
+    exit /b 0
+  )
+  echo setting=null
+  exit /b 0
+)
+echo note=expected plant or clean
+exit /b 2
+
+:remove
+for %%f in ("%~6") do del /q "pushed\%%~nxf" 2>nul
 exit /b 0
 
 :install

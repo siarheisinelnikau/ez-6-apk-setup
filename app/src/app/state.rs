@@ -62,6 +62,9 @@ pub(super) struct Maintenance {
     pub(super) install: Option<PackageRequest>,
     pub(super) install_transport: Option<u64>,
     pub(super) install_block: Option<crate::model::InstallBlock>,
+    /// What the two operations of the preparation ended as, for the card that
+    /// names them. `Pending` in both is "not confirmed yet".
+    pub(super) preparation: crate::maintenance::Preparation,
 }
 
 impl Default for Maintenance {
@@ -76,6 +79,7 @@ impl Default for Maintenance {
             install: None,
             install_transport: None,
             install_block: None,
+            preparation: crate::maintenance::Preparation::default(),
         }
     }
 }

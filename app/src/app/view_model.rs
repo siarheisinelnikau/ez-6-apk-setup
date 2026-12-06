@@ -15,7 +15,9 @@ impl App {
                 demo,
                 can_return_home: self.launch.returns_home(),
                 checking: running
-                    && progress.kind().is_some_and(StepKind::can_check_adb)
+                    && progress
+                        .current_step()
+                        .is_some_and(|step| step.reads_the_head_unit())
                     && matches!(self.maintenance.adb, Some(AdbCheck::Checking { .. }))
                     && progress.outcome() == Outcome::Pending,
                 checked_device: match &self.maintenance.adb {
@@ -40,6 +42,11 @@ impl App {
                             !request.cancelled.load(std::sync::atomic::Ordering::Relaxed)
                         }),
                 installing: running && self.maintenance.install.is_some(),
+                preparation: if running {
+                    self.maintenance.preparation
+                } else {
+                    crate::maintenance::Preparation::new()
+                },
                 stopping_install: running
                     && self
                         .maintenance

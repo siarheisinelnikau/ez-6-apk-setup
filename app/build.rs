@@ -3,10 +3,18 @@
     reason = "a build script has no caller to hand a missing asset to"
 )]
 const APP_ICON: &str = "Assets/MazdaEZ6Installer-NightProfile.ico";
+/// The preparation script is `include_str!`-ed into the program; declaring it
+/// here as well keeps the rebuild obvious in the build log.
+const PREPARE_SCRIPT: &str = "Assets/ez6-prepare.sh";
 
 fn main() {
     println!("cargo:rerun-if-changed=Assets/MazdaEZ6Installer.manifest");
     println!("cargo:rerun-if-changed={APP_ICON}");
+    println!("cargo:rerun-if-changed={PREPARE_SCRIPT}");
+    assert!(
+        std::path::Path::new(PREPARE_SCRIPT).is_file(),
+        "Missing {PREPARE_SCRIPT}: the preparation script is shipped as a file."
+    );
     let adb_assets = std::path::Path::new("Assets/adb");
     for name in [
         "adb.exe",

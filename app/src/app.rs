@@ -38,8 +38,9 @@ use crate::{
     canvas::{Area, BrandIcon, Canvas, GdiPlus, Surface},
     http::wide,
     maintenance::{
-        Outcome, Progress, StepKind, ADB_READY, APK_READ, APP_CHECK, DISCOVERY, INSTALL,
-        INSTALLER_CHECK, INVENTORY, STEPS, SUMMARY, USB_DEVICE,
+        steps::{text, StepView},
+        Outcome, Policy, Preparation, Progress, StepKind, ADB_READY, APK_READ, APP_CHECK,
+        DISCOVERY, INSTALL, INVENTORY, PREPARATION, STEPS, SUMMARY, USB_DEVICE,
     },
     model::{ApkNotice, CodeLength, Device, DeviceNotice, Event, Settings},
     pin,
@@ -525,6 +526,10 @@ impl App {
                 result,
             } => {
                 self.finish_install_stage(request, step, result);
+                self.close_once_idle();
+            }
+            Event::Preparation { request, result } => {
+                self.finish_preparation(request, result);
                 self.close_once_idle();
             }
             Event::RemovalInventory(result) => self.receive_removal_inventory(result),

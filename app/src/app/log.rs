@@ -92,12 +92,7 @@ impl App {
             #[cfg(debug_assertions)]
             Action::ProgressMode => ("> Switch test mode", "> Переключить режим проверки"),
             Action::ProgressInspect(step) if step < STEPS.len() => {
-                let (en, ru) = STEPS[step].display_name(!self.maintenance.mode.is_live());
-                let title = if self.settings.language == Language::English {
-                    en
-                } else {
-                    ru
-                };
+                let title = self.step_title(step);
                 let number = self.maintenance.steps().number(step);
                 self.log(format!("> {number} · {title}"));
                 return;
@@ -115,32 +110,29 @@ impl App {
     /// Reports a step the operator decided in the demo, so the log never
     /// reads like the head unit answered a command it was never given.
     pub(super) fn log_step_result(&mut self, index: usize, outcome: Outcome) {
-        let step = &STEPS[index];
-        let english = self.settings.language == Language::English;
-        let local = |(en, ru)| if english { en } else { ru };
+        let step = STEPS[index];
+        let language = self.settings.language;
         let Some(caption) = self.maintenance.mode.caption() else {
             return;
         };
-        let caption = local(caption);
-        let action = match step.kind {
+        let caption = caption.get(language);
+        let action = match step.kind() {
             StepKind::AdbClient => "adb version",
             StepKind::Discovery | StepKind::AdbReady | StepKind::Reconnect => "adb devices -l",
-            _ => local(step.name),
+            _ => step.title().get(language),
         };
+        let view = StepView::new(outcome);
         let result = match outcome {
-            Outcome::Success => step.success,
-            Outcome::Failure => step.failure,
-            Outcome::AlreadyPresent if step.kind == StepKind::InstallerCheck => {
-                ("The installer API responds.", "API установки уже отвечает.")
-            }
-            Outcome::AlreadyPresent => (
-                "The selected versions already match.",
-                "Выбранные версии уже совпадают.",
-            ),
-            Outcome::Denied => ("Package approval was denied.", "Прошивка отклонила пакет."),
+            Outcome::Success | Outcome::Failure | Outcome::AlreadyPresent => step.notice(&view),
+            Outcome::Denied => text("Package approval was denied.", "Прошивка отклонила пакет."),
             _ => return,
         };
         self.log(format!("> {caption} · {action}"));
-        self.log(format!("< {caption} · {}", local(result)));
+        self.log(format!("< {caption} · {}", result.get(language)));
+    }
+
+    /// The title of one step in the operator's language.
+    pub(super) fn step_title(&self, index: usize) -> &'static str {
+        STEPS[index].title().get(self.settings.language)
     }
 }

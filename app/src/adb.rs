@@ -6,6 +6,7 @@
 //! never reaches a log line.
 
 use crate::model::{data_dir, write_atomic, Device, DeviceScan, InstallBlock, DEFAULT_PASSWORD};
+use crate::unlock::{self, Unlock};
 use anyhow::{ensure, Context, Result};
 use std::collections::BTreeMap;
 use std::fs;
@@ -37,8 +38,16 @@ const INSTALL_TIMEOUT: Duration = Duration::from_secs(180);
 /// The slowest the head unit is expected to copy and optimize an APK, in
 /// bytes per second: two seconds per MiB on top of `INSTALL_TIMEOUT`.
 const INSTALL_RATE: u64 = 512 * 1024;
+/// What the plant call is given: it waits for zygote, and the raised shell
+/// carries its own ten second timeouts inside the script.
+const PREPARE_TIMEOUT: Duration = Duration::from_secs(90);
+/// The cleanup only deletes a setting and reads it back.
+const CLEAN_TIMEOUT: Duration = Duration::from_secs(30);
+const PUSH_TIMEOUT: Duration = Duration::from_secs(120);
+/// The slowest a preparation script is expected to upload.
+const PUSH_RATE: u64 = 1024 * 1024;
 
-const INSTALL_POLICY: &str = "sys.config.app_install_disabled";
+const INSTALL_POLICY: &str = unlock::PROPERTY;
 
 fn sized_timeout(base: Duration, size: u64, bytes_per_second: u64) -> Duration {
     base + Duration::from_secs(size.div_ceil(bytes_per_second))
@@ -569,6 +578,293 @@ impl Adb {
         Ok(sdk as u32)
     }
 
+    /// Reads `sys.config.app_install_disabled` on the approved transport.
+    ///
+    /// `Ok(None)` is an answer this program does not know how to read: a head
+    /// unit that says something else is reported as such rather than taken for
+    /// `true`, because a wrong guess here prepares nothing and explains
+    /// nothing.
+    fn install_property(
+        &self,
+        transport: u64,
+        log: &mut impl FnMut(String),
+    ) -> Result<Option<bool>> {
+        let id = transport.to_string();
+        let output = self.shell_for(
+            ["-t", id.as_str()],
+            &["getprop", unlock::PROPERTY],
+            "",
+            SHELL_TIMEOUT,
+            log,
+        )?;
+        ensure!(
+            output.status.success(),
+            "Read {}: {}",
+            unlock::PROPERTY,
+            text(&output)
+        );
+        Ok(parse_property(&text(&output)))
+    }
+
+    /// Reads `hidden_api_blacklist_exemptions` — the setting the payload is
+    /// planted in, and `null` when nothing is armed.
+    fn setting_value(
+        &self,
+        transport: u64,
+        log: &mut impl FnMut(String),
+    ) -> Result<Option<String>> {
+        let id = transport.to_string();
+        let output = self.shell_for(
+            ["-t", id.as_str()],
+            &["settings", "get", "global", unlock::SETTING],
+            "",
+            SHELL_TIMEOUT,
+            log,
+        )?;
+        ensure!(
+            output.status.success(),
+            "Read {}: {}",
+            unlock::SETTING,
+            text(&output)
+        );
+        let value = text(&output);
+        Ok((!value.is_empty()).then(|| value.trim().to_owned()))
+    }
+
+    /// Uploads one local file with `adb push`, allowing it time for its size.
+    fn push_file(
+        &self,
+        transport: u64,
+        local: &Path,
+        remote: &str,
+        log: &mut impl FnMut(String),
+    ) -> Result<()> {
+        let id = transport.to_string();
+        let local_name = local.to_string_lossy().into_owned();
+        let size = fs::metadata(local)
+            .with_context(|| format!("Read {}", local.display()))?
+            .len();
+        let output = self.run_with_timeout(
+            &["-t", id.as_str(), "push", &local_name, remote],
+            sized_timeout(PUSH_TIMEOUT, size, PUSH_RATE),
+            log,
+        )?;
+        ensure!(output.status.success(), "adb push: {}", text(&output));
+        Ok(())
+    }
+
+    /// Runs one call of the preparation script. A script that outlives its
+    /// wait is not automatically a failure: it may have written what it came
+    /// to write before the shell went quiet, and the read-back — not the
+    /// script's exit — is the verdict. Everything it printed is kept.
+    /// Runs one call of the preparation script on the approved transport, and
+    /// gives the cleanup a second chance by the serial: a transport that
+    /// changed mid-pass must not leave the payload armed, and the serial is
+    /// the identity the file was pushed to.
+    fn run_script(
+        &self,
+        transport: u64,
+        serial: &str,
+        call: &'static str,
+        timeout: Duration,
+        log: &mut impl FnMut(String),
+    ) -> Result<String> {
+        let id = transport.to_string();
+        let (answered, output) = self.run_script_on(["-t", id.as_str()], call, timeout, log)?;
+        if answered || call != unlock::CLEAN {
+            return Ok(output);
+        }
+        log(
+            "< The cleanup did not answer on the approved transport; the serial gets it".to_owned(),
+        );
+        self.run_script_on(["-s", serial], call, timeout, log)
+            .map(|(_, output)| output)
+    }
+
+    /// One call of the preparation script on one target, and whether the
+    /// target answered it: a call the transport refused is not a call that
+    /// ran. A script that outlives its wait is not automatically a failure —
+    /// it may have written what it came to write before the shell went quiet,
+    /// and the read-back, not the script's exit, is the verdict.
+    fn run_script_on(
+        &self,
+        target: [&str; 2],
+        call: &'static str,
+        timeout: Duration,
+        log: &mut impl FnMut(String),
+    ) -> Result<(bool, String)> {
+        match self.shell_for(target, &["sh", unlock::SCRIPT, call], "", timeout, log) {
+            Ok(output) => Ok((output.status.success(), text(&output))),
+            Err(error) => match error.downcast::<TimedOut>() {
+                Ok(timed_out) => {
+                    log(
+                        "< The preparation script outlived its wait — the read-back decides"
+                            .to_owned(),
+                    );
+                    Ok((false, text(&timed_out.output)))
+                }
+                Err(error) => {
+                    Err(error).with_context(|| format!("Run the preparation script ({call})"))
+                }
+            },
+        }
+    }
+
+    /// Deletes the preparation script from the head unit once the stage is
+    /// done with it. The file is a delivery vehicle — every run re-pushes it —
+    /// so leaving it behind would be the one artifact this stage leaves on the
+    /// car, and a stale copy is one an operator can mistake for the source of
+    /// truth. Best effort: a script that lingers costs the car nothing.
+    fn remove_prepare_script(&self, transport: u64, serial: &str, log: &mut impl FnMut(String)) {
+        let id = transport.to_string();
+        let result = self
+            .shell_for(
+                ["-t", id.as_str()],
+                &["rm", "-f", unlock::SCRIPT],
+                "",
+                SHELL_TIMEOUT,
+                log,
+            )
+            // A transport that changed mid-pass must not leave the script on
+            // the car: the serial is the identity the file was pushed to.
+            .or_else(|_| {
+                self.shell_for(
+                    ["-s", serial],
+                    &["rm", "-f", unlock::SCRIPT],
+                    "",
+                    SHELL_TIMEOUT,
+                    log,
+                )
+            })
+            .and_then(|output| {
+                ensure!(
+                    output.status.success(),
+                    "ADB reported exit {}",
+                    output.status.code().unwrap_or(-1)
+                );
+                Ok(())
+            });
+        if let Err(error) = result {
+            log(format!("< Could not remove {}: {error:#}", unlock::SCRIPT));
+        }
+    }
+
+    /// The preparation the **Prepare for installation** card confirms: plant
+    /// the firmware setting, write the install policy through the shell it
+    /// raises, then clean the setting up again and read both settings back.
+    ///
+    /// The cleanup runs whatever happened above it, because a payload left
+    /// armed is replayed by zygote at every start. Cancellation is therefore
+    /// only a request to stop *after* the cleanup: the verdict always comes
+    /// from the read-back, never from the script's exit code.
+    pub fn prepare_installer(
+        &self,
+        transport: u64,
+        serial: &str,
+        cancelled: &AtomicBool,
+        log: &mut impl FnMut(String),
+    ) -> Result<Unlock> {
+        if self.install_property(transport, log)? == Some(false) {
+            log(format!(
+                "< {} already reads false — the preparation has nothing to plant",
+                unlock::PROPERTY
+            ));
+            return Ok(Unlock::Ready);
+        }
+        let script = unlock::script();
+        let local = temp_path("prepare");
+        let result = (|| -> Result<Unlock> {
+            {
+                let mut staged = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&local)
+                    .context("Create the preparation script in the temp folder")?;
+                staged.write_all(script.as_bytes())?;
+                staged.sync_all()?;
+            }
+            self.push_file(transport, &local, unlock::SCRIPT, log)?;
+            if cancelled.load(Ordering::Acquire) {
+                log(
+                    "< The preparation was asked to stop; the cleanup runs before the stop is answered"
+                        .to_owned(),
+                );
+            }
+            // The block ends before the read-backs, so the borrow of the log
+            // ends with it and the pass answers through its own return.
+            let answer = {
+                let mut pass = Pass {
+                    adb: self,
+                    transport,
+                    serial,
+                    log,
+                    cleaned: false,
+                };
+                let planted = pass.plant()?;
+                let cleaned = pass.clean()?;
+                format!("{planted}{cleaned}")
+            };
+            // The script is a delivery vehicle: every run re-pushes it, so
+            // once the pass is over the car keeps nothing of this stage.
+            self.remove_prepare_script(transport, serial, log);
+            // The verdict is read on the transport the pass was approved on.
+            // A head unit that came back on another one has not answered, and
+            // that is a different thing from an answer that says no.
+            self.confirm_transport_serial(serial, transport, log)
+                .context("The approved USB connection changed during the pass")?;
+            // Both settings are read again by their own commands: a script
+            // that died halfway still prints whatever it reached, so its
+            // answer is kept only as a cross-check.
+            let property = self.install_property(transport, log)?;
+            let setting = self.setting_value(transport, log)?;
+            for (key, read) in [
+                ("prop", property.map(|value| value.to_string())),
+                ("setting", setting.clone()),
+            ] {
+                if let Some(reported) = unlock::reported(&answer, key) {
+                    if read.as_deref() != Some(reported) {
+                        log(format!(
+                            "< The script reported {key}={reported}, while the head unit reads {}",
+                            read.as_deref().unwrap_or("nothing")
+                        ));
+                    }
+                }
+            }
+            log(format!(
+                "< After the preparation: {}={:?}, {}={}",
+                unlock::PROPERTY,
+                property,
+                unlock::SETTING,
+                setting.as_deref().unwrap_or("unknown")
+            ));
+            let policy_off = property == Some(false);
+            if policy_off {
+                if setting.as_deref() != Some("null") {
+                    return Ok(Unlock::Blocked {
+                        policy: true,
+                        armed: true,
+                        reason: format!(
+                            "the payload is still armed in {}: {}",
+                            unlock::SETTING,
+                            setting.as_deref().unwrap_or("unknown")
+                        ),
+                    });
+                }
+                // The transition to the installation is allowed only after the
+                // permission is read again on the same transport.
+                self.install_ready(transport, log)?;
+                return Ok(Unlock::Unlocked);
+            }
+            Ok(Unlock::Blocked {
+                policy: policy_off,
+                armed: setting.as_deref() != Some("null"),
+                reason: describe_blocked(&answer, setting.as_deref()),
+            })
+        })();
+        let _ = fs::remove_file(&local);
+        result
+    }
+
     /// Read both parts of the install policy from the approved USB transport.
     pub fn install_ready(&self, transport: u64, log: &mut impl FnMut(String)) -> Result<()> {
         let transport = transport.to_string();
@@ -837,8 +1133,111 @@ fn describe_timeout(timeout: Duration) -> String {
     }
 }
 
+/// One confirmed pass of the preparation: the plant call and the cleanup
+/// call, with the cleanup running on every way out.
+///
+/// The two calls are two moments of one operation, and the cleanup is the one
+/// that cannot be skipped: a payload left armed in the setting is replayed by
+/// zygote at every start of the head unit, which is how one once came up with
+/// a black screen and no ADB. `Drop` is what makes that a fact of the code
+/// rather than a promise in a comment — an error, an early return, or a panic
+/// all leave the head unit through the same cleanup.
+struct Pass<'a, F>
+where
+    F: FnMut(String),
+{
+    adb: &'a Adb,
+    transport: u64,
+    serial: &'a str,
+    log: &'a mut F,
+    /// Set when the pass ran the cleanup itself, so `Drop` does not repeat it.
+    cleaned: bool,
+}
+
+impl<F> Pass<'_, F>
+where
+    F: FnMut(String),
+{
+    fn plant(&mut self) -> Result<String> {
+        self.adb.run_script(
+            self.transport,
+            self.serial,
+            unlock::PLANT,
+            PREPARE_TIMEOUT,
+            self.log,
+        )
+    }
+
+    /// The cleanup reaches the car or the pass is not over: `run_script`
+    /// gives it the serial when the approved transport did not answer.
+    fn clean(&mut self) -> Result<String> {
+        self.cleaned = true;
+        self.adb.run_script(
+            self.transport,
+            self.serial,
+            unlock::CLEAN,
+            CLEAN_TIMEOUT,
+            self.log,
+        )
+    }
+}
+
+impl<F> Drop for Pass<'_, F>
+where
+    F: FnMut(String),
+{
+    fn drop(&mut self) {
+        if self.cleaned {
+            return;
+        }
+        if let Err(error) = self.adb.run_script(
+            self.transport,
+            self.serial,
+            unlock::CLEAN,
+            CLEAN_TIMEOUT,
+            self.log,
+        ) {
+            (self.log)(format!(
+                "< The preparation could not clean up after itself: {error:#}"
+            ));
+        }
+    }
+}
+
 /// `true` or `false` from `getprop`, and `None` for anything else: a head unit
 /// that answers with neither has not said the property is on.
+fn parse_property(output: &str) -> Option<bool> {
+    match output.trim() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// Why the property refused to change: what the scripts printed, and whether
+/// the payload was left armed. This exists because "it did not work" is the
+/// sentence that sends an operator to look for a reason by hand.
+fn describe_blocked(answer: &str, setting: Option<&str>) -> String {
+    let mut reasons: Vec<String> = Vec::new();
+    for line in answer.lines().map(str::trim) {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("error") || lower.contains("failed") || lower.contains("denied") {
+            reasons.push(line.to_owned());
+        }
+    }
+    if setting.is_some_and(|setting| setting != "null") {
+        reasons.push(format!("{} still holds a payload", unlock::SETTING));
+    }
+    if reasons.is_empty() {
+        format!(
+            "{} did not read false, and the head unit said nothing about it",
+            unlock::PROPERTY
+        )
+    } else {
+        reasons.join("; ")
+    }
+}
+
 fn temp_path(stem: &str) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     std::env::temp_dir().join(format!(

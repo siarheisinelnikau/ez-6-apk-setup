@@ -186,8 +186,8 @@ impl App {
         let stopped_installation = self
             .maintenance
             .steps()
-            .kind()
-            .is_some_and(StepKind::is_install_stage);
+            .current_step()
+            .is_some_and(|step| step.is_performed_live());
         if dialog == Dialog::Progress && !stopped_installation {
             self.request_progress_check();
         }
@@ -261,6 +261,7 @@ impl App {
                 self.maintenance.install_transport = None;
                 self.maintenance.install_block = None;
                 self.maintenance.package_report = None;
+                self.maintenance.preparation = crate::maintenance::Preparation::new();
                 true
             }
             Action::CheckProgressAdb => {
@@ -273,6 +274,14 @@ impl App {
             Action::InstallApks => {
                 if self.inspected_step.is_none_or(|step| step == INSTALL) {
                     self.start_install_stage(INSTALL);
+                }
+                false
+            }
+            // The whole preparation is confirmed here: one click writes both
+            // of its operations, and only from the card that names them.
+            Action::PrepareHeadUnit => {
+                if self.inspected_step.is_none_or(|step| step == PREPARATION) {
+                    self.start_preparation();
                 }
                 false
             }
@@ -301,11 +310,11 @@ impl App {
                         self.maintenance.install_transport = None;
                         self.maintenance.package_report = None;
                     }
-                    let (en, ru) = STEPS[step].display_name(!self.maintenance.mode.is_live());
+                    let title = self.step_title(step);
                     let message = if self.settings.language == Language::English {
-                        format!("Retry from {en}")
+                        format!("Retry from {title}")
                     } else {
-                        format!("Повтор с этапа «{ru}»")
+                        format!("Повтор с этапа «{title}»")
                     };
                     self.log(message);
                 }
@@ -369,15 +378,15 @@ impl App {
             self.request_package_check(step);
             return;
         }
-        if step == INSTALLER_CHECK {
+        if step == PREPARATION {
             self.start_install_stage(step);
             return;
         }
         if !self
             .maintenance
             .steps()
-            .kind()
-            .is_some_and(StepKind::can_check_adb)
+            .current_step()
+            .is_some_and(|step| step.reads_the_head_unit())
             || matches!(self.maintenance.adb, Some(AdbCheck::Checking { .. }))
         {
             return;
