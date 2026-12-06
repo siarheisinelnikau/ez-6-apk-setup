@@ -64,6 +64,12 @@ pub enum Unlock {
     /// A cleanup was confirmed, but the policy changed before it ran. Nothing
     /// was planted and nothing was removed.
     PolicyChanged,
+    /// The policy is off and the setting is clean, but the framework restart
+    /// was refused. Nothing is left changed except the policy itself.
+    RestartRefused,
+    /// A restart-only retry sent the framework restart after the policy and
+    /// setting were proved clean.
+    Restarted,
     /// The property did not change. The text is what the head unit said, which
     /// is the whole point: a preparation that failed has to name itself.
     Blocked {
@@ -89,6 +95,12 @@ impl std::fmt::Display for Unlock {
             }
             Self::PolicyChanged => {
                 formatter.write_str("the install policy changed while the cleanup was confirmed")
+            }
+            Self::RestartRefused => {
+                formatter.write_str("the framework restart was refused after a clean pass")
+            }
+            Self::Restarted => {
+                formatter.write_str("the framework restart was sent after a clean pass")
             }
             Self::Blocked { reason, armed, .. } => {
                 write!(formatter, "the installer checks are still on: {reason}")?;
@@ -116,6 +128,12 @@ pub const PROPERTY_OFF: &str = "false";
 /// nothing, so a head unit told to restart its framework is told once and the
 /// read-back above it is what decides.
 pub const RESTART_ZYGOTE: [&str; 3] = ["setprop", "ctl.restart", "zygote"];
+
+/// The commands fed to the already raised system shell for the restart. The
+/// ordinary ADB shell is refused `ctl.*`; the uid 1000 shell is not.
+pub fn restart_session() -> String {
+    format!("{}\nexit\n", RESTART_ZYGOTE.join(" "))
+}
 
 /// Where the raised system shell listens. The head unit's shell is refused a
 /// write to the install property, so the payload makes zygote start a shell as

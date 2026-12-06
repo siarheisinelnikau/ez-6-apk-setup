@@ -170,11 +170,14 @@ shell belongs to the program. The pass itself takes no outside hand: a stop is a
 request to stop after it, and the head unit is never left half-prepared.
 
 A successful pass ends with `setprop ctl.restart zygote`, as the last command,
-exactly where the recipe puts it. It comes **after** a successful verdict:
-everything written has already been read back by its own commands, and the
-restart only applies it. If anything failed, the framework is not restarted. The
-answer is logged and changes nothing — a head unit that does not answer has not
-un-written the policy or the removal.
+exactly where the recipe puts it. It is sent **through the raised uid 1000
+shell**: some firmware refuses `ctl.*` changes from an ordinary ADB shell. It
+comes **after** a successful verdict: everything written has already been read
+back by its own commands, and the restart only applies it. If anything failed,
+the framework is not restarted. If the restart is refused anyway, the policy is
+already off and the setting is clean, and the card offers a **Restart zygote**
+button for another try — the app does not go on to install with the policy not
+applied.
 
 There is no **Restart the head unit** step any more: the restart is a command of
 the pass rather than a stage waiting for a click. Restoring USB, when it is

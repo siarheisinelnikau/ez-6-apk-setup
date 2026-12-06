@@ -54,6 +54,9 @@ pub enum Policy {
     Foreign,
     /// A cleanup was confirmed, but the install policy changed before it ran.
     Changed,
+    /// The policy is off and the setting is clean, but the framework restart
+    /// was refused.
+    RestartRefused,
     /// The head unit answered something this program cannot read.
     Unconfirmed,
     /// The shell is not authorized, or the active user is not user 0.
@@ -153,12 +156,13 @@ impl Preparation {
     /// A failed cleanup is owed again even when the policy itself was written:
     /// the payload is the part that must not stay armed.
     pub const fn awaiting_confirmation(&self) -> bool {
-        self.policy.owed()
-            && (matches!(self.operations.android_settings, Outcome::Failure)
-                || !matches!(
-                    self.operations.install_policy,
-                    Outcome::Success | Outcome::Skipped
-                ))
+        matches!(self.policy, Policy::RestartRefused)
+            || (self.policy.owed()
+                && (matches!(self.operations.android_settings, Outcome::Failure)
+                    || !matches!(
+                        self.operations.install_policy,
+                        Outcome::Success | Outcome::Skipped
+                    )))
     }
 }
 
@@ -174,6 +178,7 @@ mod tests {
         assert!(Policy::Residue.owed());
         assert!(!Policy::Foreign.owed());
         assert!(!Policy::Changed.owed());
+        assert!(!Policy::RestartRefused.owed());
         assert!(!Policy::Allowed.owed());
         assert!(!Policy::Unconfirmed.owed());
         assert!(!Policy::UserUnavailable.owed());
@@ -197,6 +202,9 @@ mod tests {
 
         preparation.record_policy(Policy::Residue);
         assert_eq!(preparation.operations, Operations::not_run());
+        assert!(preparation.awaiting_confirmation());
+
+        preparation.record_policy(Policy::RestartRefused);
         assert!(preparation.awaiting_confirmation());
     }
 

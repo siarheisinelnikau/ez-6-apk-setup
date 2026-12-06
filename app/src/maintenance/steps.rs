@@ -167,7 +167,7 @@ impl StepView {
     pub fn row_outcome(&self, index: usize) -> Outcome {
         match index {
             0 => match self.preparation.policy {
-                Policy::Allowed => Outcome::Success,
+                Policy::Allowed | Policy::RestartRefused => Outcome::Success,
                 Policy::Blocked | Policy::Residue | Policy::Foreign | Policy::Changed => {
                     Outcome::Failure
                 }
@@ -688,6 +688,12 @@ impl Step for PreparationStep {
                 "Политика установки изменилась после проверки.\nПовторите проверку перед продолжением.",
             );
         }
+        if view.preparation.policy == Policy::RestartRefused {
+            return text(
+                "The policy is off and the setting is clean, but the framework restart was refused.\nTry the restart again, or restart the head unit manually.",
+                "Политика выключена и настройка снята, но framework отказался перезапускаться.\nПовторите перезапуск или перезапустите ГУ вручную.",
+            );
+        }
         if view.preparation.policy == Policy::Residue {
             return if view.running {
                 text(
@@ -755,6 +761,15 @@ impl Step for PreparationStep {
         }
         if view.voice.is_live()
             && view.outcome == Outcome::Failure
+            && view.preparation.policy == Policy::RestartRefused
+        {
+            return Label {
+                text: text("Restart required", "Нужен перезапуск"),
+                tone: Tone::Warning,
+            };
+        }
+        if view.voice.is_live()
+            && view.outcome == Outcome::Failure
             && view.preparation.policy == Policy::Residue
         {
             return Label {
@@ -797,7 +812,7 @@ impl Step for PreparationStep {
         if index == 0 {
             let (status, tone) = match view.preparation.policy {
                 Policy::Unread => (POLICY_UNREAD, Tone::Muted),
-                Policy::Allowed => (POLICY_OFF, Tone::Good),
+                Policy::Allowed | Policy::RestartRefused => (POLICY_OFF, Tone::Good),
                 Policy::Blocked => (POLICY_ON, Tone::Bad),
                 Policy::Residue => (text("Residue", "Остаток"), Tone::Warning),
                 Policy::Foreign => (text("Foreign", "Чужая"), Tone::Warning),

@@ -2991,10 +2991,35 @@ fn a_late_listener_is_started_by_a_process_trigger() -> Result<()> {
         Outcome::Success
     );
     assert!(head.calls().contains("shell monkey"), "{}", head.calls());
-    assert_eq!(head.calls().matches("toybox nc -w 10").count(), 2);
+    assert_eq!(head.calls().matches("toybox nc -w 10").count(), 3);
     assert_eq!(head.read("state/policy").trim(), "false");
     assert!(head.read("state/armed").is_empty());
-    assert!(!head.read("state/zygote-restarted").is_empty());
+    assert_eq!(logged(&app, "asked to restart"), 1);
+    Ok(())
+}
+
+/// A refused restart leaves a restart-only retry: the policy is already off
+/// and the setting clean, so the button sends the restart without planting.
+#[test]
+fn a_restart_only_retry_uses_the_clean_policy() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    let mut app = live_app(&head, PREPARATION)?;
+    app.dialog = Some(Dialog::Progress);
+    app.maintenance.install_transport = Some(1);
+    app.maintenance
+        .preparation
+        .record_policy(Policy::RestartRefused);
+    assert!(app.maintenance.preparation.awaiting_confirmation());
+    app.start_preparation();
+    wait_for_stage(&mut app)?;
+    assert_eq!(
+        app.maintenance.steps().status(PREPARATION),
+        Outcome::Success
+    );
+    assert!(!head.calls().contains("settings put global"));
+    assert!(!head.calls().contains("settings delete"));
+    assert_eq!(head.calls().matches("toybox nc -w 10").count(), 1);
+    assert_eq!(logged(&app, "asked to restart"), 1);
     Ok(())
 }
 
@@ -3521,7 +3546,7 @@ fn the_preparation_rolls_back_in_every_outcome() -> Result<()> {
         );
         // The framework is restarted only by a pass that wrote both operations
         // and read them back clean; a failure leaves it alone.
-        let restarted = !head.read("state/zygote-restarted").trim().is_empty();
+        let restarted = logged(&app, "asked to restart") > 0;
         assert_eq!(
             restarted,
             case.policy == "true"
@@ -3563,17 +3588,13 @@ fn the_preparation_rolls_back_in_every_outcome() -> Result<()> {
         );
         if plants == 1 {
             // A refused connection gets one process start and one more ask;
-            // a shell that accepted is asked once.
+            // a successful pass also opens the raised shell for the restart.
             let refused = case
                 .fixtures
                 .iter()
                 .any(|(name, _)| name.contains("failed"));
-            assert_eq!(
-                sessions,
-                if refused { 2 } else { 1 },
-                "{}: the session",
-                case.name
-            );
+            let expected = if restarted || refused { 2 } else { 1 };
+            assert_eq!(sessions, expected, "{}: the session", case.name);
             // The settlement runs whenever the script did — that is the
             // promise the guard type makes, and it holds on a cancellation
             // too. A residue costs one more delete, and nothing else.
@@ -3771,10 +3792,10 @@ fn the_head_unit_is_asked_in_this_order() -> Result<()> {
             "-t 1 shell getprop sys.config.app_install_disabled",
             "-t 1 shell am get-current-user",
             "-t 1 shell getprop sys.config.app_install_disabled",
-            "-t 1 shell setprop ctl.restart zygote",
+            "-t 1 shell toybox nc -w 10 127.0.0.1 4321",
         ],
         "the pass plants, asks the shell, settles, reads back, proves the transport,
- and ends with the framework restart the recipe ends with"
+ and ends with the framework restart through the raised shell"
     );
     Ok(())
 }

@@ -447,6 +447,7 @@ impl App {
         };
         let approved_transport = self.maintenance.install_transport;
         let cleanup_only = self.maintenance.preparation.policy == Policy::Residue;
+        let restart_only = self.maintenance.preparation.policy == Policy::RestartRefused;
         self.next_install_request = self.next_install_request.wrapping_add(1);
         let request = self.next_install_request;
         let mut pending = PackageRequest::new(request, PREPARATION);
@@ -470,7 +471,13 @@ impl App {
                             ));
                         }
                         let answer = adb
-                            .prepare_installer(transport, &serial, cleanup_only, &mut log)
+                            .prepare_installer(
+                                transport,
+                                &serial,
+                                cleanup_only,
+                                restart_only,
+                                &mut log,
+                            )
                             .map_err(|error| {
                                 // A pass whose verdict could not be read on
                                 // the approved transport has not answered, and
@@ -565,6 +572,24 @@ impl App {
                         .to_owned(),
                 ),
             ),
+            Ok(Unlock::RestartRefused) => (
+                Outcome::Failure,
+                (
+                    "< Preparation exited: the policy is off and the setting is clean, but the framework restart was refused. Try the restart again or restart the head unit manually."
+                        .to_owned(),
+                    "< Выход из подготовки. Политика выключена и настройка снята, но framework отказался перезапускаться. Повторите перезапуск или перезапустите ГУ вручную."
+                        .to_owned(),
+                ),
+            ),
+            Ok(Unlock::Restarted) => (
+                Outcome::Success,
+                (
+                    "< Preparation exited: the policy is off and the setting is clean; the framework restart was sent."
+                        .to_owned(),
+                    "< Выход из подготовки. Политика выключена и настройка снята; перезапуск framework отправлен."
+                        .to_owned(),
+                ),
+            ),
             Ok(Unlock::Blocked { reason, policy, .. }) => (
                 Outcome::Failure,
                 (
@@ -591,6 +616,7 @@ impl App {
             Ok(Unlock::Unlocked) => (Outcome::Success, Outcome::Success),
             Ok(Unlock::Cleaned) => (Outcome::Success, Outcome::Skipped),
             Ok(Unlock::Ready) => (Outcome::Skipped, Outcome::Skipped),
+            Ok(Unlock::Restarted | Unlock::RestartRefused) => (Outcome::Success, Outcome::Success),
             Ok(Unlock::Foreign) | Ok(Unlock::PolicyChanged) => (Outcome::Skipped, Outcome::Skipped),
             Ok(Unlock::Blocked { armed, policy, .. }) => (
                 if *armed {
@@ -618,6 +644,10 @@ impl App {
             self.maintenance.preparation.record_policy(Policy::Foreign);
         } else if matches!(&result, Ok(Unlock::PolicyChanged)) {
             self.maintenance.preparation.record_policy(Policy::Changed);
+        } else if matches!(&result, Ok(Unlock::RestartRefused)) {
+            self.maintenance
+                .preparation
+                .record_policy(Policy::RestartRefused);
         } else if let Err(error) = &result {
             if matches!(error, HeadUnitError::Target(_)) {
                 self.maintenance.steps_mut().rediscover_on_retry();

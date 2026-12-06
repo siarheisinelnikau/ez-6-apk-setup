@@ -870,7 +870,8 @@ impl Adb {
     /// returns. Only this program's payload is removed: a foreign value is
     /// reported and left untouched. A `cleanup_only` confirmation never plants
     /// anything; if the flag changed after the read-only check, it returns
-    /// [`Unlock::PolicyChanged`].
+    /// [`Unlock::PolicyChanged`]. A `restart_only` confirmation requires the
+    /// same clean policy and setting, then sends only the framework restart.
     ///
     /// The cleanup runs whatever happened above it, because a payload left
     /// armed is replayed by zygote at every start. The pass takes no outside
@@ -881,9 +882,26 @@ impl Adb {
         transport: u64,
         serial: &str,
         cleanup_only: bool,
+        restart_only: bool,
         log: &mut impl FnMut(String),
     ) -> Result<Unlock> {
         let property = self.install_property(transport, log)?;
+        if restart_only {
+            if property != Some(false) {
+                return Ok(Unlock::PolicyChanged);
+            }
+            if self.setting_state(transport, log)? != unlock::SettingState::Clean {
+                match self.clean_installer_residue(transport, serial, log)? {
+                    Unlock::Ready | Unlock::Cleaned => {}
+                    other => return Ok(other),
+                }
+            }
+            self.install_ready(transport, log)?;
+            if !self.restart_zygote(transport, log) {
+                return Ok(Unlock::RestartRefused);
+            }
+            return Ok(Unlock::Restarted);
+        }
         if property == Some(false) {
             log(format!(
                 "< {} already reads false — the preparation has nothing to plant",
@@ -949,7 +967,9 @@ impl Adb {
                 // pass: everything above has been read back by its own commands,
                 // and what follows asks the head unit to apply it. A restart
                 // that does not come back is logged and changes no verdict.
-                self.restart_zygote(transport, log);
+                if !self.restart_zygote(transport, log) {
+                    return Ok(Unlock::RestartRefused);
+                }
                 return Ok(Unlock::Unlocked);
             }
             Ok(Unlock::Blocked {
@@ -962,26 +982,58 @@ impl Adb {
     }
 
     /// `setprop ctl.restart zygote` — the last command of a successful pass.
-    /// It applies what the pass wrote, answers nothing, and is the one command
-    /// the verdict does not depend on: the read-back above it already happened,
-    /// on the transport this head unit was approved on. A pass that failed never
-    /// reaches this command.
-    fn restart_zygote(&self, transport: u64, log: &mut impl FnMut(String)) {
+    /// It applies what the pass wrote and is sent through the raised uid 1000
+    /// shell, because the ordinary ADB shell is refused `ctl.*` on some
+    /// firmware. A normal-shell attempt is a fallback for units that allow it.
+    /// A pass that failed never reaches this command.
+    fn restart_zygote(&self, transport: u64, log: &mut impl FnMut(String)) -> bool {
         let id = transport.to_string();
-        let command = unlock::RESTART_ZYGOTE;
-        let answer = self.shell_for(["-t", id.as_str()], &command, "", SHELL_TIMEOUT, log);
-        match answer {
-            Ok(output) if output.status.success() => log(
-                "< The framework was asked to restart. The head unit takes a moment\n  to come back;\n  the verdict was read before this command."
-                    .to_owned(),
-            ),
+        let command = unlock::connect();
+        let args: Vec<&str> = command.iter().map(String::as_str).collect();
+        match self.shell_for(
+            ["-t", id.as_str()],
+            &args,
+            &unlock::restart_session(),
+            SHELL_TIMEOUT,
+            log,
+        ) {
+            Ok(output) if output.status.success() => {
+                log("< The framework was asked to restart through the raised shell. The head unit takes a moment to come back."
+                    .to_owned());
+                return true;
+            }
             Ok(output) => log(format!(
-                "< The framework restart was refused: {}",
+                "< The raised shell refused the framework restart: {}",
                 text(&output)
             )),
             Err(error) => log(format!(
-                "< The framework restart did not answer: {error:#}"
+                "< The raised shell did not answer the framework restart: {error:#}"
             )),
+        }
+        let answer = self.shell_for(
+            ["-t", id.as_str()],
+            &unlock::RESTART_ZYGOTE,
+            "",
+            SHELL_TIMEOUT,
+            log,
+        );
+        match answer {
+            Ok(output) if output.status.success() => {
+                log("< The framework was asked to restart through the normal shell. The head unit takes a moment to come back."
+                    .to_owned());
+                true
+            }
+            Ok(output) => {
+                log(format!(
+                    "< The framework restart was refused: {}",
+                    text(&output)
+                ));
+                false
+            }
+            Err(error) => {
+                log(format!("< The framework restart did not answer: {error:#}"));
+                false
+            }
         }
     }
 

@@ -791,6 +791,11 @@ refused. Restart the head unit and repeat.",
                         // offered while the firmware refuses and until the
                         // confirmed pass has answered.
                         Some(StepKind::Preparation)
+                            if owed && view.preparation.policy == Policy::RestartRefused =>
+                        {
+                            self.t("Restart zygote", "Перезапустить zygote")
+                        }
+                        Some(StepKind::Preparation)
                             if owed && view.preparation.policy == Policy::Residue =>
                         {
                             self.t("Clean up the head unit", "Очистить ГУ")
