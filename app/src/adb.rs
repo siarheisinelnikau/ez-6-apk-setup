@@ -915,7 +915,10 @@ impl Adb {
         if exact_stdout(&policy, b"true") {
             return Err(InstallBlock::FirmwareDenied.into());
         }
-        ensure!(exact_stdout(&policy, b"false"), InstallBlock::PolicyUnknown);
+        ensure!(
+            exact_stdout(&policy, unlock::PROPERTY_OFF.as_bytes()),
+            InstallBlock::PolicyUnknown
+        );
         Ok(())
     }
 
