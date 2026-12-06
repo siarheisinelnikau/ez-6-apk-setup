@@ -1,0 +1,111 @@
+name: Windows release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  # Format, lints and tests gate a pull request before it reaches main. The
+  # release draft below only ever runs for a pushed tag.
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # A newer push to the same branch makes an older run pointless; a tag build
+  # is a release and is never cancelled.
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    env:
+      CARGO_TARGET_DIR: app/target
+      MAZDA_EZ6_RELEASE_REPOSITORY: ${{ vars.MAZDA_EZ6_RELEASE_REPOSITORY || github.repository }}
+      # The public key updates are checked against (scripts/new-update-key.ps1).
+      MAZDA_EZ6_UPDATE_KEY: ${{ vars.MAZDA_EZ6_UPDATE_KEY }}
+    outputs:
+      filename: ${{ steps.package.outputs.filename }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        # Reads rust-toolchain.toml, so CI and a developer build with the
+        # same compiler and the same lints.
+        run: rustup toolchain install
+      - name: Prepare pinned ADB bundle
+        run: ./scripts/prepare-adb.ps1
+      - name: Format
+        run: cargo fmt --manifest-path app/Cargo.toml --check
+      - name: Lints
+        run: cargo clippy --manifest-path app/Cargo.toml --all-targets --locked -- -D warnings
+      - name: Lints of the developer harnesses
+        # Left out of the release, still held to the same lints so they do
+        # not rot unseen. A step of its own: in a multi-line pwsh step only
+        # the last command's exit code fails the step.
+        run: cargo clippy --manifest-path app/Cargo.toml --all-targets --locked --features dev-tools -- -D warnings
+      - name: Test
+        run: cargo test --manifest-path app/Cargo.toml --locked
+      - name: Build
+        run: cargo build --manifest-path app/Cargo.toml --release --locked
+      - name: Package executable, checksum and signature
+        id: package
+        shell: pwsh
+        env:
+          # Only this step sees the signing key, and only a tag build uses it.
+          MAZDA_EZ6_UPDATE_SIGNING_KEY: ${{ github.ref_type == 'tag' && secrets.MAZDA_EZ6_UPDATE_SIGNING_KEY || '' }}
+        run: |
+          $version = (cargo metadata --manifest-path app/Cargo.toml --locked --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
+            throw 'Release tag must match Cargo package version'
+          }
+          $file = "EZ6APKSetup-v$version.exe"
+          New-Item -ItemType Directory dist
+          Copy-Item app/target/release/EZ6APKSetup.exe "dist/$file"
+          $hash = (Get-FileHash -Algorithm SHA256 "dist/$file").Hash.ToLowerInvariant()
+          "$hash  $file" | Set-Content "dist/$file.sha256" -Encoding ascii
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            # A release the updater cannot verify would never be offered, so a
+            # tag without the key pair fails here instead of in the field.
+            if (-not $env:MAZDA_EZ6_UPDATE_KEY -or -not $env:MAZDA_EZ6_UPDATE_SIGNING_KEY) {
+              throw 'Set the MAZDA_EZ6_UPDATE_KEY variable and the MAZDA_EZ6_UPDATE_SIGNING_KEY secret (scripts/new-update-key.ps1)'
+            }
+            ./scripts/sign-update.ps1 -Executable "dist/$file" -Version $version
+          }
+          "filename=$file" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-x64
+          path: dist/*
+          if-no-files-found: error
+
+  draft-release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-x64
+          path: dist
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_FILE: ${{ needs.build.outputs.filename }}
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum --check "$RELEASE_FILE.sha256"
+          gh release create "$GITHUB_REF_NAME" "$RELEASE_FILE" "$RELEASE_FILE.sha256" "$RELEASE_FILE.sig" \
+            --verify-tag --draft --title "EZ-6 APK Setup $GITHUB_REF_NAME"

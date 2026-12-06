@@ -1,0 +1,7 @@
+# The compiler and the lints CI judges the code with. Clippy runs with
+# `-D warnings`, so a new release that adds a lint would otherwise fail a
+# release build of code nobody touched. Raise it on purpose, in its own commit.
+[toolchain]
+channel = "1.91.0"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

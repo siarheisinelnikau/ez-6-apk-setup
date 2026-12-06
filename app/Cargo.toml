@@ -1,0 +1,56 @@
+[package]
+name = "mazda-ez6-installer"
+version = "0.4.1"
+edition = "2021"
+rust-version = "1.88"
+description = "Windows utility for Mazda EZ-6 head unit settings and APK inspection"
+
+[[bin]]
+name = "EZ6APKSetup"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+time = { version = "0.3", features = ["std"] }
+url = "2.5"
+zip = { version = "4.6", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Graphics_GdiPlus",
+    "Win32_Networking_WinHttp", "Win32_Security_Cryptography", "Win32_Storage_FileSystem",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Com", "Win32_System_DataExchange", "Win32_System_Memory",
+    "Win32_System_SystemInformation", "Win32_System_Threading",
+    "Win32_UI_Controls", "Win32_UI_Controls_Dialogs", "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+] }
+
+[features]
+# The developer harnesses: `--screenshot` renders a screen to a PNG and
+# `--render-diagnostics` times the startup animation. They stay out of the
+# release a user runs; build with `--features dev-tools` to use them.
+dev-tools = []
+
+[build-dependencies]
+winresource = "0.1"
+
+# Clippy's default groups, spelled out so that a fresh checkout, a developer
+# running `cargo clippy` and CI all judge the code by the same rules.
+[lints.clippy]
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+style = { level = "warn", priority = -1 }
+complexity = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+# A panic in this program is a window that disappears with no console left to
+# explain itself, so the calls that panic on the unexpected stay out of the
+# paths that run while the head unit is attached.
+unwrap_used = "warn"
+expect_used = "warn"
+
+[profile.release]
+lto = "thin"
+strip = true

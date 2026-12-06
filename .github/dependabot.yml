@@ -1,0 +1,21 @@
+# The workflow's actions are pinned to commit SHAs, which never move on their
+# own; this proposes the upgrades as pull requests that can be read first.
+# The crates are proposed for the same reason: CI builds with --locked, so an
+# upgrade is only ever a reviewed pull request plus a refreshed lockfile.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ['*']
+
+  - package-ecosystem: cargo
+    directory: /app
+    schedule:
+      interval: weekly
+    groups:
+      crates:
+        patterns: ['*']
