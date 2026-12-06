@@ -2909,6 +2909,7 @@ fn a_payload_left_armed_fails_the_setting_and_stops_the_run() -> Result<()> {
     let head = adb::emulator::Head::fresh()?;
     head.write("state/policy", b"true\r\n")?;
     head.write("state/prepare-armed", b"1\r\n")?;
+    head.write("state/armed-value", crate::unlock::payload().as_bytes())?;
     let mut app = live_app(&head, INVENTORY)?;
     app.perform(Action::OpenProgress);
     wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
@@ -2978,6 +2979,7 @@ fn a_payload_left_armed_fails_the_setting_and_stops_the_run() -> Result<()> {
 fn an_armed_setting_left_by_an_earlier_pass_is_cleaned_before_installing() -> Result<()> {
     let head = adb::emulator::Head::fresh()?;
     head.write("state/armed", b"1\r\n")?;
+    head.write("state/armed-value", crate::unlock::payload().as_bytes())?;
     let mut app = live_app(&head, INVENTORY)?;
     app.perform(Action::OpenProgress);
     wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
@@ -3003,7 +3005,70 @@ fn an_armed_setting_left_by_an_earlier_pass_is_cleaned_before_installing() -> Re
     );
     assert!(!head.calls().contains("settings put global"));
     assert!(head.read("state/armed").trim().is_empty());
+    // The cleanup changed no policy, so it must not restart the framework.
+    assert!(!head.calls().contains("ctl.restart zygote"));
+    assert!(head.read("state/zygote-restarted").trim().is_empty());
     Ok(())
+}
+
+/// A value somebody else wrote into the setting is not this program's payload:
+/// the check reports it and the cleanup never deletes it.
+#[test]
+fn a_foreign_setting_is_reported_and_left_untouched() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    head.write("state/armed", b"1\r\n")?;
+    head.write("state/armed-value", b"someone-else\r\n")?;
+    let mut app = live_app(&head, INVENTORY)?;
+    app.perform(Action::OpenProgress);
+    wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
+    app.perform(Action::ProgressNext);
+    wait_for_step(&mut app, PREPARATION, Outcome::Failure)?;
+    assert_eq!(app.maintenance.preparation.policy, Policy::Foreign);
+    assert!(!app.maintenance.preparation.awaiting_confirmation());
+    assert!(!head.calls().contains("settings delete"));
+    assert_eq!(head.read("state/armed").trim(), "1");
+    Ok(())
+}
+
+/// A cleanup confirmation is not a consent to the full pass: if the policy
+/// changed after the check, nothing is planted.
+#[test]
+fn a_confirmed_cleanup_never_turns_into_a_full_preparation() -> Result<()> {
+    let head = adb::emulator::Head::fresh()?;
+    head.write("state/armed", b"1\r\n")?;
+    head.write("state/armed-value", crate::unlock::payload().as_bytes())?;
+    let mut app = live_app(&head, INVENTORY)?;
+    app.perform(Action::OpenProgress);
+    wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
+    app.perform(Action::ProgressNext);
+    wait_for_step(&mut app, PREPARATION, Outcome::Failure)?;
+    assert_eq!(app.maintenance.preparation.policy, Policy::Residue);
+    // The flag changes between the read-only check and the cleanup.
+    head.write("state/policy", b"true\r\n")?;
+    app.perform(Action::PrepareHeadUnit);
+    wait_for_stage(&mut app)?;
+    assert_eq!(
+        app.maintenance.steps().status(PREPARATION),
+        Outcome::Failure
+    );
+    assert_eq!(app.maintenance.preparation.policy, Policy::Changed);
+    assert!(!head.calls().contains("settings put global"));
+    assert!(!head.calls().contains("toybox nc"));
+    assert_eq!(head.read("state/armed").trim(), "1");
+    Ok(())
+}
+
+/// Losing ADB while the recovery step is waiting is the expected state, not a
+/// reason to reset the workflow to discovery.
+#[test]
+fn a_lost_adb_keeps_the_recovery_step() {
+    let head = adb::emulator::Head::fresh().unwrap();
+    let mut app = live_app(&head, RECONNECT).unwrap();
+    app.maintenance.target_serial = Some("EMULATOR".to_owned());
+    app.device = Device::Disconnected;
+    app.invalidate_changed_install_target(None);
+    assert_eq!(app.maintenance.steps().current(), Some(RECONNECT));
+    assert_eq!(app.maintenance.target_serial.as_deref(), Some("EMULATOR"));
 }
 
 /// A head unit whose system shell never answered keeps refusing, and the
@@ -3350,6 +3415,9 @@ fn the_preparation_rolls_back_in_every_outcome() -> Result<()> {
         for (name, contents) in case.fixtures {
             head.write(name, format!("{contents}\r\n").as_bytes())?;
         }
+        if case.fixtures.iter().any(|(name, _)| name.contains("armed")) {
+            head.write("state/armed-value", crate::unlock::payload().as_bytes())?;
+        }
         let mut app = live_app(&head, INVENTORY)?;
         app.perform(Action::OpenProgress);
         wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
@@ -3425,6 +3493,17 @@ fn the_preparation_rolls_back_in_every_outcome() -> Result<()> {
             "{}: the installation",
             case.name
         );
+        // The framework is restarted only by a pass that wrote both operations
+        // and read them back clean; a failure leaves it alone.
+        let restarted = !head.read("state/zygote-restarted").trim().is_empty();
+        assert_eq!(
+            restarted,
+            case.policy == "true"
+                && case.settings == Outcome::Success
+                && case.install_policy == Outcome::Success,
+            "{}: the framework restart",
+            case.name
+        );
         // A stop asked for while the pass runs is answered after it: the
         // operator's press is in the log, and the car is prepared all the same.
         assert_eq!(
@@ -3463,18 +3542,16 @@ fn the_preparation_rolls_back_in_every_outcome() -> Result<()> {
             // The settlement runs whenever the script did — that is the
             // promise the guard type makes, and it holds on a cancellation
             // too. A residue costs one more delete, and nothing else.
-            // A residue costs a second delete, a transport that changed
-            // mid-pass costs the fallback to the serial, and a settlement that
-            // could not read its result gets one more pass from `Drop`.
+            // A residue costs a second delete, and a transport that changed
+            // mid-pass is proved again and deleted through its new transport.
             let residue = case.fixtures.iter().any(|(name, _)| name.contains("armed"));
-            let expected = if residue {
-                2
-            } else if case.swap_transport {
-                4
-            } else {
-                1
-            };
+            let expected = if residue || case.swap_transport { 2 } else { 1 };
             assert_eq!(settles, expected, "{}: the settlement", case.name);
+            assert!(
+                !calls.contains("-s EMULATOR shell settings delete"),
+                "{}: the cleanup addressed a serial instead of the approved USB",
+                case.name
+            );
             // Nothing is uploaded and the car keeps no file at all.
             assert!(!calls.contains(" push "), "{}: the upload", case.name);
             assert!(

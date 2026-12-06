@@ -309,7 +309,8 @@ exit /b 0
 rem The recipe ends with a framework restart. The stand-in has no
 rem framework to restart: it records that it was asked and answers as
 rem `setprop` does, which is silence and exit code zero.
-if not "%~5"=="ctl.restart zygote" exit /b 97
+if not "%~5"=="ctl.restart" exit /b 97
+if not "%~6"=="zygote" exit /b 97
 >"state\zygote-restarted" echo 1
 exit /b 0
 
@@ -355,7 +356,11 @@ if "%~5"=="delete" (
 )
 if "%~5"=="get" (
   if exist "state\armed" (
-    echo a-payload
+    if exist "state\armed-value" (
+      type "state\armed-value"
+    ) else (
+      echo a-payload
+    )
   ) else (
     echo null
   )

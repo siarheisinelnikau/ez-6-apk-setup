@@ -44,6 +44,7 @@ pub enum InstallBlock {
     FirmwareDenied,
     PolicyUnknown,
     SettingArmed,
+    SettingForeign,
 }
 
 impl InstallBlock {
@@ -64,6 +65,10 @@ impl InstallBlock {
             Self::SettingArmed => (
                 "A firmware setting is still armed on the head unit. Clean it up before installing.",
                 "На ГУ осталась взведённая настройка прошивки. Снимите её перед установкой.",
+            ),
+            Self::SettingForeign => (
+                "A firmware setting holds a value this program did not write. It was left untouched.",
+                "Настройка прошивки содержит значение, которое эта программа не записывала. Она оставлена без изменений.",
             ),
         }
     }

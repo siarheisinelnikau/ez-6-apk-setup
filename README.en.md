@@ -106,8 +106,9 @@ version already matches, the step is skipped without reading the flag.
   confirmation.
 - **An armed setting remains.** The flag is off, but the setting left by an
   earlier pass is still armed: the step is marked with a warning, the button
-  reads **Clean up the head unit**, and the pass only removes the setting and
-  writes nothing.
+  reads **Clean up the head unit**, and the pass only removes **its own**
+  setting and writes nothing. A value this program did not write is left
+  untouched and reported.
 - **The block is on.** The card turns red, both writes wait for a confirmation,
   and one button appears: **Prepare the head unit**. The sub-items have no
   buttons of their own.
@@ -160,9 +161,10 @@ runs on every way out of the pass. And the wait between planting and asking the
 shell belongs to the program. The pass itself takes no outside hand: a stop is a
 request to stop after it, and the head unit is never left half-prepared.
 
-The pass ends with `setprop ctl.restart zygote`, as the last command, exactly
-where the recipe puts it. It comes **after** the verdict: everything written has
-already been read back by its own commands, and the restart only applies it. The
+A successful pass ends with `setprop ctl.restart zygote`, as the last command,
+exactly where the recipe puts it. It comes **after** a successful verdict:
+everything written has already been read back by its own commands, and the
+restart only applies it. If anything failed, the framework is not restarted. The
 answer is logged and changes nothing — a head unit that does not answer has not
 un-written the policy or the removal.
 

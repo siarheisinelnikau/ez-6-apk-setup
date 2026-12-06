@@ -40,7 +40,7 @@ use crate::{
     maintenance::{
         steps::{text, StepView},
         Outcome, Policy, Preparation, Progress, StepKind, ADB_READY, APK_READ, APP_CHECK,
-        DISCOVERY, INSTALL, INVENTORY, PREPARATION, STEPS, SUMMARY, USB_DEVICE,
+        DISCOVERY, INSTALL, INVENTORY, PREPARATION, RECONNECT, STEPS, SUMMARY, USB_DEVICE,
     },
     model::{ApkNotice, CodeLength, Device, DeviceNotice, Event, Settings},
     pin,

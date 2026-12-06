@@ -610,7 +610,7 @@ impl Adb {
 
     /// Reads `hidden_api_blacklist_exemptions` — the setting the payload is
     /// planted in, and `null` when nothing is armed.
-    fn setting_value(
+    pub fn setting_value(
         &self,
         transport: u64,
         log: &mut impl FnMut(String),
@@ -704,30 +704,42 @@ impl Adb {
                 value.as_deref().unwrap_or("unknown")
             ));
         }
-        let _ = serial;
         Ok(value)
     }
 
     /// `settings delete global <setting>`, then the value read back. A
     /// transport that changed mid-pass must not leave the payload armed, so
-    /// the deletion falls back to the serial the file was pushed to.
+    /// the approved USB is proved again and its current transport is used. The
+    /// serial alone is never trusted: `-s` can reach another device.
     fn delete_setting(
         &self,
         transport: u64,
         serial: &str,
         log: &mut impl FnMut(String),
     ) -> Result<Option<String>> {
-        let id = transport.to_string();
         let command = ["settings", "delete", "global", unlock::SETTING];
-        let output = self.shell_for(["-t", id.as_str()], &command, "", SHELL_TIMEOUT, log);
-        let output = match output {
+        let mut used = transport;
+        let output = match self.shell_for(
+            ["-t", transport.to_string().as_str()],
+            &command,
+            "",
+            SHELL_TIMEOUT,
+            log,
+        ) {
             Ok(output) if output.status.success() => Ok(output),
             _ => {
                 log(
-                    "< The settlement did not answer on the approved transport; the serial gets it"
+                    "< The settlement did not answer on the approved transport; the approved USB gets it"
                         .to_owned(),
                 );
-                self.shell_for(["-s", serial], &command, "", SHELL_TIMEOUT, log)
+                used = self.install_transport(serial, log)?;
+                self.shell_for(
+                    ["-t", used.to_string().as_str()],
+                    &command,
+                    "",
+                    SHELL_TIMEOUT,
+                    log,
+                )
             }
         }?;
         ensure!(
@@ -736,7 +748,50 @@ impl Adb {
             unlock::SETTING,
             text(&output)
         );
-        self.setting_value(transport, log)
+        self.setting_value(used, log)
+    }
+
+    /// Remove the payload an earlier pass left behind. Only the payload this
+    /// program plants is deleted; a value somebody else wrote is reported and
+    /// left alone.
+    fn clean_installer_residue(
+        &self,
+        transport: u64,
+        serial: &str,
+        log: &mut impl FnMut(String),
+    ) -> Result<Unlock> {
+        match self.setting_state(transport, log)? {
+            unlock::SettingState::Clean => Ok(Unlock::Ready),
+            unlock::SettingState::Foreign => Ok(Unlock::Foreign),
+            unlock::SettingState::Ours => {
+                log(format!(
+                    "< {} still holds this program's payload; removing it before the installation",
+                    unlock::SETTING
+                ));
+                let cleaned = match self.settle_setting(transport, serial, log) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        return Ok(Unlock::Blocked {
+                            policy: true,
+                            armed: true,
+                            reason: format!("{error:#}"),
+                        })
+                    }
+                };
+                if cleaned.as_deref() == Some("null") {
+                    return Ok(Unlock::Cleaned);
+                }
+                Ok(Unlock::Blocked {
+                    policy: true,
+                    armed: true,
+                    reason: format!(
+                        "the payload is still armed in {}: {}",
+                        unlock::SETTING,
+                        cleaned.as_deref().unwrap_or("unknown")
+                    ),
+                })
+            }
+        }
     }
 
     /// The preparation the **Prepare for installation** card confirms: plant
@@ -745,51 +800,35 @@ impl Adb {
     ///
     /// If the policy already reads `false`, nothing is planted, but a setting
     /// left armed by an earlier pass is removed and read back before the pass
-    /// returns. The cleanup runs whatever happened above it, because a payload
-    /// left armed is replayed by zygote at every start. The pass takes no
-    /// outside hand: once it has started it runs to its verdict, and a stop is
-    /// a request to stop after it rather than inside it.
+    /// returns. Only this program's payload is removed: a foreign value is
+    /// reported and left untouched. A `cleanup_only` confirmation never plants
+    /// anything; if the flag changed after the read-only check, it returns
+    /// [`Unlock::PolicyChanged`].
+    ///
+    /// The cleanup runs whatever happened above it, because a payload left
+    /// armed is replayed by zygote at every start. The pass takes no outside
+    /// hand: once it has started it runs to its verdict, and a stop is a
+    /// request to stop after it rather than inside it.
     pub fn prepare_installer(
         &self,
         transport: u64,
         serial: &str,
+        cleanup_only: bool,
         log: &mut impl FnMut(String),
     ) -> Result<Unlock> {
-        if self.install_property(transport, log)? == Some(false) {
+        let property = self.install_property(transport, log)?;
+        if property == Some(false) {
             log(format!(
                 "< {} already reads false — the preparation has nothing to plant",
                 unlock::PROPERTY
             ));
-            let setting = self.setting_value(transport, log)?;
-            if setting.as_deref() == Some("null") {
-                return Ok(Unlock::Ready);
-            }
-            log(format!(
-                "< {} still holds a payload; removing it before the installation",
-                unlock::SETTING
-            ));
-            let cleaned = match self.settle_setting(transport, serial, log) {
-                Ok(value) => value,
-                Err(error) => {
-                    return Ok(Unlock::Blocked {
-                        policy: true,
-                        armed: true,
-                        reason: format!("{error:#}"),
-                    })
-                }
-            };
-            if cleaned.as_deref() == Some("null") {
-                return Ok(Unlock::Cleaned);
-            }
-            return Ok(Unlock::Blocked {
-                policy: true,
-                armed: true,
-                reason: format!(
-                    "the payload is still armed in {}: {}",
-                    unlock::SETTING,
-                    cleaned.as_deref().unwrap_or("unknown")
-                ),
-            });
+            return self.clean_installer_residue(transport, serial, log);
+        }
+        if cleanup_only {
+            // The operator confirmed a cleanup, not the pass that writes the
+            // policy. If the flag changed since the read-only check, start
+            // over instead of planting anything.
+            return Ok(Unlock::PolicyChanged);
         }
         let result = (|| -> Result<Unlock> {
             // The block ends before the settlement, so the borrow of the log
@@ -855,10 +894,11 @@ impl Adb {
         result
     }
 
-    /// `setprop ctl.restart zygote` — the last command of the recipe. It
-    /// applies what the pass wrote, answers nothing, and is the one command the
-    /// verdict does not depend on: the read-back above it already happened, on
-    /// the transport this head unit was approved on.
+    /// `setprop ctl.restart zygote` — the last command of a successful pass.
+    /// It applies what the pass wrote, answers nothing, and is the one command
+    /// the verdict does not depend on: the read-back above it already happened,
+    /// on the transport this head unit was approved on. A pass that failed never
+    /// reaches this command.
     fn restart_zygote(&self, transport: u64, log: &mut impl FnMut(String)) {
         let id = transport.to_string();
         let command = unlock::RESTART_ZYGOTE;
@@ -924,17 +964,19 @@ impl Adb {
         }
     }
 
-    /// Whether `hidden_api_blacklist_exemptions` still holds a payload. `None`
-    /// means the setting could not be read, and the caller must not treat the
-    /// unknown as clean.
-    pub fn setting_is_armed(
+    /// What `hidden_api_blacklist_exemptions` holds: nothing, this program's
+    /// payload, or somebody else's value. The distinction matters because only
+    /// our own payload may be deleted.
+    pub fn setting_state(
         &self,
         transport: u64,
         log: &mut impl FnMut(String),
-    ) -> Result<Option<bool>> {
-        Ok(self
-            .setting_value(transport, log)?
-            .map(|value| value != "null"))
+    ) -> Result<unlock::SettingState> {
+        Ok(match self.setting_value(transport, log)? {
+            Some(value) if value == "null" => unlock::SettingState::Clean,
+            Some(value) if unlock::is_our_payload(&value) => unlock::SettingState::Ours,
+            _ => unlock::SettingState::Foreign,
+        })
     }
 
     /// Read the install flag, reading it again when the head unit does not

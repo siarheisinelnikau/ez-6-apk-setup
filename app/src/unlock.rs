@@ -29,10 +29,23 @@
 //! the triggered application, which once left the screen black after a restart;
 //! and a listener as the only thing it runs.
 //!
-//! The pass ends with `ctl.restart zygote`, after the read-back rather than
-//! before: it applies what was written, and a restart that does not answer has
-//! not un-written the policy or the removal. The restart also drops USB back to
-//! Host, which is why the workflow restores Device afterwards.
+//! A successful pass ends with `ctl.restart zygote`, after the read-back rather
+//! than before: it applies what was written, and a restart that does not answer
+//! has not un-written the policy or the removal. The restart also drops USB back
+//! to Host, which is why the workflow restores Device afterwards. A pass that
+//! failed does not restart the framework.
+
+/// What the setting that carries the payload holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingState {
+    /// The setting reads `null`.
+    Clean,
+    /// The setting holds the payload this program plants.
+    Ours,
+    /// The setting holds another value, or could not be read. It is not ours
+    /// to delete.
+    Foreign,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Unlock {
@@ -45,6 +58,12 @@ pub enum Unlock {
     /// The policy already read `false`; the setting left armed by an earlier
     /// pass was removed and read back as `null`.
     Cleaned,
+    /// The policy already read `false`, but the setting holds a value this
+    /// program did not write. It was left untouched.
+    Foreign,
+    /// A cleanup was confirmed, but the policy changed before it ran. Nothing
+    /// was planted and nothing was removed.
+    PolicyChanged,
     /// The property did not change. The text is what the head unit said, which
     /// is the whole point: a preparation that failed has to name itself.
     Blocked {
@@ -65,6 +84,12 @@ impl std::fmt::Display for Unlock {
             Self::Ready => formatter.write_str("the installer checks were already off"),
             Self::Unlocked => formatter.write_str("the installer checks are off"),
             Self::Cleaned => formatter.write_str("the payload left by an earlier pass was removed"),
+            Self::Foreign => {
+                formatter.write_str("the firmware setting holds a value this program did not write")
+            }
+            Self::PolicyChanged => {
+                formatter.write_str("the install policy changed while the cleanup was confirmed")
+            }
             Self::Blocked { reason, armed, .. } => {
                 write!(formatter, "the installer checks are still on: {reason}")?;
                 if *armed {
@@ -128,6 +153,13 @@ pub fn plant() -> String {
         "settings put global {SETTING} $(printf '{}')",
         payload().replace("\n", "\\n")
     )
+}
+
+/// Whether a value read back from [`SETTING`] is the payload this program
+/// plants. A different value belongs to somebody else and is never deleted by
+/// the cleanup.
+pub fn is_our_payload(value: &str) -> bool {
+    value == payload()
 }
 
 /// The commands fed to the raised shell, one per line, on the stdin of the
@@ -266,6 +298,15 @@ mod tests {
             (5..=30).contains(&timeout),
             "the timeout bounds a stalled session: {command:?}"
         );
+    }
+
+    /// Only the exact payload this program plants is ours to delete; a foreign
+    /// value is never treated as one.
+    #[test]
+    fn only_the_planted_payload_is_ours() {
+        assert!(is_our_payload(&payload()));
+        assert!(!is_our_payload("null"));
+        assert!(!is_our_payload("someone-else"));
     }
 
     /// The property and the setting are what the program reads back, so the

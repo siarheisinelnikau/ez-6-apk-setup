@@ -21,9 +21,10 @@
 //! A head unit that once came up with a black screen and no ADB is why the
 //! cleanup is a command of its own, not a second call to the shell.
 //!
-//! The pass ends with the framework restart the recipe ends with, after the
-//! read-back: the restart applies what was written, and an answer it does not
-//! give has not un-written the policy or the removal.
+//! A successful pass ends with the framework restart the recipe ends with,
+//! after the read-back: the restart applies what was written, and an answer it
+//! does not give has not un-written the policy or the removal. A pass that
+//! failed leaves the framework alone.
 //!
 //! What the pass does not give is a rollback: it writes, reads back and
 //! reports, and the verdict is the read-back. A pass that left the setting
@@ -48,6 +49,11 @@ pub enum Policy {
     /// The policy allows installation, but the setting that raises the system
     /// shell is still armed from an earlier pass.
     Residue,
+    /// The setting holds a value this program did not write. It is not ours to
+    /// delete.
+    Foreign,
+    /// A cleanup was confirmed, but the install policy changed before it ran.
+    Changed,
     /// The head unit answered something this program cannot read.
     Unconfirmed,
     /// The shell is not authorized, or the active user is not user 0.
@@ -166,6 +172,8 @@ mod tests {
     fn only_a_refusal_or_a_residue_owes_the_operations() {
         assert!(Policy::Blocked.owed());
         assert!(Policy::Residue.owed());
+        assert!(!Policy::Foreign.owed());
+        assert!(!Policy::Changed.owed());
         assert!(!Policy::Allowed.owed());
         assert!(!Policy::Unconfirmed.owed());
         assert!(!Policy::UserUnavailable.owed());

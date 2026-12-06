@@ -247,6 +247,14 @@ impl App {
     }
 
     pub(super) fn invalidate_changed_install_target(&mut self, transport_id: Option<u64>) {
+        // The recovery step exists to wait for the head unit to come back. A
+        // missing ADB device is the expected state there, not a reason to
+        // reset the workflow to discovery.
+        if self.maintenance.steps().current() == Some(RECONNECT)
+            && !matches!(self.device, Device::Ready(_))
+        {
+            return;
+        }
         let changed = self
             .maintenance
             .target_serial
@@ -438,6 +446,7 @@ impl App {
             return;
         };
         let approved_transport = self.maintenance.install_transport;
+        let cleanup_only = self.maintenance.preparation.policy == Policy::Residue;
         self.next_install_request = self.next_install_request.wrapping_add(1);
         let request = self.next_install_request;
         let mut pending = PackageRequest::new(request, PREPARATION);
@@ -461,7 +470,7 @@ impl App {
                             ));
                         }
                         let answer = adb
-                            .prepare_installer(transport, &serial, &mut log)
+                            .prepare_installer(transport, &serial, cleanup_only, &mut log)
                             .map_err(|error| {
                                 // A pass whose verdict could not be read on
                                 // the approved transport has not answered, and
@@ -538,6 +547,24 @@ impl App {
                         .to_owned(),
                 ),
             ),
+            Ok(Unlock::Foreign) => (
+                Outcome::Failure,
+                (
+                    "< Preparation exited: the firmware setting holds a value this program did not write. It was left untouched."
+                        .to_owned(),
+                    "< Выход из подготовки. Настройка прошивки содержит значение, которое эта программа не записывала. Она оставлена без изменений."
+                        .to_owned(),
+                ),
+            ),
+            Ok(Unlock::PolicyChanged) => (
+                Outcome::Failure,
+                (
+                    "< Preparation exited: the install policy changed while the cleanup was confirmed; nothing was written. Recheck permission."
+                        .to_owned(),
+                    "< Выход из подготовки. Политика установки изменилась, пока подтверждалась очистка; ничего не записано. Повторите проверку."
+                        .to_owned(),
+                ),
+            ),
             Ok(Unlock::Blocked { reason, policy, .. }) => (
                 Outcome::Failure,
                 (
@@ -564,6 +591,7 @@ impl App {
             Ok(Unlock::Unlocked) => (Outcome::Success, Outcome::Success),
             Ok(Unlock::Cleaned) => (Outcome::Success, Outcome::Skipped),
             Ok(Unlock::Ready) => (Outcome::Skipped, Outcome::Skipped),
+            Ok(Unlock::Foreign) | Ok(Unlock::PolicyChanged) => (Outcome::Skipped, Outcome::Skipped),
             Ok(Unlock::Blocked { armed, policy, .. }) => (
                 if *armed {
                     Outcome::Failure
@@ -586,6 +614,10 @@ impl App {
             // operations owe.
             self.maintenance.install_block = None;
             self.maintenance.preparation.record_policy(Policy::Allowed);
+        } else if matches!(&result, Ok(Unlock::Foreign)) {
+            self.maintenance.preparation.record_policy(Policy::Foreign);
+        } else if matches!(&result, Ok(Unlock::PolicyChanged)) {
+            self.maintenance.preparation.record_policy(Policy::Changed);
         } else if let Err(error) = &result {
             if matches!(error, HeadUnitError::Target(_)) {
                 self.maintenance.steps_mut().rediscover_on_retry();
@@ -741,18 +773,18 @@ impl App {
                             require_approved_transport(&adb, &serial, transport, &mut log)
                                 .map_err(|error| HeadUnitError::Target(format!("{error:#}")))?;
                             match adb
-                                .setting_is_armed(transport, &mut log)
+                                .setting_state(transport, &mut log)
                                 .map_err(|error| HeadUnitError::Operation(format!("{error:#}")))?
                             {
-                                Some(false) => {}
-                                Some(true) => {
+                                crate::unlock::SettingState::Clean => {}
+                                crate::unlock::SettingState::Ours => {
                                     return Err(HeadUnitError::InstallBlocked(
                                         InstallBlock::SettingArmed,
                                     ))
                                 }
-                                None => {
+                                crate::unlock::SettingState::Foreign => {
                                     return Err(HeadUnitError::InstallBlocked(
-                                        InstallBlock::PolicyUnknown,
+                                        InstallBlock::SettingForeign,
                                     ))
                                 }
                             }
@@ -836,6 +868,11 @@ impl App {
                     Policy::Residue,
                     "< Permission check exited: installation is allowed, but a setting is still armed. Cleanup is owed.",
                     "< Выход из проверки допуска. Установка разрешена, но настройка всё ещё взведена. Нужна очистка.",
+                ),
+                Err(HeadUnitError::InstallBlocked(InstallBlock::SettingForeign)) => (
+                    Policy::Foreign,
+                    "< Permission check exited: the firmware setting holds a value this program did not write. It was left untouched.",
+                    "< Выход из проверки допуска. Настройка прошивки содержит значение, которое эта программа не записывала. Она оставлена без изменений.",
                 ),
                 Err(_) => (
                     Policy::Unread,

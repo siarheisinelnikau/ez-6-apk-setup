@@ -168,7 +168,9 @@ impl StepView {
         match index {
             0 => match self.preparation.policy {
                 Policy::Allowed => Outcome::Success,
-                Policy::Blocked | Policy::Residue => Outcome::Failure,
+                Policy::Blocked | Policy::Residue | Policy::Foreign | Policy::Changed => {
+                    Outcome::Failure
+                }
                 Policy::Unconfirmed | Policy::UserUnavailable => Outcome::Failure,
                 Policy::Unread => Outcome::Pending,
             },
@@ -674,6 +676,18 @@ impl Step for PreparationStep {
                 "Прошивка запрещает установку APK через ADB.",
             );
         }
+        if view.preparation.policy == Policy::Foreign {
+            return text(
+                "The firmware setting holds a value this program did not write.\nIt was left untouched.",
+                "Настройка прошивки содержит значение, которое эта программа\nне записывала. Она оставлена без изменений.",
+            );
+        }
+        if view.preparation.policy == Policy::Changed {
+            return text(
+                "The install policy changed after the check.\nRecheck permission before continuing.",
+                "Политика установки изменилась после проверки.\nПовторите проверку перед продолжением.",
+            );
+        }
         if view.preparation.policy == Policy::Residue {
             return if view.running {
                 text(
@@ -700,8 +714,8 @@ impl Step for PreparationStep {
                 "Останавливаем подготовку после этой команды.",
             ),
             Outcome::Pending if view.running => text(
-                "One confirmed pass writes both operations.\nThe framework restarts after the verdict.",
-                "Одно подтверждение пишет обе операции.\nПерезапуск framework — после вердикта.",
+                "One confirmed pass writes both operations.\nThe framework restarts only after a successful verdict.",
+                "Одно подтверждение пишет обе операции.\nПерезапуск framework — только после успешного вердикта.",
             ),
             Outcome::Pending => text(
                 "One confirmation writes both operations.",
@@ -730,6 +744,15 @@ impl Step for PreparationStep {
     }
 
     fn label(&self, view: &StepView) -> Label {
+        if view.voice.is_live()
+            && view.outcome == Outcome::Failure
+            && view.preparation.policy == Policy::Foreign
+        {
+            return Label {
+                text: text("Foreign setting", "Чужая настройка"),
+                tone: Tone::Warning,
+            };
+        }
         if view.voice.is_live()
             && view.outcome == Outcome::Failure
             && view.preparation.policy == Policy::Residue
@@ -777,6 +800,8 @@ impl Step for PreparationStep {
                 Policy::Allowed => (POLICY_OFF, Tone::Good),
                 Policy::Blocked => (POLICY_ON, Tone::Bad),
                 Policy::Residue => (text("Residue", "Остаток"), Tone::Warning),
+                Policy::Foreign => (text("Foreign", "Чужая"), Tone::Warning),
+                Policy::Changed => (text("Changed", "Изменился"), Tone::Warning),
                 Policy::Unconfirmed => (POLICY_UNCONFIRMED, Tone::Warning),
                 Policy::UserUnavailable => (POLICY_UNREAD, Tone::Muted),
             };
