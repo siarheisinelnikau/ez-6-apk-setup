@@ -445,7 +445,6 @@ impl App {
         self.next_install_request = self.next_install_request.wrapping_add(1);
         let request = self.next_install_request;
         let pending = PackageRequest::new(request, PREPARATION);
-        let cancelled = Arc::clone(&pending.cancelled);
         self.maintenance.install = Some(pending);
         self.log_text(
             "> Preparation entered: the firmware setting and the install policy.",
@@ -465,7 +464,7 @@ impl App {
                             ));
                         }
                         let answer = adb
-                            .prepare_installer(transport, &serial, &cancelled, &mut log)
+                            .prepare_installer(transport, &serial, &mut log)
                             .map_err(|error| {
                                 // A pass whose verdict could not be read on
                                 // the approved transport has not answered, and
@@ -524,16 +523,20 @@ impl App {
                 Outcome::Success,
                 false,
                 (
-                    "< Preparation exited: the firmware allows installation over ADB.".to_owned(),
-                    "< Выход из подготовки. Прошивка разрешает установку через ADB.".to_owned(),
+                    "< Preparation exited: the firmware allows installation over ADB. The policy is off, the payload was removed and its removal read back, so the head unit keeps nothing of the pass — it is safe to go on."
+                        .to_owned(),
+                    "< Выход из подготовки. Прошивка разрешает установку через ADB. Политика выключена, взведённая настройка снята и снятие прочитано обратно — на ГУ от прохода ничего не осталось, можно двигаться дальше."
+                        .to_owned(),
                 ),
             ),
             Ok(Unlock::Ready) => (
                 Outcome::Success,
                 true,
                 (
-                    "< Preparation exited: the firmware already allowed installation.".to_owned(),
-                    "< Выход из подготовки. Прошивка уже разрешала установку.".to_owned(),
+                    "< Preparation exited: the firmware already allowed installation. Nothing was planted, so there is nothing to remove — it is safe to go on."
+                        .to_owned(),
+                    "< Выход из подготовки. Прошивка уже разрешала установку. Ничего не взводилось, убирать нечего — можно двигаться дальше."
+                        .to_owned(),
                 ),
             ),
             Ok(Unlock::Blocked { reason, policy, .. }) => (
@@ -877,9 +880,12 @@ impl App {
                 return;
             }
             if request.step == PREPARATION {
+                // The preparation is atomic for the operator: the pass is
+                // already on the car and the head unit is asked through to its
+                // verdict, so the stop lands after it.
                 self.log_text(
-                    "Stopping the policy check…",
-                    "Останавливаем проверку допуска…",
+                    "The preparation runs to its verdict; the stop lands after it.",
+                    "Подготовка дойдёт до вердикта; остановка подействует после неё.",
                 );
             } else {
                 self.log_text(

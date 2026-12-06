@@ -739,14 +739,13 @@ impl Adb {
     /// raises, then clean the setting up again and read both settings back.
     ///
     /// The cleanup runs whatever happened above it, because a payload left
-    /// armed is replayed by zygote at every start. Cancellation is therefore
-    /// only a request to stop *after* the cleanup: the verdict always comes
-    /// from the read-back, never from the script's exit code.
+    /// armed is replayed by zygote at every start. The pass takes no outside
+    /// hand: once it has started it runs to its verdict, and a stop is a
+    /// request to stop after it rather than inside it.
     pub fn prepare_installer(
         &self,
         transport: u64,
         serial: &str,
-        cancelled: &AtomicBool,
         log: &mut impl FnMut(String),
     ) -> Result<Unlock> {
         if self.install_property(transport, log)? == Some(false) {
@@ -764,7 +763,6 @@ impl Adb {
                     adb: self,
                     transport,
                     serial,
-                    cancelled,
                     log,
                     settled: false,
                 };
@@ -1087,15 +1085,19 @@ fn describe_timeout(timeout: Duration) -> String {
     }
 }
 
-/// One confirmed pass of the preparation: the plant call and the cleanup
-/// call, with the cleanup running on every way out.
+/// One confirmed pass of the preparation: the plant, the raised shell and the
+/// cleanup, with the cleanup running on every way out.
 ///
-/// The two calls are two moments of one operation, and the cleanup is the one
-/// that cannot be skipped: a payload left armed in the setting is replayed by
-/// zygote at every start of the head unit, which is how one once came up with
-/// a black screen and no ADB. `Drop` is what makes that a fact of the code
-/// rather than a promise in a comment — an error, an early return, or a panic
-/// all leave the head unit through the same cleanup.
+/// The three are one operation, and the cleanup is the one that cannot be
+/// skipped: a payload left armed in the setting is replayed by zygote at every
+/// start of the head unit, which is how one once came up with a black screen
+/// and no ADB. `Drop` is what makes that a fact of the code rather than a
+/// promise in a comment — an error, an early return, or a panic all leave the
+/// head unit through the same cleanup.
+///
+/// Nothing outside the pass steers it: there is no stop flag to read, so an
+/// operator's cancel is a request to stop after the pass, and the head unit is
+/// never left half-prepared.
 struct Pass<'a, F>
 where
     F: FnMut(String),
@@ -1103,7 +1105,6 @@ where
     adb: &'a Adb,
     transport: u64,
     serial: &'a str,
-    cancelled: &'a AtomicBool,
     log: &'a mut F,
     /// Set when the pass settled the setting itself, so `Drop` does not repeat
     /// it.
@@ -1115,19 +1116,11 @@ where
     F: FnMut(String),
 {
     /// Plant the payload, wait for zygote to raise the shell it names, and
-    /// feed that shell. The waits belong to the program: a head unit that is
-    /// rebooting or a worker that was cancelled is noticed between the
-    /// commands, and not inside one.
+    /// feed that shell. The wait belongs to the program, because it is a
+    /// head unit's own clock and not something a command can report.
     fn plant_and_ask(&mut self) -> Result<String> {
         self.adb.plant_setting(self.transport, self.log)?;
         std::thread::sleep(ZYGOTE_RAISES);
-        if self.cancelled.load(Ordering::Acquire) {
-            (self.log)(
-                "< The preparation was asked to stop; the settlement runs before the stop is answered"
-                    .to_owned(),
-            );
-            return Ok(String::new());
-        }
         self.adb.ask_raised_shell(self.transport, self.log)
     }
 

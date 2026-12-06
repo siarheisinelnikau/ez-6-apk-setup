@@ -2843,7 +2843,7 @@ fn the_confirmation_is_only_reachable_from_its_own_card() -> Result<()> {
 /// A preparation asked to stop still cleans up: the setting it planted is the
 /// one thing zygote would replay at every start.
 #[test]
-fn a_cancelled_preparation_still_cleans_up_what_it_planted() -> Result<()> {
+fn a_stop_during_the_preparation_lands_after_it() -> Result<()> {
     let head = adb::emulator::Head::fresh()?;
     head.write("state/policy", b"true\r\n")?;
     let mut app = live_app(&head, INVENTORY)?;
@@ -2863,11 +2863,16 @@ fn a_cancelled_preparation_still_cleans_up_what_it_planted() -> Result<()> {
     }
     let calls = head.calls();
     println!("--- cancelled preparation ---\n{calls}");
-    // The stop is noticed between the commands, and the settlement still
-    // runs: the car keeps no payload the next start would replay.
+    // The pass takes no outside hand: it is planted, the raised shell is
+    // asked, and the settlement runs. The operator's stop is answered after
+    // all of it, and the car keeps no payload the next start would replay.
     assert!(
         calls.contains("settings put global hidden_api_blacklist_exemptions"),
         "the plant ran: {calls}"
+    );
+    assert!(
+        calls.contains("toybox nc -w 10 127.0.0.1 4321"),
+        "the raised shell was asked: {calls}"
     );
     assert!(
         calls.contains("settings delete global hidden_api_blacklist_exemptions"),
@@ -3097,8 +3102,8 @@ fn the_preparation_rolls_back_in_every_outcome() -> Result<()> {
             install_policy: Outcome::Success,
             installs: false,
         },
-        // The stop is noticed between the commands: the payload is planted and
-        // cleaned, the raised shell is never asked, and the policy is unchanged.
+        // The pass is atomic for the operator: a stop requested while it runs
+        // lands after it, and the car is prepared all the same.
         Case {
             name: "the operator cancels the pass",
             policy: "true",
@@ -3106,8 +3111,8 @@ fn the_preparation_rolls_back_in_every_outcome() -> Result<()> {
             cancel: true,
             swap_transport: false,
             settings: Outcome::Success,
-            install_policy: Outcome::Failure,
-            installs: false,
+            install_policy: Outcome::Success,
+            installs: true,
         },
         Case {
             name: "the USB transport changes during the pass",
@@ -3201,6 +3206,15 @@ fn the_preparation_rolls_back_in_every_outcome() -> Result<()> {
             "{}: the installation",
             case.name
         );
+        // A stop asked for while the pass runs is answered after it: the
+        // operator's press is in the log, and the car is prepared all the same.
+        assert_eq!(
+            logged(&app, "the stop lands after it"),
+            usize::from(case.cancel),
+            "{}: the stop was reported. {}",
+            case.name,
+            app.logs.join(" | ")
+        );
         // The confirmation is owed exactly when the firmware refused and the
         // pass has not answered it yet.
         assert_eq!(
@@ -3223,11 +3237,9 @@ fn the_preparation_rolls_back_in_every_outcome() -> Result<()> {
             case.name
         );
         if plants == 1 {
-            // The raised shell is asked once per pass — unless the operator
-            // stopped the pass between the plant and the ask, which is the one
-            // point a running command does not cover.
-            let expected = if case.cancel { 0 } else { 1 };
-            assert_eq!(sessions, expected, "{}: the session", case.name);
+            // The raised shell is asked once per pass, and a stop asked for
+            // while the pass runs does not reach it.
+            assert_eq!(sessions, 1, "{}: the session", case.name);
             // The settlement runs whenever the script did — that is the
             // promise the guard type makes, and it holds on a cancellation
             // too. A residue costs one more delete, and nothing else.

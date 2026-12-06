@@ -136,8 +136,8 @@ setting armed, and an armed setting is what zygote replays at every start of the
 head unit, which is how one came up with a black screen and no ADB. In the code
 that is structure rather than a promise: the settlement lives in a guard type and
 runs on every way out of the pass. And the wait between planting and asking the
-shell belongs to the program, so a cancellation is noticed there rather than
-inside a command.
+shell belongs to the program. The pass itself takes no outside hand: a stop is a
+request to stop after it, and the head unit is never left half-prepared.
 
 The framework is not restarted — `ctl.restart zygote` drops USB back to Host, so
 that decision stays with the operator. When the policy already reads off and the
