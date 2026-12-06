@@ -31,6 +31,12 @@ const OUTPUT_LIMIT: u64 = 1024 * 1024;
 const RELEASE_TOKEN_VARIABLE: &str = "MAZDA_EZ6_RELEASE_TOKEN";
 const BUNDLED_ADB_VERSION: &str = env!("BUNDLED_ADB_VERSION");
 
+/// USB product/model pairs the installer treats as a supported EZ-6 head
+/// unit. The check stays an explicit allowlist: a device that reports anything
+/// else is reported and left alone, not guessed at.
+const SUPPORTED_IDENTITIES: &[(&str, &str)] =
+    &[("j90a", "MZ680"), ("huron", "SA8155_Digital_Cockpit")];
+
 /// Shell commands time out faster than the connection checks: a lost head
 /// unit should be reported instead of blocking the stage.
 const SHELL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -53,6 +59,46 @@ const INSTALL_POLICY: &str = unlock::PROPERTY;
 
 fn sized_timeout(base: Duration, size: u64, bytes_per_second: u64) -> Duration {
     base + Duration::from_secs(size.div_ceil(bytes_per_second))
+}
+
+/// Read the one `product:` and one `model:` field ADB reported for the device
+/// and check them against the explicit allowlist. A missing or duplicated
+/// field is refused rather than guessed at.
+fn supported_identity<'a>(fields: &[&'a str]) -> Result<(&'a str, &'a str)> {
+    let mut products = fields
+        .iter()
+        .filter_map(|field| field.strip_prefix("product:"));
+    let product = products
+        .next()
+        .context("ADB did not report the product of this USB device")?;
+    ensure!(
+        products.next().is_none(),
+        "ADB reported more than one product for this USB device; refusing to guess"
+    );
+    let mut models = fields
+        .iter()
+        .filter_map(|field| field.strip_prefix("model:"));
+    let model = models
+        .next()
+        .context("ADB did not report the model of this USB device")?;
+    ensure!(
+        models.next().is_none(),
+        "ADB reported more than one model for this USB device; refusing to guess"
+    );
+    ensure!(
+        SUPPORTED_IDENTITIES.contains(&(product, model)),
+        "This head unit reports product:{product} model:{model}. Supported identities: {}. Nothing was sent.",
+        supported_identity_text()
+    );
+    Ok((product, model))
+}
+
+fn supported_identity_text() -> String {
+    SUPPORTED_IDENTITIES
+        .iter()
+        .map(|(product, model)| format!("{product} / {model}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// A command that outlived its timeout.
@@ -440,17 +486,7 @@ impl Adb {
         let line = ready_device_row(listing, serial)
             .context("ADB did not identify this USB connection")?;
         let fields: Vec<_> = line.split_whitespace().skip(2).collect();
-        ensure!(
-            fields
-                .iter()
-                .filter_map(|field| field.strip_prefix("product:"))
-                .eq(["j90a"])
-                && fields
-                    .iter()
-                    .filter_map(|field| field.strip_prefix("model:"))
-                    .eq(["MZ680"]),
-            "This USB device does not report the supported Mazda EZ-6 identity (j90a / MZ680)"
-        );
+        supported_identity(&fields)?;
         let id = listed_transport_id(line)
             .context("ADB did not identify an unambiguous USB transport")?;
         // Ask ADB to select the only USB transport, independent of how the
@@ -1634,17 +1670,45 @@ mod tests {
         Ok(())
     }
 
+    /// The allowlist is explicit, and an unsupported device is named in the
+    /// error with what it actually reports and what the program supports.
     #[test]
-    fn install_transport_requires_the_supported_mazda_identity() -> Result<()> {
+    fn install_transport_reports_an_unsupported_identity_verbatim() -> Result<()> {
         let head = emulator::Head::scripted(
             "echo List of devices attached\necho OTHER device product:phone model:Phone transport_id:1",
         )?;
         let error = head
             .adb()
             .install_transport("OTHER", &mut |_| {})
-            .unwrap_err();
-        assert!(error.to_string().contains("supported Mazda EZ-6 identity"));
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("product:phone"), "{error}");
+        assert!(error.contains("model:Phone"), "{error}");
+        assert!(error.contains("j90a / MZ680"), "{error}");
+        assert!(error.contains("huron / SA8155_Digital_Cockpit"), "{error}");
+        assert!(error.contains("Nothing was sent"), "{error}");
         assert_eq!(head.calls().trim(), "devices -l");
+        Ok(())
+    }
+
+    /// The EZ-6 has been seen with two USB identities; both are accepted, and
+    /// anything else is not.
+    #[test]
+    fn the_identity_allowlist_names_both_supported_units() -> Result<()> {
+        for fields in [
+            &["product:j90a", "model:MZ680"][..],
+            &["product:huron", "model:SA8155_Digital_Cockpit"][..],
+            &[
+                "product:huron",
+                "model:SA8155_Digital_Cockpit",
+                "device:huron",
+            ][..],
+        ] {
+            assert!(supported_identity(fields).is_ok(), "{fields:?}");
+        }
+        let error = supported_identity(&["product:phone", "model:Phone"]).unwrap_err();
+        assert!(error.to_string().contains("product:phone"));
+        assert!(error.to_string().contains("model:Phone"));
         Ok(())
     }
 

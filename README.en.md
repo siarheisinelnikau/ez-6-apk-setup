@@ -37,7 +37,7 @@ Run the standalone EXE. It includes `adb.exe`, `AdbWinApi.dll`, and `AdbWinUsbAp
 
 ## Installation requirements and results
 
-- The installation workflow currently accepts the USB identity `j90a / MZ680`. ADB confirms that the approved serial belongs to the single attached USB device and matches the numbered transport. The app reads the install policy on that transport and sends the APK to the approved serial.
+- The installation workflow accepts the USB identities `j90a / MZ680` and `huron / SA8155_Digital_Cockpit`. ADB confirms that the approved serial belongs to the single attached USB device and matches the numbered transport. The app reads the install policy on that transport and sends the APK to the approved serial. A different identity is refused with the actual `product`/`model` and the supported list.
 - Firmware must permit installation through ADB, and Android user 0 must be active. A denied or unreadable policy stops the next APK before it is sent. If policy changes mid-batch, earlier installs may remain.
 - Each selected file must be a complete APK from a trusted source. Split APK sets, XAPK files and APKs that declare a shared Android UID are outside this workflow. The compiled manifest must contain a numeric version code. If it declares a minimum Android SDK, that value must be numeric. Before sending the batch, the app checks each APK scheduled for installation against the head unit’s SDK version.
 - Installation uses standard streamed ADB with replacement and explicit Android user 0. **Keep `-g` enabled by default for confirmed installs.** This project intentionally requests all eligible runtime permissions at install time. Android decides which permissions can be granted. A version match confirms the package version.
