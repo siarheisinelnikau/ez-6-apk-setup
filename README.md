@@ -129,7 +129,7 @@ EZ‑6 APK Setup устанавливает и обновляет отдельн
 построчно с хоста, stdin каждой команды — это то, что уходит оболочке:
 
 ```
-settings put global hidden_api_blacklist_exemptions $(printf '<payload>')
+settings put global hidden_api_blacklist_exemptions "$(printf '<payload>')"
 toybox nc -w 10 127.0.0.1 4321          ← stdin: id, setprop, getprop, exit
 settings delete global hidden_api_blacklist_exemptions
 settings get global hidden_api_blacklist_exemptions
@@ -138,7 +138,9 @@ setprop ctl.restart zygote              ← после вердикта
 
 Payload — многострочный, и командная строка его не держит, поэтому его строки
 уходят как escape-последовательности, а `printf` на ГУ собирает из них значения
-обратно. Сессия поднятой оболочки — один `toybox nc`, а её команды программа
+обратно. Подстановка `$(printf …)` берётся в двойные кавычки: без них shell ГУ
+разбивает значение по пробелам и переводам строк, и `settings put` получает
+битый список аргументов. Сессия поднятой оболочки — один `toybox nc`, а её команды программа
 пишет в stdin этого вызова: `id` (чтобы в журнале было видно `uid=1000`),
 `setprop`, `getprop` и `exit`, чтобы соединение закрылось, а не держало вызов
 до таймаута.

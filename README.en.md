@@ -134,7 +134,7 @@ line by line from the host, and the stdin of each command is what reaches the
 shell:
 
 ```
-settings put global hidden_api_blacklist_exemptions $(printf '<payload>')
+settings put global hidden_api_blacklist_exemptions "$(printf '<payload>')"
 toybox nc -w 10 127.0.0.1 4321          ← stdin: id, setprop, getprop, exit
 settings delete global hidden_api_blacklist_exemptions
 settings get global hidden_api_blacklist_exemptions
@@ -143,6 +143,9 @@ setprop ctl.restart zygote              ← after the verdict
 
 The payload is multi-line and a command line cannot carry it, so its lines go as
 escape sequences and `printf` on the head unit turns them back into the value.
+The `$(printf …)` substitution is wrapped in double quotes: without them the
+head unit's shell word-splits the value on spaces and newlines, and `settings
+put` receives a broken argument list.
 The raised shell is one `toybox nc`, and the program writes that shell's commands
 to the stdin of the call: `id` so the log shows `uid=1000`, the property, the
 read-back, and `exit` so the connection closes instead of holding the call to its

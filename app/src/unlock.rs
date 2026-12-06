@@ -149,8 +149,11 @@ pub fn payload() -> String {
 /// `printf` turns back into newlines, because a command line cannot carry
 /// them and a value that arrives flattened is a different value.
 pub fn plant() -> String {
+    // The substitution must stay one argument. Unquoted, the shell word-splits
+    // the multi-line value on its spaces and newlines, and `settings put` then
+    // rejects the broken argument list.
     format!(
-        "settings put global {SETTING} $(printf '{}')",
+        "settings put global {SETTING} \"$(printf '{}')\"",
         payload().replace("\n", "\\n")
     )
 }
@@ -261,6 +264,22 @@ mod tests {
         assert!(
             !payload.contains("$"),
             "an expansion would be read by the shell: {payload}"
+        );
+    }
+
+    /// The substitution that expands the payload has to stay quoted: an
+    /// unquoted one is word-split by the head unit's shell, and `settings put`
+    /// rejects the resulting argument list.
+    #[test]
+    fn the_plant_keeps_the_substitution_as_one_argument() {
+        let command = plant();
+        assert!(
+            command.contains("\"$(printf '"),
+            "the substitution is unquoted: {command}"
+        );
+        assert!(
+            command.ends_with("')\""),
+            "the substitution is not closed as one argument: {command}"
         );
     }
 
