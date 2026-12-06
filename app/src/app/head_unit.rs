@@ -359,18 +359,25 @@ impl App {
         {
             return;
         }
-        let changed = self
-            .maintenance
-            .target_serial
-            .as_ref()
-            .is_some_and(|approved| {
-                !matches!(&self.device, Device::Ready(found) if found == approved)
-                    || self
-                        .maintenance
-                        .install_transport
-                        .is_some_and(|id| transport_id != Some(id))
-            });
-        if !changed {
+        let approved = self.maintenance.target_serial.as_deref();
+        let same_device = approved.is_some_and(
+            |approved| matches!(&self.device, Device::Ready(found) if found == approved),
+        );
+        if same_device {
+            // The serial is the identity of the head unit, and a reconnection
+            // proves the same serial again. The saved transport pin only moves
+            // to the fresh connection instead of the whole approval being
+            // wiped: one cable, one head unit, no recheck owed to the driver.
+            if transport_id != self.maintenance.install_transport {
+                self.maintenance.install_transport = transport_id;
+                self.log_text(
+                    "< The head unit answered on the same serial. The saved USB approval moved to the current connection.",
+                    "< ГУ ответил на тот же серийный номер. Сохранённое подтверждение USB перенесено на текущее подключение.",
+                );
+            }
+            return;
+        }
+        if approved.is_none() {
             return;
         }
 

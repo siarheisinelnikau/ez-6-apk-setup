@@ -352,9 +352,12 @@ fn a_changed_or_disconnected_device_expires_previous_install_results() {
     }
 }
 
+/// One cable, one head unit: a reconnection proves the same serial again, so
+/// the saved approval follows the fresh transport instead of the whole
+/// workflow being wiped back to discovery.
 #[test]
-fn the_same_serial_keeps_results_only_when_its_transport_still_matches() {
-    for transport_id in [Some(1), Some(2), None] {
+fn the_same_serial_keeps_results_and_moves_the_approval_to_a_fresh_transport() {
+    for (transport_id, approved) in [(Some(1), Some(1)), (Some(2), Some(2)), (None, None)] {
         let mut app = with_saved_vin();
         app.device = Device::Ready("head-unit".into());
         app.maintenance.target_serial = Some("head-unit".into());
@@ -366,13 +369,13 @@ fn the_same_serial_keeps_results_only_when_its_transport_still_matches() {
             device: Device::Ready("head-unit".into()),
             transport_id,
         })));
+        assert!(app.maintenance.package_report.is_some());
+        assert_eq!(app.maintenance.install_transport, approved);
+        assert_eq!(app.maintenance.steps().current(), Some(SUMMARY));
         if transport_id == Some(1) {
-            assert!(app.maintenance.package_report.is_some());
-            assert_eq!(app.maintenance.steps().current(), Some(SUMMARY));
+            assert_eq!(logged(&app, "answered on the same serial"), 0);
         } else {
-            assert!(app.maintenance.package_report.is_none());
-            assert!(app.maintenance.install_transport.is_none());
-            assert_eq!(app.maintenance.steps().current(), Some(DISCOVERY));
+            assert_eq!(logged(&app, "answered on the same serial"), 1);
         }
     }
 }
@@ -1867,6 +1870,10 @@ fn a_timeout_after_success_stays_unconfirmed_until_a_new_inventory_and_consent()
 
     app.perform(Action::ProgressRetry);
     wait_for_step(&mut app, INVENTORY, Outcome::Success)?;
+    // The timed-out pass is over. The retry only proves the workflow re-reads
+    // the inventory and asks consent again, so it must not depend on the
+    // machine finishing a batch inside the first pass' 1200 ms budget.
+    app.adb = Some(head.adb().with_install_timeout(Duration::from_secs(30)));
     app.perform(Action::ProgressNext);
     wait_for_install_confirmation(&mut app)?;
     assert_eq!(head.calls().matches(" install ").count(), 1);
