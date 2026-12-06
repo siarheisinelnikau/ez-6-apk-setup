@@ -16,7 +16,7 @@ Open **Preferences** and clear **Show splash screen on launch** to go straight t
 
 EZ‑6 APK Setup installs and updates individual APKs on the Mazda EZ‑6 head unit through an authorized USB ADB connection. It compares package names and version codes, checks firmware permission, and asks for confirmation before streaming APKs through Android’s package manager. It also opens Android Settings for language and time zone changes.
 
-**Language and time zone.** Select **Language, time zone** in the app, then choose the language and time zone in the head unit's built-in Android Settings. An authorized ADB connection is enough. Changing these settings requires no firmware flashing, APK transfer, or restart.
+**Language, time zone, and date.** The **Language, time zone** button in the app opens the built-in settings on the head unit's screen. The head unit's menu is in Chinese, so edit it from the phone with Google Translate open: the translator reads the Chinese items for you, and you find the language menu and set Russian. The same goes for the time zone, the locale, and the date and time — find each menu and edit it. An authorized ADB connection is enough; changing these settings requires no firmware flashing, APK transfer, or restart.
 
 **APK and bundles.** Select individual APKs or XAPK/APKM/APKS archives, then open **Maintenance steps** to compare versions. For a bundle the app reads the base and split manifests, picks one ABI and one density for the head unit, and installs the original files through `install-multiple`. Matching versions are skipped. The app checks installed versions again after the install command finishes.
 
