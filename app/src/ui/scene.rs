@@ -190,33 +190,6 @@ impl Draw<'_> {
                 };
                 self.scene_caption(area, x, caption);
             }
-            StepKind::InstallerRestart => {
-                let (x, _) = area.center();
-                let fade = 1. - 0.75 * (t * std::f32::consts::PI).sin().max(0.);
-                self.scene_screen(
-                    x,
-                    mid_y,
-                    122. * scale,
-                    55. * scale,
-                    blend(color, p.outline, (fade * 155.) as u32),
-                );
-                let radius = 13. * scale;
-                self.canvas
-                    .arc((x, mid_y), radius, (-90., 360.), p.outline, 2. * scale);
-                if t < 0.92 || outcome == Outcome::Pending {
-                    self.canvas.arc(
-                        (x, mid_y),
-                        radius,
-                        (t * 520. - 90., 65. + 225. * t),
-                        color,
-                        2.4 * scale,
-                    );
-                    self.circle(x, mid_y, 2.3 * scale, color);
-                } else {
-                    self.scene_result(x, mid_y, scale, color, outcome, t);
-                }
-                self.scene_caption(area, x, self.t("Head unit", "ГУ"));
-            }
             StepKind::Transfer => {
                 let preparing = false;
                 let link_left = left + 29. * scale;

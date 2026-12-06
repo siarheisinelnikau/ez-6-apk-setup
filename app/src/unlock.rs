@@ -81,6 +81,11 @@ pub const PROPERTY: &str = "sys.config.app_install_disabled";
 /// The value of that property which switches the installer checks off.
 pub const PROPERTY_OFF: &str = "false";
 
+/// The last line of the second recipe, and of the pass: `setprop` answers
+/// nothing, so a head unit told to restart its framework is told once and the
+/// read-back above it is what decides.
+pub const RESTART_ZYGOTE: [&str; 3] = ["setprop", "ctl.restart", "zygote"];
+
 /// Where the raised system shell listens. The head unit's shell is refused a
 /// write to the install property, so the payload makes zygote start a shell as
 /// uid 1000 that listens here, and the program connects to it.

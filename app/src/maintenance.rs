@@ -25,10 +25,9 @@ pub enum StepKind {
     AdbReady,
     ApkRead,
     Inventory,
-    /// The one step that changes the head unit: its check, and the two
-    /// operations its confirmation writes.
+    /// The one step that changes the head unit: its check, the two operations
+    /// its confirmation writes, and the framework restart that applies them.
     Preparation,
-    InstallerRestart,
     Reconnect,
     InstallerVerify,
     Admission,
@@ -46,15 +45,13 @@ pub const ADB_READY: usize = 4;
 pub const APK_READ: usize = 5;
 pub const INVENTORY: usize = 6;
 pub const PREPARATION: usize = 7;
+pub const RECONNECT: usize = 8;
+pub const ADMISSION: usize = 10;
 #[cfg(test)]
-pub const RESTART: usize = 8;
-pub const RECONNECT: usize = 9;
-pub const ADMISSION: usize = 11;
-#[cfg(test)]
-pub const TRANSFER: usize = 12;
-pub const INSTALL: usize = 13;
-pub const APP_CHECK: usize = 14;
-pub const SUMMARY: usize = 15;
+pub const TRANSFER: usize = 11;
+pub const INSTALL: usize = 12;
+pub const APP_CHECK: usize = 13;
+pub const SUMMARY: usize = 14;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Outcome {
@@ -297,7 +294,6 @@ impl Progress {
         }
         let current = STEPS[step];
         Some(match current.kind() {
-            StepKind::InstallerRestart => USB_DEVICE,
             StepKind::Reconnect | StepKind::InstallerVerify => RECONNECT,
             StepKind::Admission | StepKind::Transfer | StepKind::Install => INVENTORY,
             StepKind::AppCheck if !self.live => INVENTORY,

@@ -808,6 +808,11 @@ impl Adb {
                 // The transition to the installation is allowed only after the
                 // permission is read again on the same transport.
                 self.install_ready(transport, log)?;
+                // The recipe ends with a framework restart, and so does the
+                // pass: everything above has been read back by its own commands,
+                // and what follows asks the head unit to apply it. A restart
+                // that does not come back is logged and changes no verdict.
+                self.restart_zygote(transport, log);
                 return Ok(Unlock::Unlocked);
             }
             Ok(Unlock::Blocked {
@@ -817,6 +822,29 @@ impl Adb {
             })
         })();
         result
+    }
+
+    /// `setprop ctl.restart zygote` — the last command of the recipe. It
+    /// applies what the pass wrote, answers nothing, and is the one command the
+    /// verdict does not depend on: the read-back above it already happened, on
+    /// the transport this head unit was approved on.
+    fn restart_zygote(&self, transport: u64, log: &mut impl FnMut(String)) {
+        let id = transport.to_string();
+        let command = unlock::RESTART_ZYGOTE;
+        let answer = self.shell_for(["-t", id.as_str()], &command, "", SHELL_TIMEOUT, log);
+        match answer {
+            Ok(output) if output.status.success() => log(
+                "< The framework was asked to restart. The head unit takes a moment\n  to come back;\n  the verdict was read before this command."
+                    .to_owned(),
+            ),
+            Ok(output) => log(format!(
+                "< The framework restart was refused: {}",
+                text(&output)
+            )),
+            Err(error) => log(format!(
+                "< The framework restart did not answer: {error:#}"
+            )),
+        }
     }
 
     /// Read both parts of the install policy from the approved USB transport.

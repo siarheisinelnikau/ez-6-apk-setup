@@ -44,13 +44,13 @@ fn a_risky_stage_that_failed_repeats_what_it_depends_on() {
     assert!(progress.retry());
     assert_eq!(progress.current(), Some(PREPARATION));
 
-    while progress.current() != Some(RESTART) {
+    while progress.current() != Some(RECONNECT) {
         assert!(progress.mark(Outcome::Success));
         assert!(progress.advance());
     }
     assert!(progress.mark(Outcome::Failure));
     assert!(progress.retry());
-    assert_eq!(progress.current(), Some(USB_DEVICE));
+    assert_eq!(progress.current(), Some(RECONNECT));
 }
 
 #[test]
@@ -108,11 +108,7 @@ fn an_answering_installer_skips_the_firmware_stages() {
     let mut prepared = progress;
     assert!(prepared.mark(Outcome::Success));
     assert!(prepared.advance());
-    for kind in [
-        StepKind::InstallerRestart,
-        StepKind::Reconnect,
-        StepKind::InstallerVerify,
-    ] {
+    for kind in [StepKind::Reconnect, StepKind::InstallerVerify] {
         assert!(prepared.kind() == Some(kind));
         assert!(prepared.mark(Outcome::Success));
         assert!(prepared.advance());
@@ -169,8 +165,8 @@ fn a_live_run_keeps_its_hidden_steps_hidden_when_everything_is_present() {
     assert!(progress.mark(Outcome::AlreadyPresent));
     assert!(progress.advance());
     assert_eq!(progress.current(), Some(SUMMARY));
-    assert_eq!(progress.shown().len(), STEPS.len() - 5);
-    assert_eq!(progress.number(SUMMARY), STEPS.len() - 5);
+    assert_eq!(progress.shown().len(), STEPS.len() - 4);
+    assert_eq!(progress.number(SUMMARY), STEPS.len() - 4);
     assert_eq!(progress.status(PREPARATION), Outcome::Skipped);
     assert_eq!(progress.status(RECONNECT), Outcome::Unavailable);
     assert_eq!(progress.status(TRANSFER), Outcome::Unavailable);
@@ -195,7 +191,7 @@ fn the_neighbours_of_a_live_step_are_shown_steps() {
 #[test]
 fn live_workflow_keeps_all_steps_and_does_not_complete_unavailable_actions() {
     let mut progress = Progress::live();
-    assert_eq!(STEPS.len(), 16);
+    assert_eq!(STEPS.len(), 15);
     while progress.current() != Some(INVENTORY) {
         assert!(progress.mark(Outcome::Success));
         assert!(progress.advance());
@@ -258,7 +254,7 @@ fn live_workflow_runs_every_install_stage_after_the_versions_differ() {
     assert!(progress.advance());
     assert_eq!(progress.current(), None);
     assert_eq!(progress.shown_completed(), progress.shown().len());
-    assert_eq!(progress.shown().len(), STEPS.len() - 5);
+    assert_eq!(progress.shown().len(), STEPS.len() - 4);
     assert_eq!(progress.fraction(), 1.);
 }
 

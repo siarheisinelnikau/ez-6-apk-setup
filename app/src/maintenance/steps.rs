@@ -809,57 +809,6 @@ impl PreparationStep {
     }
 }
 
-/// Restarting the head unit: the demo's simulation of applying a property.
-pub struct RestartStep;
-
-impl Step for RestartStep {
-    fn kind(&self) -> StepKind {
-        StepKind::InstallerRestart
-    }
-
-    fn title(&self) -> Text {
-        text("Restart the head unit", "Перезапуск ГУ")
-    }
-
-    fn purpose(&self, voice: Voice) -> Text {
-        voice.pick(
-            text(
-                "Apply the property with a framework restart,\nwhich drops USB back to Host.",
-                "Применяем свойство перезапуском framework,\nкоторый уводит USB обратно в Host.",
-            ),
-            text(
-                "Simulate a restart after a system change.\nUSB can return to Host mode.",
-                "Симулируем перезапуск после подготовки.\nUSB может вернуться в Host.",
-            ),
-        )
-    }
-
-    fn notice(&self, view: &StepView) -> Text {
-        match view.outcome {
-            Outcome::Pending if view.voice.is_demo() => text(
-                "Waiting for the restart simulation.",
-                "Ждём окончания симуляции.",
-            ),
-            Outcome::Success if view.voice.is_demo() => text(
-                "The restart simulation is complete.",
-                "Перезапуск в демо завершён.",
-            ),
-            Outcome::Failure if view.voice.is_demo() => text(
-                "Restart did not finish in the demo.",
-                "В демо перезапуск не завершился.",
-            ),
-            Outcome::Pending => text(
-                "Waiting for the framework to come back.",
-                "Ждём возврата framework.",
-            ),
-            Outcome::Success => text("The head unit restarted.", "ГУ перезапустился."),
-            _ => self
-                .shared(view.outcome)
-                .unwrap_or_else(|| self.label_for(view.outcome, view.current).text),
-        }
-    }
-}
-
 /// Restoring USB Device after a restart.
 pub struct ReconnectStep;
 
@@ -1203,7 +1152,7 @@ impl Step for SummaryStep {
 
 /// The workflow, in the order the steps run. The only list the window, the
 /// log and the tests read.
-pub const STEPS: [&dyn Step; 16] = [
+pub const STEPS: [&dyn Step; 15] = [
     &VinStep,
     &ConnectionStep,
     &AdbClientStep,
@@ -1212,7 +1161,6 @@ pub const STEPS: [&dyn Step; 16] = [
     &ApkReadStep,
     &InventoryStep,
     &PreparationStep,
-    &RestartStep,
     &ReconnectStep,
     &InstallerApiStep,
     &AdmissionStep,

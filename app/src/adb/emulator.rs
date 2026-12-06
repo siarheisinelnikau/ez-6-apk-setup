@@ -204,6 +204,7 @@ if not exist "state\authorized" goto :identity
 if "%~4"=="pm" goto :pm
 if "%~4"=="am" goto :user
 if "%~4"=="getprop" goto :getprop
+if "%~4"=="setprop" goto :setprop
 if "%~4"=="toybox" goto :raised
 if "%~4"=="settings" goto :setting
 exit /b 93
@@ -302,6 +303,14 @@ if exist "state\user" (
 ) else (
   echo 0
 )
+exit /b 0
+
+:setprop
+rem The recipe ends with a framework restart. The stand-in has no
+rem framework to restart: it records that it was asked and answers as
+rem `setprop` does, which is silence and exit code zero.
+if not "%~5"=="ctl.restart zygote" exit /b 97
+>"state\zygote-restarted" echo 1
 exit /b 0
 
 :getprop

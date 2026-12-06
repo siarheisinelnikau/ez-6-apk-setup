@@ -11,7 +11,7 @@ use super::{
     screenshots::example_apk,
 };
 use crate::maintenance::steps::{StepView, Tone, Voice};
-use crate::maintenance::{PREPARATION, RESTART, STEPS, VIN};
+use crate::maintenance::{PREPARATION, RECONNECT, STEPS, VIN};
 use crate::model::{HeadUnitError, InstallBlock, InstallStageOutcome};
 
 fn with_saved_vin() -> App {
@@ -2651,9 +2651,11 @@ fn the_preparation_reads_the_policy_and_changes_no_head_unit_setting() -> Result
         crate::maintenance::preparation::Operations::skipped()
     );
     assert!(!app.maintenance.preparation.awaiting_confirmation());
-    let restart = RESTART;
+    // The framework restart is a command of the pass now, so no step waits
+    // for a head unit that is already coming back.
+    let reconnect = RECONNECT;
     assert_eq!(
-        app.maintenance.steps().status(restart),
+        app.maintenance.steps().status(reconnect),
         Outcome::Unavailable
     );
 
@@ -3560,7 +3562,7 @@ fn the_head_unit_is_asked_in_this_order() -> Result<()> {
     // What follows the last line belongs to the next stage: the workflow has
     // moved on and probes the head unit again on its own.
     assert_eq!(
-        &pass[..12],
+        &pass[..13],
         [
             "devices -l",
             "-d get-serialno",
@@ -3574,8 +3576,10 @@ fn the_head_unit_is_asked_in_this_order() -> Result<()> {
             "-t 1 shell getprop sys.config.app_install_disabled",
             "-t 1 shell am get-current-user",
             "-t 1 shell getprop sys.config.app_install_disabled",
+            "-t 1 shell setprop ctl.restart zygote",
         ],
-        "the pass plants, asks the shell, settles, reads back and proves the transport"
+        "the pass plants, asks the shell, settles, reads back, proves the transport,
+ and ends with the framework restart the recipe ends with"
     );
     Ok(())
 }

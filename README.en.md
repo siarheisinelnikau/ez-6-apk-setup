@@ -154,11 +154,15 @@ runs on every way out of the pass. And the wait between planting and asking the
 shell belongs to the program. The pass itself takes no outside hand: a stop is a
 request to stop after it, and the head unit is never left half-prepared.
 
-The framework is not restarted — `ctl.restart zygote` drops USB back to Host, so
-that decision stays with the operator. When the policy already reads off and the
-install service still refuses, the card says the service reads the property at
-its own start and asks for a head unit restart: repeating the check cannot help
-there.
+The pass ends with `setprop ctl.restart zygote`, as the last command, exactly
+where the recipe puts it. It comes **after** the verdict: everything written has
+already been read back by its own commands, and the restart only applies it. The
+answer is logged and changes nothing — a head unit that does not answer has not
+un-written the policy or the removal.
+
+There is no **Restart the head unit** step any more: the restart is a command of
+the pass rather than a stage waiting for a click. Restoring USB, when it is
+needed, is still its own step — **Restore USB Device**.
 
 The transition to the installation is allowed only after the permission is read
 again. A block or an unconfirmed answer stops APK transfer. The retry button
